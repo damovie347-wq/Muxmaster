@@ -814,6 +814,71 @@ fun TrimScreen(
                     )
                 )
 
+                Spacer(Modifier.height(12.dp))
+
+                // ── BOYUTA GÖRE BÖL (isteğe bağlı) ──────────────────────────────
+                // Kullanıcı parça boyutunu KENDİSİ yazar (1.5 GB, 700 MB, 2 GB...).
+                // Hazır şablon/ayar listesi yoktur; parça sayısı dosya boyundan
+                // otomatik hesaplanır ve altında canlı olarak gösterilir.
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Surface, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Boyuta göre böl",
+                            color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            if (viewModel.isMultiCut)
+                                "Çoklu kesim listesi dolu; bölmek için önce listeyi temizle."
+                            else
+                                "Videoyu istediğin boyutta parçalara ayırır. Yeniden kodlama yok, kalite kaybı yok.",
+                            color = TextMuted, fontSize = 10.sp
+                        )
+                    }
+                    Switch(
+                        checked = viewModel.splitMode,
+                        onCheckedChange = viewModel::updateSplitMode,
+                        enabled = !viewModel.isTrimming && !viewModel.isMultiCut,
+                        colors = SwitchDefaults.colors(checkedTrackColor = Purple)
+                    )
+                }
+
+                if (viewModel.splitActive) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedTextField(
+                            value = viewModel.splitSizeText,
+                            onValueChange = viewModel::updateSplitSizeText,
+                            label = { Text("Parça boyutu", fontSize = 11.sp) },
+                            singleLine = true,
+                            enabled = !viewModel.isTrimming,
+                            textStyle = TextStyle(fontSize = 15.sp),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Decimal,
+                                imeAction = ImeAction.Done
+                            ),
+                            modifier = Modifier.weight(1f),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = Purple, unfocusedBorderColor = Outline,
+                                focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary
+                            )
+                        )
+                        SplitUnitChip("GB", !viewModel.splitUnitMb, !viewModel.isTrimming) { viewModel.updateSplitUnit(false) }
+                        SplitUnitChip("MB", viewModel.splitUnitMb, !viewModel.isTrimming) { viewModel.updateSplitUnit(true) }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(viewModel.splitSummary, color = TextSec, fontSize = 11.sp)
+                }
+
                 Spacer(Modifier.height(16.dp))
 
                 if (viewModel.resultMessage != null && !viewModel.isTrimming) {
@@ -859,7 +924,10 @@ fun TrimScreen(
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = PurpleLight)
                             Spacer(Modifier.width(10.dp))
-                            Text("Kırpılıyor… %" + viewModel.trimProgress, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                            Text(
+                                (if (viewModel.splitActive) "Bölünüyor… %" else "Kırpılıyor… %") + viewModel.trimProgress,
+                                fontWeight = FontWeight.SemiBold, color = TextPrimary
+                            )
                         }
                         IconButton(
                             onClick = viewModel::cancelTrim,
@@ -872,19 +940,31 @@ fun TrimScreen(
                         }
                     }
                 } else {
+                    val canStart = if (viewModel.splitActive) {
+                        viewModel.splitPartCount > 1 && viewModel.splitTargetBytes > 0L
+                    } else if (viewModel.isMultiCut) {
+                        viewModel.keptDurationMs > 0L
+                    } else {
+                        viewModel.trimEndMs > viewModel.trimStartMs
+                    }
                     Button(
-                        onClick = viewModel::startTrim,
-                        enabled = viewModel.outputFolderUri != null &&
-                            if (viewModel.isMultiCut) viewModel.keptDurationMs > 0L
-                            else viewModel.trimEndMs > viewModel.trimStartMs,
+                        onClick = { if (viewModel.splitActive) viewModel.startSplit() else viewModel.startTrim() },
+                        enabled = viewModel.outputFolderUri != null && canStart,
                         modifier = Modifier.fillMaxWidth().height(50.dp),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Purple, disabledContainerColor = SurfaceHigh)
                     ) {
-                        Icon(Icons.Filled.ContentCut, null, modifier = Modifier.size(20.dp))
+                        Icon(
+                            if (viewModel.splitActive) Icons.Filled.GridView else Icons.Filled.ContentCut,
+                            null, modifier = Modifier.size(20.dp)
+                        )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            if (viewModel.isMultiCut) "ÇOKLU KESİMİ UYGULA" else "KIRPMAYA BAŞLA",
+                            when {
+                                viewModel.splitActive -> "BÖL VE KAYDET"
+                                viewModel.isMultiCut -> "ÇOKLU KESİMİ UYGULA"
+                                else -> "KIRPMAYA BAŞLA"
+                            },
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -1030,6 +1110,29 @@ fun TrimScreen(
                 }
             )
         }
+    }
+}
+
+/**
+ * Bölme panelindeki birim seçici (GB / MB).
+ * Seçili olan mor çerçeve + vurgu rengiyle işaretlenir; boyut serbestçe yazılır.
+ */
+@Composable
+private fun SplitUnitChip(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) Purple.copy(alpha = 0.22f) else Surface)
+            .border(1.dp, if (selected) Purple else Outline, RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled) { onClick() }
+            .padding(horizontal = 14.dp, vertical = 13.dp)
+    ) {
+        Text(
+            label,
+            color = if (selected) PurpleLight else TextSec,
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+        )
     }
 }
 

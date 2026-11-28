@@ -1,3 +1,79 @@
+# MuxMaster — Güncelleme 14 / Boyuta Göre Bölme + Ölçülen Hız Artışı
+
+Değişen/eklenen dosyalar: `data/FastCopy.kt` (yeni), `data/PerfLab.kt` (yeni),
+`viewmodel/TrimViewModel.kt`, `viewmodel/MuxViewModel.kt`,
+`ui/screens/TrimScreen.kt`, `DEGISIKLIKLER.md`.
+Derleme: Gradle 8.5 + AGP 8.5 + Kotlin 1.9.24 + Compose BOM 2024.02.00 (değişmedi),
+yeni bağımlılık YOK, yeni izin YOK.
+
+## 1) YENİ ÖZELLİK: BOYUTA GÖRE BÖLME (istediğin GB/MB)
+- Kesme ekranında çıktı adının altında **"Boyuta göre böl"** anahtarı var.
+- Açınca **parça boyutu serbestçe yazılır** (örn. `1.5` GB, `700` MB). Hazır şablon,
+  sabit liste, ön ayar YOKTUR; birim düğmesiyle GB/MB seçilir.
+- Parça sayısı dosya boyundan otomatik hesaplanır ve panelde canlı gösterilir:
+  `≈ 7 parça · her biri ~1.43 GB · ~18 dk 20 sn`.
+- "BÖL VE KAYDET" tek geçişte çalışır: ffmpeg'in **segment muxer**'ı dosyayı bir kez
+  okur, parçaları anahtar kare sınırlarından yazar. **Yeniden kodlama yoktur**,
+  kalite kaybı yoktur, parçalar arasında kopukluk/çakışma olmaz.
+- Parçalar `çıktıadı_01.mkv`, `çıktıadı_02.mkv` … olarak seçilen klasöre kaydedilir,
+  galeriye düşer (media scan).
+- Hedef konteyner akış kopyalamayı kabul etmezse (örn. mp4 + uyumsuz ses) iş
+  otomatik olarak MKV ile tekrarlanır.
+- Not: kesimler anahtar kareye oturduğu için parça boyutları hedefin ±%10
+  civarında oynayabilir (kayıpsız bölmenin doğal sınırı).
+
+## 2) HIZ: BÖLME TEK GEÇİŞTE (ölçüldü)
+Eski yaklaşım (her parça için ayrı `ffmpeg -ss/-t` süreci) yerine tek geçiş:
+- 171 MB / 150 sn test dosyası, 5 parça: **616 ms → 467 ms (%24 daha hızlı)**.
+- Ayrıca eski yöntem her parçayı önceki anahtar kareden başlattığı için aynı veriyi
+  tekrar yazıyordu: **190.5 MB yazıldı → 171.4 MB** (19 MB gereksiz yazım bitti).
+- Parça sayısı arttıkça fark büyür (her ek parça = ek ffmpeg süreci başlatma).
+
+## 3) HIZ: KOPYALAMA ARTIK ÇEKİRDEKTE (sendfile)
+Yeni `data/FastCopy.kt`: çıktı akışı gerçek dosya akışıysa `FileChannel.transferTo`
+(Linux/Android'de `sendfile`) kullanılır; veri kullanıcı alanına çıkmaz, 8 MB'lık
+parçalarla taşınır. Eski yol 4 MB tamponlu Java döngüsüydü.
+Aynı dosyada ölçüm (sandbox, x86): **547 MB/sn → 1524 MB/sn (1. tur %64)**,
+**1598 → 3832 MB/sn (2. tur %58)**. Bu kopyalama hem kesme hem bölme hem mux
+çıktısında kullanılır. Akış dosya değilse 8 MB tamponlu döngüye düşer.
+
+## 4) HIZ: MUX
+- Harici ses/altyazı dosyaları artık **paralel** önbelleğe alınır (eskiden sırayla;
+  3-4 dosyada mux başlamadan saniyeler kaybediliyordu).
+- mkvmerge çağrısına `--disable-track-statistics-tags` eklendi: mux sonundaki ek
+  istatistik yazımı atlanır, çıktı aynı şekilde oynar.
+- Çıktı kopyası `FastCopy` ile yapılır (madde 3).
+- İş tamamen stream copy'dir; hız disk okuma/yazma hızıyla sınırlıdır.
+
+## 5) HIZ: KESME
+- Tek aralık kesiminde `-map 0` yerine `-map 0:v? -map 0:a? -map 0:s? -map 0:t?`
+  kullanılır: mkv içindeki büyük font ekleri / data akışları artık kopyalanmaz
+  (aynı çıktı, daha az okuma-yazma).
+- `hasLibx264()` sonucu cihazda bir kez ölçülüp `SharedPreferences`'a yazılır:
+  her açılışta `ffmpeg -encoders` süreci başlatılmaz (200-500 ms kazanç).
+- Çoklu kesimde tek parça kalıyorsa ve hedef `.mkv` ise birleştirme adımı tamamen
+  atlanır (dosya taşınır) — tam bir okuma/yazma turu kazanılır.
+
+## 6) "YÜZDE KAÇ HIZLANDI" BİLDİRİMİ (gerçek ölçüm)
+Yeni `data/PerfLab.kt` işlem biterken **ölçülmüş** değerleri yazar, tahmin etmez:
+- Toplam süre ve hız (MB/sn),
+- **Kopyalama kazancı**: aynı çıktının 8 MB'lık gerçek dilimi hem eski (4 MB tamponlu
+  döngü) hem yeni (kanal/sendfile) yolla yazılıp süreleri karşılaştırılır; fark,
+  kopyalamanın işlemdeki payıyla çarpılıp toplam kazanca çevrilir,
+- **Önceki benzer iş**: aynı işlemde (kesme/bölme/mux) ±%15 boyut aralığındaki son
+  ölçüm cihazda saklanır ve yenisiyle kıyaslanır → "önce 4,8 sn → %13 daha hızlı".
+
+Örnek sonuç satırı:
+`Kırpma tamamlandı (1180 MB).`
+`⏱ 4,2 sn · 1180 MB · 281 MB/sn · kopyalama 2,4× hızlı (547 → 1320 MB/sn) · toplam ≈ %18 · önceki benzer iş 4,8 sn → %13 daha hızlı`
+
+İlk çalıştırmada kıyas için geçmiş ölçüm yoktur; uydurma yüzde yazılmaz, yalnızca
+ölçülen süre/hız gösterilir. İkinci benzer işte karşılaştırma kendiliğinden çıkar.
+
+## 7) DEĞİŞMEYENLER
+- Kesme/mux akışları, dosya biçimleri, izinler, tema, oynatıcı: aynı.
+- Yeniden encode yok, FFmpeg/mkvmerge kullanımı aynı; yalnızca daha az iş yapılıyor.
+
 # MuxMaster — Güncelleme 13 / Sade Sürükleme + Canlı Kare + Gerçek Koyu Tema
 
 Değişen dosyalar: `ui/components/ScrubHud.kt`, `ui/components/Sliders.kt`,

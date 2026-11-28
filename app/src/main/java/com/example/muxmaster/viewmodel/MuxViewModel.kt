@@ -15,8 +15,10 @@ import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import com.example.muxmaster.R
 import com.example.muxmaster.data.AppPreferences
+import com.example.muxmaster.data.FastCopy
 import com.example.muxmaster.data.InputAccess
 import com.example.muxmaster.data.NativeTools
+import com.example.muxmaster.data.PerfLab
 import com.example.muxmaster.data.TrackProber
 import com.example.muxmaster.model.AudioTrackItem
 import com.example.muxmaster.model.SubtitleTrackItem
@@ -888,6 +890,10 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
         muxJob = viewModelScope.launch {
             MuxForegroundService.start(app)
             MuxCancelBus.onCancelRequested = { cancelMux() }
+            val startedAt = PerfLab.start()
+            val inputBytes = runCatching { File(video.cachePath).length() }.getOrDefault(0L)
+            var copyMs = 0L
+            var copyGain: PerfLab.CopyGain? = null
             try {
                 isMuxing = true; resultMessage = null; isSuccess = false
                 setProgress(0)
@@ -902,27 +908,57 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                 val enabledAudio = audioTracks.filter { it.isEnabled }
                 val enabledSubs  = subtitleTracks.filter { it.isEnabled }
 
+                // HARİCİ DOSYALAR PARALEL HAZIRLANIR.
+                // Eskiden ses/altyazı dosyaları tek tek (sırayla) önbelleğe kopyalanıyordu;
+                // 3-4 dosyalık bir mux'ta bu, muxlama başlamadan saniyeler kaybettiriyordu.
+                // Dosyalar birbirinden bağımsız olduğu için eşzamanlı kopyalama güvenlidir
+                // ve toplam bekleme süresi en yavaş dosyanın süresine iner.
                 val preparedAudio = mutableListOf<AudioTrackItem>()
-                for ((i, track) in enabledAudio.withIndex()) {
-                    if (track.source == TrackSource.NEW_FILE && track.fileCachePath.isNotBlank() && File(track.fileCachePath).exists()) {
-                        preparedAudio.add(track)
-                    } else if (track.source == TrackSource.NEW_FILE && track.fileUri != null) {
+                val audioCopies = enabledAudio.map { track ->
+                    val uri = track.fileUri
+                    val alreadyCached = track.fileCachePath.isNotBlank() && File(track.fileCachePath).exists()
+                    if (track.source == TrackSource.NEW_FILE && !alreadyCached && uri != null) {
                         val ext = extensionFromName(track.fileDisplayName)
-                        val cp = withContext(Dispatchers.IO) { copyUriToCache(track.fileUri, "new_audio_${track.id}.$ext") }
-                        if (cp == null) { resultMessage = app.getString(R.string.err_audio_read_failed, track.fileDisplayName); return@launch }
-                        runTempFiles.add(File(cp)); preparedAudio.add(track.copy(fileCachePath = cp))
-                    } else preparedAudio.add(track)
+                        async(Dispatchers.IO) { copyUriToCache(uri, "new_audio_${track.id}.$ext") }
+                    } else null
+                }
+                audioCopies.forEachIndexed { i, deferred ->
+                    val track = enabledAudio[i]
+                    if (deferred == null) {
+                        preparedAudio.add(track)
+                    } else {
+                        val cp = deferred.await()
+                        if (cp == null) {
+                            resultMessage = app.getString(R.string.err_audio_read_failed, track.fileDisplayName)
+                            return@launch
+                        }
+                        runTempFiles.add(File(cp))
+                        preparedAudio.add(track.copy(fileCachePath = cp))
+                    }
                     setProgress((2 + (i + 1) * 6 / enabledAudio.size.coerceAtLeast(1)).coerceAtMost(8))
                 }
 
                 val preparedSubs = mutableListOf<SubtitleTrackItem>()
-                for ((i, track) in enabledSubs.withIndex()) {
-                    if (track.source == TrackSource.NEW_FILE && track.fileUri != null) {
+                val subCopies = enabledSubs.map { track ->
+                    val uri = track.fileUri
+                    if (track.source == TrackSource.NEW_FILE && uri != null) {
                         val ext = extensionFromName(track.fileDisplayName)
-                        val cp = withContext(Dispatchers.IO) { copyUriToCache(track.fileUri, "new_sub_${track.id}.$ext") }
-                        if (cp == null) { resultMessage = app.getString(R.string.err_sub_read_failed, track.fileDisplayName); return@launch }
-                        runTempFiles.add(File(cp)); preparedSubs.add(track.copy(fileCachePath = cp))
-                    } else preparedSubs.add(track)
+                        async(Dispatchers.IO) { copyUriToCache(uri, "new_sub_${track.id}.$ext") }
+                    } else null
+                }
+                subCopies.forEachIndexed { i, deferred ->
+                    val track = enabledSubs[i]
+                    if (deferred == null) {
+                        preparedSubs.add(track)
+                    } else {
+                        val cp = deferred.await()
+                        if (cp == null) {
+                            resultMessage = app.getString(R.string.err_sub_read_failed, track.fileDisplayName)
+                            return@launch
+                        }
+                        runTempFiles.add(File(cp))
+                        preparedSubs.add(track.copy(fileCachePath = cp))
+                    }
                     setProgress((8 + (i + 1) * 2 / enabledSubs.size.coerceAtLeast(1)).coerceAtMost(10))
                 }
 
@@ -948,8 +984,24 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
 
                 val args = buildMkvmergeArgs(video, preparedAudio, audioPlans, preparedSubs, subPlans, tempOutput.absolutePath)
 
-                val execResult = NativeTools.run(app, NativeTools.mkvmergePath(app), args) { p ->
+                val progressCb: (Int) -> Unit = { p ->
                     viewModelScope.launch { setProgress((15 + (p * 70 / 100)).coerceIn(15, 85)) }
+                }
+                var execResult = NativeTools.run(app, NativeTools.mkvmergePath(app), args, progressCb)
+                // GÜVENLİK AĞI: çok eski bir mkvmerge "--disable-track-statistics-tags"
+                // seçeneğini tanımazsa komut bayraksız bir kez daha denenir. Muxlama
+                // hiçbir koşulda yalnızca bu yüzden başarısız olmaz.
+                if (execResult.exitCode != 0 && execResult.exitCode != 1 &&
+                    execResult.output.contains("unknown", ignoreCase = true)
+                ) {
+                    runCatching { tempOutput.delete() }
+                    setProgress(15)
+                    execResult = NativeTools.run(
+                        app,
+                        NativeTools.mkvmergePath(app),
+                        args.filterNot { it == "--disable-track-statistics-tags" },
+                        progressCb
+                    )
                 }
                 setProgress(85)
 
@@ -972,36 +1024,36 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                 val finalName = if (rawName.endsWith(".mkv", true)) rawName else "$rawName.mkv"
                 val finalBytes = tempOutput.length()
 
+                // HIZLI KOPYALAMA: 4 MB'lık Java döngüsü yerine çekirdeğin kendi kopyalama
+                // yolu (FileChannel.transferTo / sendfile) kullanılır. Veri kullanıcı
+                // alanına çıkmadan taşınır; GB'lık dosyalarda fark belirgindir.
+                val copyStart = System.nanoTime()
                 val copyOk = withContext(Dispatchers.IO) {
                     try {
                         val outDoc = DocumentFile.fromTreeUri(app, outFolder)?.createFile("video/x-matroska", finalName)
                         val outUri = outDoc?.uri ?: return@withContext false
-                        app.contentResolver.openOutputStream(outUri)?.use { o ->
-                            tempOutput.inputStream().use { input ->
-                                val buffer = ByteArray(4 * 1024 * 1024)
-                                var copied = 0L
-                                var lastPct = -1
-                                while (true) {
-                                    val read = input.read(buffer)
-                                    if (read <= 0) break
-                                    o.write(buffer, 0, read)
-                                    copied += read
-                                    val within = if (finalBytes > 0) ((copied.toFloat() / finalBytes) * 11f).toInt() else 11
-                                    val pct = (88 + within).coerceIn(88, 99)
-                                    if (pct != lastPct) { lastPct = pct; setProgress(pct, app.getString(R.string.notif_saving_output)) }
-                                }
-                            }
-                        } ?: return@withContext false
+                        val stream = app.contentResolver.openOutputStream(outUri) ?: return@withContext false
+                        val copied = stream.use { o -> FastCopy.copyTo(tempOutput, o) }
+                        if (!copied) return@withContext false
                         triggerMediaScan(outUri)
                         true
                     } catch (_: Exception) { false }
+                }
+                copyMs = (System.nanoTime() - copyStart) / 1_000_000L
+                // Kazancı ÖLÇ: aynı çıktının 8 MB'lık dilimi eski ve yeni yolla yazılır.
+                if (copyOk) {
+                    copyGain = withContext(Dispatchers.IO) { PerfLab.measureCopyGain(app, tempOutput) }
                 }
 
                 withContext(Dispatchers.IO) { runTempFiles.forEach { runCatching { InputAccess.release(it.path) } } }
                 setProgress(100)
 
                 if (copyOk) {
-                    resultMessage = app.getString(R.string.result_mux_success, finalBytes / (1024f*1024f))
+                    val totalMs = PerfLab.elapsedMs(startedAt)
+                    val previousMs = PerfLab.previousMs(app, "mux", inputBytes)
+                    PerfLab.saveSample(app, "mux", inputBytes, totalMs)
+                    resultMessage = app.getString(R.string.result_mux_success, finalBytes / (1024f*1024f)) +
+                        "\n" + PerfLab.summary(totalMs, finalBytes, previousMs, copyGain, copyMs)
                     isSuccess = true
                 } else {
                     resultMessage = app.getString(R.string.err_save_to_folder_failed)
@@ -1070,7 +1122,10 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
         subTracks: List<SubtitleTrackItem>, subPlans: List<TrackPlan>,
         outputPath: String
     ): List<String> {
-        val args = mutableListOf("--gui-mode", "-o", outputPath)
+        // HIZ NOTU: "--disable-track-statistics-tags" mux sonunda yapılan ek istatistik
+        // yazımını atlar (çıktı aynı şekilde oynar). Kalan iş tamamen stream copy'dir,
+        // yeniden kodlama yoktur; hız disk okuma/yazma hızıyla sınırlıdır.
+        val args = mutableListOf("--gui-mode", "--disable-track-statistics-tags", "-o", outputPath)
 
         val sourceAudioIds = mutableListOf<Int>()
         val sourceSubIds = mutableListOf<Int>()

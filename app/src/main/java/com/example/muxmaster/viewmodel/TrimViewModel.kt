@@ -11,7 +11,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.example.muxmaster.data.AppPreferences
+import com.example.muxmaster.data.FastCopy
 import com.example.muxmaster.data.FrameClock
+import com.example.muxmaster.data.PerfLab
 import com.example.muxmaster.data.InputAccess
 import com.example.muxmaster.data.TrackProber
 import com.example.muxmaster.model.TimeRange
@@ -89,6 +91,111 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
     fun updatePreciseCut(v: Boolean) { preciseCut = v }
     private var x264Checked = false
     private var x264Available = false
+
+    // ── BOYUTA GÖRE BÖLME (SPLIT) ───────────────────────────────────────────
+    /**
+     * Açıkken ana düğme kesmek yerine BÖLER: video, kullanıcının yazdığı boyuta
+     * göre (örn. 1.5 GB, 700 MB) parçalara ayrılır.
+     *
+     * Hazır şablon / sabit seçenek YOKTUR: boyut serbestçe yazılır, parça sayısı
+     * dosya boyundan otomatik hesaplanır.
+     *
+     * Bölme TEK GEÇİŞTE yapılır: dosya bir kez okunur, ffmpeg'in "segment" muxer'ı
+     * parçaları anahtar kare sınırlarından yazar. Yeniden kodlama yoktur (kalite
+     * kaybı yok). Her parçayı ayrı ayrı "-ss/-t" ile kesmek dosyayı N kez okumak
+     * ve her parça için ayrı ffmpeg süreci başlatmak demekti; tek geçiş hem daha
+     * hızlı hem de parçalar arasında kopukluk bırakmaz.
+     */
+    var splitMode by mutableStateOf(false)
+        private set
+
+    /** Kullanıcının yazdığı parça boyutu (serbest metin: "1.5", "1,5", "750"). */
+    var splitSizeText by mutableStateOf("1.5")
+        private set
+
+    /** true: MB, false: GB */
+    var splitUnitMb by mutableStateOf(false)
+        private set
+
+    fun updateSplitMode(v: Boolean) { if (!isTrimming) splitMode = v }
+
+    /**
+     * Bölme gerçekten etkin mi? Çoklu kesim listesi doluyken (MAKAS ile eklenmiş
+     * aralıklar varken) bölme devre dışı kalır: iki iş aynı anda çalıştırılmaz.
+     */
+    val splitActive: Boolean get() = splitMode && !isMultiCut
+
+    fun updateSplitSizeText(t: String) {
+        splitSizeText = t.filter { it.isDigit() || it == '.' || it == ',' }.take(7)
+    }
+
+    fun updateSplitUnit(useMb: Boolean) { splitUnitMb = useMb }
+
+    /** Kaynak dosyanın gerçek boyu (bayt); önbellekteki kopyadan okunur. */
+    val sourceBytes: Long
+        get() {
+            val path = videoFile?.cachePath ?: return 0L
+            if (path.isBlank()) return 0L
+            return runCatching { File(path).length() }.getOrDefault(0L)
+        }
+
+    /** Yazılan boyutun bayt karşılığı (geçersizse 0). */
+    val splitTargetBytes: Long
+        get() {
+            val v = splitSizeText.replace(',', '.').toDoubleOrNull() ?: return 0L
+            if (v <= 0.0) return 0L
+            val unit = if (splitUnitMb) 1024.0 * 1024.0 else 1024.0 * 1024.0 * 1024.0
+            return (v * unit).toLong()
+        }
+
+    /** Hedef boyuta göre parça sayısı: dosya boyu / hedef (yukarı yuvarlanır). */
+    val splitPartCount: Int
+        get() {
+            val total = sourceBytes
+            val target = splitTargetBytes
+            if (total <= 0L || target <= 0L) return 1
+            return ((total + target - 1) / target).toInt().coerceIn(1, MAX_SPLIT_PARTS)
+        }
+
+    /** Parça başına yaklaşık süre (ms). */
+    val splitPartDurationMs: Long
+        get() {
+            val dur = videoFile?.durationMs ?: 0L
+            val n = splitPartCount
+            if (dur <= 0L || n <= 0) return 0L
+            return dur / n
+        }
+
+    /** Bölme panelindeki özet: "≈ 7 parça · her biri ~1.43 GB · ~18 dk 20 sn". */
+    val splitSummary: String
+        get() {
+            val total = sourceBytes
+            val target = splitTargetBytes
+            if (total <= 0L) return "Dosya boyu okunamadı."
+            if (target <= 0L) return "Geçerli bir boyut yaz (örn. 1.5 GB veya 700 MB)."
+            if (target >= total) return "Hedef boyut dosyadan büyük; bölmeye gerek yok."
+            val n = splitPartCount
+            val eachMb = total.toDouble() / n / (1024.0 * 1024.0)
+            val eachText = if (eachMb >= 1024.0)
+                String.format(Locale.getDefault(), "%.2f GB", eachMb / 1024.0)
+            else
+                String.format(Locale.getDefault(), "%.0f MB", eachMb)
+            return String.format(
+                Locale.getDefault(),
+                "≈ %d parça · her biri ~%s · ~%s · kesimler anahtar kareye oturduğu için boyut ±%%10 oynayabilir",
+                n, eachText, formatDurationShort(splitPartDurationMs)
+            )
+        }
+
+    private fun formatDurationShort(ms: Long): String {
+        if (ms <= 0L) return "—"
+        val totalSec = ms / 1000L
+        val h = totalSec / 3600L
+        val m = (totalSec % 3600L) / 60L
+        val sec = totalSec % 60L
+        return if (h > 0L) String.format(Locale.US, "%d sa %02d dk", h, m)
+        else String.format(Locale.US, "%d dk %02d sn", m, sec)
+    }
 
     // ── ÇOKLU KESİM (MAKAS) ─────────────────────────────────────────────────
     /**
@@ -603,6 +710,10 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
         trimJob = viewModelScope.launch {
             MuxForegroundService.start(app)
             MuxCancelBus.onCancelRequested = { cancelTrim() }
+            val startedAt = PerfLab.start()
+            val inputBytes = sourceBytes
+            var copyMs = 0L
+            var copyGain: PerfLab.CopyGain? = null
             try {
                 isTrimming = true; resultMessage = null; isSuccess = false; trimProgress = 0
                 MuxForegroundService.update(app, 0, "Kırpılıyor…")
@@ -675,7 +786,14 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                             "-ss", String.format(Locale.US, "%.3f", snappedStartSec),
                             "-i", video.cachePath,
                             "-t", String.format(Locale.US, "%.3f", durationSec),
-                            "-map", if (video.isAudioOnly) "0:a" else "0",
+                            // Yalnızca gerçek video/ses/altyazı/ek dosya akışları kopyalanır.
+                            // Eski kod "-map 0" ile TÜM akışları (mkv içindeki büyük font
+                            // ekleri, zaman kodu/data akışları dahil) taşıyordu; bu, gereksiz
+                            // okuma/yazma demekti. Aynı çıktı, daha az veri.
+                            "-map", if (video.isAudioOnly) "0:a?" else "0:v?",
+                            "-map", "0:a?",
+                            "-map", "0:s?",
+                            "-map", "0:t?",
                             "-c", "copy",
                             "-avoid_negative_ts", "make_zero",
                             tempOutput.absolutePath
@@ -698,21 +816,29 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                 } else {
                     val finalSizeBytes = tempOutput.length()
                     val mime = mimeTypeFor(outputFileName)
+                    val copyStart = System.nanoTime()
                     val copyOk = withContext(Dispatchers.IO) {
                         try {
                             val outDoc = DocumentFile.fromTreeUri(app, outFolder)?.createFile(mime, outputFileName)
                             val outUri = outDoc?.uri ?: return@withContext false
-                            app.contentResolver.openOutputStream(outUri)?.use { out ->
-                                tempOutput.inputStream().use { input -> input.copyTo(out, 8 * 1024 * 1024) }
-                            } ?: return@withContext false
+                            val stream = app.contentResolver.openOutputStream(outUri) ?: return@withContext false
+                            val copied = stream.use { out -> FastCopy.copyTo(tempOutput, out) }
+                            if (!copied) return@withContext false
                             triggerMediaScan(outUri, mime)
                             true
                         } catch (e: Exception) { false }
                     }
+                    copyMs = (System.nanoTime() - copyStart) / 1_000_000L
+                    // Kazancı ÖLÇ: aynı çıktı dosyasının 8 MB'lık dilimi hem eski (4 MB
+                    // tamponlu döngü) hem yeni (kanal/sendfile) yolla yazılıp süreleri
+                    // karşılaştırılır. Raporlanan yüzde bu ölçüme dayanır.
+                    if (copyOk) {
+                        copyGain = withContext(Dispatchers.IO) { PerfLab.measureCopyGain(app, tempOutput) }
+                    }
                     runCatching { tempOutput.delete() }
 
                     trimProgress = 100
-                    resultMessage = if (copyOk) {
+                    val baseMessage = if (copyOk) {
                         if (isMultiCut) {
                             String.format(
                                 Locale.getDefault(),
@@ -731,6 +857,20 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                     } else {
                         "Dosya kaydedilemedi."
                     }
+                    if (copyOk) {
+                        val totalMs = PerfLab.elapsedMs(startedAt)
+                        val previousMs = PerfLab.previousMs(app, "trim", inputBytes)
+                        PerfLab.saveSample(app, "trim", inputBytes, totalMs)
+                        resultMessage = baseMessage + "\n" + PerfLab.summary(
+                            totalMs = totalMs,
+                            processedBytes = finalSizeBytes,
+                            previousMs = previousMs,
+                            copyGain = copyGain,
+                            copyMs = copyMs
+                        )
+                    } else {
+                        resultMessage = baseMessage
+                    }
                     isSuccess = copyOk
                 }
             } catch (c: CancellationException) {
@@ -744,13 +884,215 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Paketteki ffmpeg'de libx264 encoder'ı var mı? (bir kez kontrol edilir) */
+    // ── BOYUTA GÖRE BÖLME ───────────────────────────────────────────────────
+
+    /**
+     * Videoyu kullanıcının yazdığı parça boyutuna göre böler (örn. her parça 1.5 GB).
+     *
+     * Akış: TEK ffmpeg geçişi (segment muxer + stream copy, yeniden kodlama yok) ->
+     * parçalar önbelleğe yazılır -> her parça çıktı klasörüne hızlı kopyalamayla
+     * taşınır -> gerçek süreler ölçülüp raporlanır.
+     *
+     * Parça sayısı dosya boyundan hesaplanır (boyu / hedef); her parçanın süresi
+     * toplam sürenin 1/parçaSayısı kadardır, böylece boyutlar hedefe yakın çıkar.
+     */
+    fun startSplit() {
+        val video = videoFile
+        val outFolder = outputFolderUri
+        if (video == null) { resultMessage = "Önce bir video seç."; isSuccess = false; return }
+        if (outFolder == null) { resultMessage = "Önce çıktı klasörü seç."; isSuccess = false; return }
+        if (isTrimming) return
+        if (isMultiCut) {
+            resultMessage = "Çoklu kesim listesi dolu; bölmek için önce listeyi temizle."
+            isSuccess = false
+            return
+        }
+
+        val inputBytes = sourceBytes
+        val target = splitTargetBytes
+        if (inputBytes <= 0L) { resultMessage = "Dosya boyu okunamadı."; isSuccess = false; return }
+        if (target <= 0L) {
+            resultMessage = "Geçerli bir parça boyutu yaz (örn. 1.5 GB veya 700 MB)."
+            isSuccess = false
+            return
+        }
+        if (target < MIN_SPLIT_BYTES) {
+            resultMessage = "Parça boyutu en az 20 MB olmalı."
+            isSuccess = false
+            return
+        }
+        if (target >= inputBytes) {
+            resultMessage = "Hedef boyut dosyadan büyük; bölmeye gerek yok."
+            isSuccess = false
+            return
+        }
+        if (video.durationMs <= 0L) {
+            resultMessage = "Video süresi okunamadı."
+            isSuccess = false
+            return
+        }
+        val partCount = splitPartCount
+        if (partCount < 2) {
+            resultMessage = "Hedef boyut dosyadan büyük; bölmeye gerek yok."
+            isSuccess = false
+            return
+        }
+
+        trimJob = viewModelScope.launch {
+            MuxForegroundService.start(app)
+            MuxCancelBus.onCancelRequested = { cancelTrim() }
+            val startedAt = PerfLab.start()
+            var copyMs = 0L
+            var copyGain: PerfLab.CopyGain? = null
+            val dir = workDir()
+            val stamp = System.currentTimeMillis()
+            var produced: List<File> = emptyList()
+            try {
+                isTrimming = true; resultMessage = null; isSuccess = false; trimProgress = 0
+                MuxForegroundService.update(app, 0, "Bölünüyor…")
+
+                var ext = extensionFromName(outputFileName).ifBlank { "mkv" }
+                if (!SPLIT_EXTS.contains(ext)) ext = "mkv"
+                val segmentSec = (video.durationMs / 1000.0) / partCount
+
+                produced = splitSegments(video, dir, stamp, ext, segmentSec)
+                if (produced.isEmpty() && ext != "mkv") {
+                    // Hedef konteyner akış kopyalamayı kabul etmediyse (örn. mp4 + uyumsuz
+                    // ses kodeği) aynı iş MKV ile tekrarlanır: kalite kaybı olmadan bölünür.
+                    MuxForegroundService.update(app, 0, "Konteyner uygun değil, MKV ile bölünüyor…")
+                    trimProgress = 0
+                    resultMessage = null
+                    ext = "mkv"
+                    produced = splitSegments(video, dir, stamp, "mkv", segmentSec)
+                }
+                if (produced.isEmpty()) {
+                    if (resultMessage.isNullOrBlank()) resultMessage = "Bölme başarısız oldu."
+                    isSuccess = false
+                    return@launch
+                }
+
+                val base = outputFileName.substringBeforeLast('.', outputFileName).ifBlank { "video" }
+                val mime = mimeTypeFor("part.$ext")
+                val copyStart = System.nanoTime()
+                var saved = 0
+                var savedBytes = 0L
+                for ((index, part) in produced.withIndex()) {
+                    val name = String.format(Locale.US, "%s_%02d.%s", base, index + 1, ext)
+                    val ok = withContext(Dispatchers.IO) { saveToOutputFolder(outFolder, part, name, mime) }
+                    if (!ok) {
+                        resultMessage = "Parça ${index + 1}/${produced.size} kaydedilemedi."
+                        isSuccess = false
+                        return@launch
+                    }
+                    saved++
+                    savedBytes += part.length()
+                    trimProgress = 94 + ((index + 1) * 5 / produced.size)
+                    MuxForegroundService.update(app, trimProgress, "Parça ${index + 1}/${produced.size} kaydediliyor…")
+                }
+                copyMs = (System.nanoTime() - copyStart) / 1_000_000L
+                copyGain = withContext(Dispatchers.IO) { PerfLab.measureCopyGain(app, produced.first()) }
+
+                trimProgress = 100
+                val totalMs = PerfLab.elapsedMs(startedAt)
+                val previousMs = PerfLab.previousMs(app, "split", inputBytes)
+                PerfLab.saveSample(app, "split", inputBytes, totalMs)
+                val eachMb = if (saved > 0) savedBytes.toDouble() / saved / (1024.0 * 1024.0) else 0.0
+                resultMessage = String.format(
+                    Locale.getDefault(),
+                    "✅ %d parça kaydedildi (her biri ~%.0f MB, toplam %.0f MB).",
+                    saved, eachMb, savedBytes / (1024.0 * 1024.0)
+                ) + "\n" + PerfLab.summary(totalMs, inputBytes, previousMs, copyGain, copyMs)
+                isSuccess = true
+            } catch (c: CancellationException) {
+                resultMessage = "İptal edildi."; isSuccess = false
+                throw c
+            } finally {
+                produced.forEach { runCatching { it.delete() } }
+                isTrimming = false
+                MuxCancelBus.onCancelRequested = null
+                MuxForegroundService.stop(app, resultMessage, isSuccess)
+            }
+        }
+    }
+
+    /**
+     * Bölmeyi TEK ffmpeg geçişiyle yapar: segment muxer dosyayı bir kez okur ve
+     * parçaları anahtar kare sınırlarından yazar. Başarısızsa yarım kalan parçalar
+     * silinir ve boş liste döner (çağıran MKV ile tekrar dener).
+     */
+    private suspend fun splitSegments(
+        video: VideoFile,
+        dir: File,
+        stamp: Long,
+        ext: String,
+        segmentSec: Double
+    ): List<File> {
+        val prefix = "split_${stamp}_"
+        dir.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { runCatching { it.delete() } }
+        val pattern = File(dir, prefix + "%03d." + ext).absolutePath
+        val args = arrayOf(
+            "-y",
+            "-i", video.cachePath,
+            "-map", "0:v?",
+            "-map", "0:a?",
+            "-map", "0:s?",
+            "-map", "0:t?",
+            "-c", "copy",
+            "-map_chapters", "-1",
+            "-f", "segment",
+            "-segment_time", fmt3(segmentSec.coerceAtLeast(1.0)),
+            "-reset_timestamps", "1",
+            "-avoid_negative_ts", "make_zero",
+            pattern
+        )
+        val rc = runFfmpegAsync(args, video.durationMs) { pct ->
+            trimProgress = pct.coerceIn(0, 93)
+            MuxForegroundService.update(app, trimProgress, "Bölünüyor… %$trimProgress")
+        }
+        if (rc != 0) {
+            dir.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { runCatching { it.delete() } }
+            return emptyList()
+        }
+        return dir.listFiles()
+            ?.filter { it.name.startsWith(prefix) && it.length() > 0L }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+    }
+
+    /** Tek bir parçayı çıktı klasörüne (SAF) hızlı kopyalamayla yazar. */
+    private fun saveToOutputFolder(folder: Uri, src: File, name: String, mime: String): Boolean {
+        return try {
+            val doc = DocumentFile.fromTreeUri(app, folder)?.createFile(mime, name) ?: return false
+            val stream = app.contentResolver.openOutputStream(doc.uri) ?: return false
+            val copied = stream.use { out -> FastCopy.copyTo(src, out) }
+            if (copied) triggerMediaScan(doc.uri, mime)
+            copied
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Paketteki ffmpeg'de libx264 encoder'ı var mı?
+     *
+     * HIZ: eskiden her uygulama açılışında ilk hassas kesimde `ffmpeg -encoders`
+     * ayrı bir süreç olarak çalıştırılıyordu (200-500 ms bekleme). Sonuç cihaza
+     * özgü ve değişmediği için bir kez ölçülüp SharedPreferences'a yazılır; sonraki
+     * açılışlarda süreç hiç başlatılmaz.
+     */
     private fun hasLibx264(): Boolean {
         if (!x264Checked) {
-            x264Available = try {
-                val out = FFmpegKit.execute("-hide_banner -encoders").output ?: ""
-                out.contains(" libx264 ")
-            } catch (_: Throwable) { false }
+            val perf = app.getSharedPreferences("muxmaster_perf", android.content.Context.MODE_PRIVATE)
+            x264Available = when (perf.getInt(KEY_X264, -1)) {
+                1 -> true
+                0 -> false
+                else -> try {
+                    val out = FFmpegKit.execute("-hide_banner -encoders").output ?: ""
+                    val has = out.contains(" libx264 ")
+                    perf.edit().putInt(KEY_X264, if (has) 1 else 0).apply()
+                    has
+                } catch (_: Throwable) { false }
+            }
             x264Checked = true
         }
         return x264Available
@@ -839,6 +1181,18 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
             }
 
             if (parts.isEmpty()) return false
+
+            // TEK PARÇA: gereksiz tam okuma/yazma yapılmaz. Parça zaten .mkv ve hedef de
+            // .mkv ise dosya doğrudan taşınır (birleştirme adımı tamamen atlanır).
+            if (parts.size == 1 && tempOutput.extension.equals("mkv", ignoreCase = true)) {
+                trimProgress = 97
+                MuxForegroundService.update(app, 97, "Parça hazırlanıyor…")
+                val moved = runCatching { parts[0].renameTo(tempOutput) }.getOrDefault(false)
+                if (moved) {
+                    parts.clear()
+                    return true
+                }
+            }
 
             val listFile = File(dir, "concat_$stamp.txt")
             val builder = StringBuilder("ffconcat version 1.0\n")
@@ -1023,6 +1377,14 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
         private const val DEFAULT_CUT_LENGTH_MS = 10_000L
         /** Makas, seçili aralığı kesim olarak eklemek için en az bu süreyi ister. */
         private const val MIN_SELECTION_MS = 500L
+        /** Boyuta göre bölmede kabul edilen en küçük parça boyu (20 MB). */
+        private const val MIN_SPLIT_BYTES = 20L * 1024L * 1024L
+        /** Tek işlemde üretilebilecek en fazla parça sayısı (yanlış yazım koruması). */
+        private const val MAX_SPLIT_PARTS = 60
+        /** Segment muxer'ın güvenle böldüğü konteynerler. */
+        private val SPLIT_EXTS = setOf("mkv", "mp4", "mov", "ts")
+        /** libx264 varlığının cihazda bir kez ölçülüp saklandığı anahtar. */
+        private const val KEY_X264 = "has_libx264"
         private val MEDIA_EXTS = setOf(
             "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "mts", "flv", "wmv", "3gp", "mpg", "mpeg",
             "mp3", "m4a", "aac", "opus", "ogg", "oga", "flac", "wav", "wma", "mka", "ac3", "eac3", "dts"
