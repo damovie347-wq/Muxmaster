@@ -62,6 +62,7 @@ import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.SubtitlesOff
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VolumeOff
@@ -142,6 +143,9 @@ import com.example.muxmaster.ui.components.FRAME_TIMELINE_MAX_ZOOM
 import com.example.muxmaster.ui.components.FrameTrimTimeline
 import com.example.muxmaster.ui.components.MuxSeekSlider
 import com.example.muxmaster.ui.components.VideoCard
+import com.example.muxmaster.ui.components.VideoFilters
+import com.example.muxmaster.ui.components.VideoFiltersPanel
+import com.example.muxmaster.ui.components.applyVideoFiltersToTextureView
 import com.example.muxmaster.ui.theme.*
 import com.example.muxmaster.viewmodel.TrimViewModel
 import java.io.File
@@ -2947,6 +2951,7 @@ internal fun VideoSurface(
     panXProvider: () -> Float = { 0f },
     panYProvider: () -> Float = { 0f },
     allowSurfaceView: Boolean = true,
+    filters: VideoFilters = VideoFilters(),
     onBaseMetrics: ((baseWpx: Float, baseHpx: Float, cwPx: Float, chPx: Float) -> Unit)? = null
 ) {
     val density = LocalDensity.current
@@ -3026,6 +3031,7 @@ internal fun VideoSurface(
                             tv.isOpaque = true
                             tv.tag = player
                             player.setVideoTextureView(tv)
+                            applyVideoFiltersToTextureView(tv, filters)
                         }
                     },
                     update = { tv ->
@@ -3033,8 +3039,11 @@ internal fun VideoSurface(
                             tv.tag = player
                             player.setVideoTextureView(tv)
                         }
+                        applyVideoFiltersToTextureView(tv, filters)
                     },
                     onRelease = { tv ->
+                        if (Build.VERSION.SDK_INT >= 31) runCatching { tv.setRenderEffect(null) }
+                        runCatching { tv.setLayerPaint(null) }
                         if (tv.tag === player) {
                             player.clearVideoTextureView(tv)
                         }
@@ -3978,6 +3987,7 @@ internal class SlotPlayerHolder(
     var videoWpx: Int by mutableIntStateOf(0)
     var videoHpx: Int by mutableIntStateOf(0)
     var scaleMode: ScaleMode by mutableStateOf(ScaleMode.FIT)
+    var filters: VideoFilters by mutableStateOf(VideoFilters())
     var speed: Float by mutableFloatStateOf(1f)
     var muted: Boolean by mutableStateOf(false)
     var tracks: Tracks by mutableStateOf(Tracks.EMPTY)
@@ -4961,6 +4971,7 @@ private fun SingleOrFocusedPlayerContent(
 ) {
     val context = LocalContext.current
     var showRing by remember { mutableStateOf(false) }
+    var showFiltersPanel by remember { mutableStateOf(false) }
 
     // Yerel videolarda sarma sırasında gereksiz yüklenme halkası göstermemek için:
     // Bulut/ağ akışlarında 350ms, yerel dosyalarda yalnızca 1000ms'yi aşarsa gösterilir.
@@ -5002,6 +5013,8 @@ private fun SingleOrFocusedPlayerContent(
                 zoomProvider = { holder.zoom },
                 panXProvider = { holder.panX },
                 panYProvider = { holder.panY },
+                allowSurfaceView = holder.filters.isDefault,
+                filters = holder.filters,
                 onBaseMetrics = { bw, bh, cw, ch ->
                     holder.updateBaseMetrics(bw, bh, cw, ch)
                 }
@@ -5543,6 +5556,20 @@ private fun SingleOrFocusedPlayerContent(
                         IconButton(
                             onClick = {
                                 onInteraction()
+                                showFiltersPanel = !showFiltersPanel
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.Tune,
+                                contentDescription = "Filtreler",
+                                tint = if (showFiltersPanel || !holder.filters.isDefault) PlayerTurquoise else Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                onInteraction()
                                 holder.toggleMute()
                             },
                             modifier = Modifier.size(34.dp)
@@ -5662,6 +5689,24 @@ private fun SingleOrFocusedPlayerContent(
                 }
             }
         }
+
+        if (showFiltersPanel) {
+            VideoFiltersPanel(
+                filters = holder.filters,
+                onChange = {
+                    onInteraction()
+                    holder.filters = it
+                },
+                onReset = {
+                    onInteraction()
+                    holder.filters = VideoFilters()
+                },
+                onClose = { showFiltersPanel = false },
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 16.dp, top = 16.dp, bottom = if (controlsVisible) 112.dp else 16.dp)
+            )
+        }
     }
 }
 
@@ -5713,7 +5758,8 @@ private fun MultiGridVideoCell(
             videoWpx = holder.videoWpx,
             videoHpx = holder.videoHpx,
             mode = holder.scaleMode,
-            allowSurfaceView = (holder.scaleMode == ScaleMode.FIT || holder.scaleMode == ScaleMode.STRETCH),
+            allowSurfaceView = (holder.scaleMode == ScaleMode.FIT || holder.scaleMode == ScaleMode.STRETCH) && holder.filters.isDefault,
+            filters = holder.filters,
             modifier = Modifier.fillMaxSize()
         )
 
