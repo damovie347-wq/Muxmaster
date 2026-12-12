@@ -3991,6 +3991,14 @@ internal class SlotPlayerHolder(
     var filters: VideoFilters by mutableStateOf(loadSavedVideoFilters(appContext))
         private set
 
+    fun previewFilters(newFilters: VideoFilters) {
+        filters = newFilters
+    }
+
+    fun commitFilters() {
+        saveVideoFilters(appContext, filters)
+    }
+
     fun updateFilters(newFilters: VideoFilters) {
         filters = newFilters
         saveVideoFilters(appContext, newFilters)
@@ -5011,7 +5019,7 @@ private fun SingleOrFocusedPlayerContent(
                 zoomProvider = { holder.zoom },
                 panXProvider = { holder.panX },
                 panYProvider = { holder.panY },
-                allowSurfaceView = holder.filters.isDefault && !showFiltersPanel,
+                allowSurfaceView = holder.isHdrContent && holder.filters.isDefault && !showFiltersPanel,
                 filters = holder.filters,
                 onBaseMetrics = { bw, bh, cw, ch ->
                     holder.updateBaseMetrics(bw, bh, cw, ch)
@@ -5691,15 +5699,19 @@ private fun SingleOrFocusedPlayerContent(
         if (showFiltersPanel) {
             VideoFiltersPanel(
                 filters = holder.filters,
-                onChange = {
+                onChange = { holder.previewFilters(it) },
+                onChangeFinished = {
                     onInteraction()
-                    holder.updateFilters(it)
+                    holder.commitFilters()
                 },
                 onReset = {
                     onInteraction()
                     holder.updateFilters(VideoFilters())
                 },
-                onClose = { showFiltersPanel = false },
+                onClose = {
+                    holder.commitFilters()
+                    showFiltersPanel = false
+                },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(start = 16.dp, end = 20.dp, top = 16.dp, bottom = 20.dp)

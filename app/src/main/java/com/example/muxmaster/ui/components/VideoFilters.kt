@@ -34,7 +34,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,6 +51,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.util.WeakHashMap
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -54,8 +59,6 @@ import kotlin.math.sin
 
 /**
  * Gerçek zamanlı video görüntü filtreleri (-100 .. +100, varsayılan 0).
- * Tüm değerler 0 iken [isDefault] true olur ve oynatıcı sıfır GPU kopyalamalı
- * `SurfaceView` yolunu kullanmaya devam eder.
  */
 @Immutable
 data class VideoFilters(
@@ -133,7 +136,26 @@ private const val AGSL_FILTER_SHADER = """
     }
 """
 
+// Ana iş parçacığında önbelleğe alınmış GPU shader ve yeniden kullanılabilir matris tamponları:
+// Sürükleme sırasında her karede shader derlemesi ve bellek tahsisatı sıfıra indirilir.
+private var cachedRuntimeShader: Any? = null
+private val lastAppliedFilters = WeakHashMap<TextureView, VideoFilters>()
+private val fallbackResultMatrix = ColorMatrix()
+private val fallbackSatMatrix = ColorMatrix()
+private val fallbackHueMatrix = ColorMatrix()
+private val fallbackBcMatrix = ColorMatrix()
+private val fallbackHueArray = FloatArray(20)
+private val fallbackBcArray = FloatArray(20)
+
 internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilters) {
+    val previous = lastAppliedFilters[tv]
+    if (previous == filters) return
+    if (previous == null && filters.isDefault) {
+        lastAppliedFilters[tv] = filters
+        return
+    }
+    lastAppliedFilters[tv] = filters
+
     if (filters.isDefault) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching { tv.setRenderEffect(null) }
@@ -144,7 +166,8 @@ internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilte
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         val appliedShader = runCatching {
-            val shader = RuntimeShader(AGSL_FILTER_SHADER)
+            val shader = (cachedRuntimeShader as? RuntimeShader)
+                ?: RuntimeShader(AGSL_FILTER_SHADER).also { cachedRuntimeShader = it }
             val brightness = (filters.brightness / 100f) * 0.45f
             val contrast = (1f + filters.contrast / 100f * 0.8f).coerceIn(0.2f, 1.8f)
             val saturation = (1f + filters.saturation / 100f).coerceIn(0f, 2f)
@@ -157,7 +180,9 @@ internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilte
             shader.setFloatUniform("uGammaInv", gammaInv)
             shader.setFloatUniform("uHueRad", hueRad)
 
-            tv.setLayerPaint(null)
+            if (tv.layerType != android.view.View.LAYER_TYPE_NONE) {
+                tv.setLayerPaint(null)
+            }
             tv.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "contents"))
             true
         }.getOrDefault(false)
@@ -176,45 +201,50 @@ internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilte
 }
 
 private fun buildFallbackColorMatrix(filters: VideoFilters): ColorMatrix {
-    val result = ColorMatrix()
+    val result = fallbackResultMatrix
+    result.reset()
 
     if (filters.saturation != 0) {
-        val sat = ColorMatrix()
-        sat.setSaturation((1f + filters.saturation / 100f).coerceIn(0f, 2f))
-        result.postConcat(sat)
+        fallbackSatMatrix.setSaturation((1f + filters.saturation / 100f).coerceIn(0f, 2f))
+        result.postConcat(fallbackSatMatrix)
     }
 
     if (filters.hue != 0) {
-        val angle = Math.toRadians(filters.hue * 1.8).toFloat()
-        val cosVal = cos(angle.toDouble()).toFloat()
-        val sinVal = sin(angle.toDouble()).toFloat()
+        val angle = Math.toRadians(filters.hue * 1.8)
+        val cosVal = cos(angle).toFloat()
+        val sinVal = sin(angle).toFloat()
         val lumR = 0.213f
         val lumG = 0.715f
         val lumB = 0.072f
-        val hueMat = ColorMatrix(
-            floatArrayOf(
-                lumR + cosVal * (1 - lumR) + sinVal * (-lumR), lumG + cosVal * (-lumG) + sinVal * (-lumG), lumB + cosVal * (-lumB) + sinVal * (1 - lumB), 0f, 0f,
-                lumR + cosVal * (-lumR) + sinVal * 0.143f, lumG + cosVal * (1 - lumG) + sinVal * 0.140f, lumB + cosVal * (-lumB) + sinVal * (-0.283f), 0f, 0f,
-                lumR + cosVal * (-lumR) + sinVal * (-(1 - lumR)), lumG + cosVal * (-lumG) + sinVal * lumG, lumB + cosVal * (1 - lumB) + sinVal * lumB, 0f, 0f,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-        result.postConcat(hueMat)
+        val a = fallbackHueArray
+        a[0] = lumR + cosVal * (1f - lumR) + sinVal * (-lumR)
+        a[1] = lumG + cosVal * (-lumG) + sinVal * (-lumG)
+        a[2] = lumB + cosVal * (-lumB) + sinVal * (1f - lumB)
+        a[3] = 0f; a[4] = 0f
+        a[5] = lumR + cosVal * (-lumR) + sinVal * 0.143f
+        a[6] = lumG + cosVal * (1f - lumG) + sinVal * 0.140f
+        a[7] = lumB + cosVal * (-lumB) + sinVal * (-0.283f)
+        a[8] = 0f; a[9] = 0f
+        a[10] = lumR + cosVal * (-lumR) + sinVal * (-(1f - lumR))
+        a[11] = lumG + cosVal * (-lumG) + sinVal * lumG
+        a[12] = lumB + cosVal * (1f - lumB) + sinVal * lumB
+        a[13] = 0f; a[14] = 0f
+        a[15] = 0f; a[16] = 0f; a[17] = 0f; a[18] = 1f; a[19] = 0f
+        fallbackHueMatrix.set(a)
+        result.postConcat(fallbackHueMatrix)
     }
 
     val contrast = (1f + filters.contrast / 100f * 0.8f).coerceIn(0.2f, 1.8f)
     val gammaLift = (filters.gamma / 100f) * 36f
     val brightOffset = (filters.brightness / 100f) * 115f + gammaLift
     val translate = (1f - contrast) * 127.5f + brightOffset
-    val bcMat = ColorMatrix(
-        floatArrayOf(
-            contrast, 0f, 0f, 0f, translate,
-            0f, contrast, 0f, 0f, translate,
-            0f, 0f, contrast, 0f, translate,
-            0f, 0f, 0f, 1f, 0f
-        )
-    )
-    result.postConcat(bcMat)
+    val b = fallbackBcArray
+    b[0] = contrast; b[1] = 0f; b[2] = 0f; b[3] = 0f; b[4] = translate
+    b[5] = 0f; b[6] = contrast; b[7] = 0f; b[8] = 0f; b[9] = translate
+    b[10] = 0f; b[11] = 0f; b[12] = contrast; b[13] = 0f; b[14] = translate
+    b[15] = 0f; b[16] = 0f; b[17] = 0f; b[18] = 1f; b[19] = 0f
+    fallbackBcMatrix.set(b)
+    result.postConcat(fallbackBcMatrix)
     return result
 }
 
@@ -222,12 +252,17 @@ private fun buildFallbackColorMatrix(filters: VideoFilters): ColorMatrix {
 internal fun VideoFiltersPanel(
     filters: VideoFilters,
     onChange: (VideoFilters) -> Unit,
+    onChangeFinished: () -> Unit,
     onReset: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val accent = Color(0xFFA8C7FA)
     val trackInactive = Color(0x4D9AA5B4)
+    val latestFilters = rememberUpdatedState(filters)
+    val latestOnChange = rememberUpdatedState(onChange)
+    val latestOnFinished = rememberUpdatedState(onChangeFinished)
+
     Column(
         modifier = modifier
             .widthIn(min = 320.dp, max = 430.dp)
@@ -276,35 +311,40 @@ internal fun VideoFiltersPanel(
             value = filters.brightness,
             accent = accent,
             inactive = trackInactive,
-            onValueChange = { onChange(filters.copy(brightness = it)) }
+            onValueChange = { latestOnChange.value(latestFilters.value.copy(brightness = it)) },
+            onValueChangeFinished = { latestOnFinished.value() }
         )
         FilterSliderRow(
             label = "Doygunluk",
             value = filters.saturation,
             accent = accent,
             inactive = trackInactive,
-            onValueChange = { onChange(filters.copy(saturation = it)) }
+            onValueChange = { latestOnChange.value(latestFilters.value.copy(saturation = it)) },
+            onValueChangeFinished = { latestOnFinished.value() }
         )
         FilterSliderRow(
             label = "Kontrast",
             value = filters.contrast,
             accent = accent,
             inactive = trackInactive,
-            onValueChange = { onChange(filters.copy(contrast = it)) }
+            onValueChange = { latestOnChange.value(latestFilters.value.copy(contrast = it)) },
+            onValueChangeFinished = { latestOnFinished.value() }
         )
         FilterSliderRow(
             label = "Gama",
             value = filters.gamma,
             accent = accent,
             inactive = trackInactive,
-            onValueChange = { onChange(filters.copy(gamma = it)) }
+            onValueChange = { latestOnChange.value(latestFilters.value.copy(gamma = it)) },
+            onValueChangeFinished = { latestOnFinished.value() }
         )
         FilterSliderRow(
             label = "Renk Tonu",
             value = filters.hue,
             accent = accent,
             inactive = trackInactive,
-            onValueChange = { onChange(filters.copy(hue = it)) }
+            onValueChange = { latestOnChange.value(latestFilters.value.copy(hue = it)) },
+            onValueChangeFinished = { latestOnFinished.value() }
         )
     }
 }
@@ -315,9 +355,13 @@ private fun FilterSliderRow(
     value: Int,
     accent: Color,
     inactive: Color,
-    onValueChange: (Int) -> Unit
+    onValueChange: (Int) -> Unit,
+    onValueChangeFinished: () -> Unit
 ) {
     val onChangeState = rememberUpdatedState(onValueChange)
+    val onFinishedState = rememberUpdatedState(onValueChangeFinished)
+    var activeDragFrac by remember { mutableStateOf<Float?>(null) }
+
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -347,22 +391,32 @@ private fun FilterSliderRow(
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                         down.consume()
+                        var lastSent = Int.MIN_VALUE
 
                         fun updateFromX(x: Float) {
                             val pad = 8.dp.toPx()
                             val usable = (size.width - pad * 2f).coerceAtLeast(1f)
                             val frac = ((x - pad) / usable).coerceIn(0f, 1f)
+                            activeDragFrac = frac
                             val newVal = ((frac * 200f) - 100f).roundToInt().coerceIn(-100, 100)
-                            onChangeState.value(newVal)
+                            if (newVal != lastSent) {
+                                lastSent = newVal
+                                onChangeState.value(newVal)
+                            }
                         }
 
-                        updateFromX(down.position.x)
-                        while (true) {
-                            val event = awaitPointerEvent(PointerEventPass.Initial)
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            change.consume()
-                            if (!change.pressed) break
-                            updateFromX(change.position.x)
+                        try {
+                            updateFromX(down.position.x)
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                change.consume()
+                                if (!change.pressed) break
+                                updateFromX(change.position.x)
+                            }
+                        } finally {
+                            activeDragFrac = null
+                            onFinishedState.value()
                         }
                     }
                 }
@@ -374,7 +428,7 @@ private fun FilterSliderRow(
             val gap = 4.dp.toPx()
             val usable = (size.width - pad * 2f).coerceAtLeast(1f)
             val cy = size.height / 2f
-            val frac = ((value + 100f) / 200f).coerceIn(0f, 1f)
+            val frac = activeDragFrac ?: ((value + 100f) / 200f).coerceIn(0f, 1f)
             val thumbX = pad + usable * frac
 
             // Sol taraf (aktif dolgu)
