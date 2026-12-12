@@ -211,7 +211,7 @@ private const val SCRUB_SAMPLE_MS = FrameClock.SCRUB_SAMPLE_MS
  */
 internal fun scrubSeekParametersFor(sampleMimeType: String?): SeekParameters =
     if (sampleMimeType == androidx.media3.common.MimeTypes.VIDEO_AV1) SeekParameters.CLOSEST_SYNC
-    else SEEK_EXACT
+    else SeekParameters(250_000L, 250_000L)
 
 /**
  * Zoom sonrası görünür pencerenin başlangıcı: verilen an (ör. seçimin başı) pencerenin
@@ -1699,26 +1699,22 @@ internal fun SubtitleOverlay(
     val dragMod = if (draggable) {
         Modifier
             .offset {
-                IntOffset(
-                    subtitleOffsetXState.floatValue.roundToInt(),
-                    subtitleOffsetYState.floatValue.roundToInt()
-                )
+                IntOffset(0, subtitleOffsetYState.floatValue.roundToInt())
             }
             .pointerInput(Unit) {
                 detectDragGesturesAfterLongPress(
                     onDragStart = { isDraggingSub = true },
                     onDrag = { change, dragAmount ->
                         change.consume()
-                        subtitleOffsetXState.floatValue += dragAmount.x
                         subtitleOffsetYState.floatValue += dragAmount.y
                     },
                     onDragEnd = {
                         isDraggingSub = false
-                        saveSubtitleOffset(ctx, subtitleOffsetXState.floatValue, subtitleOffsetYState.floatValue)
+                        saveSubtitleOffset(ctx, 0f, subtitleOffsetYState.floatValue)
                     },
                     onDragCancel = {
                         isDraggingSub = false
-                        saveSubtitleOffset(ctx, subtitleOffsetXState.floatValue, subtitleOffsetYState.floatValue)
+                        saveSubtitleOffset(ctx, 0f, subtitleOffsetYState.floatValue)
                     }
                 )
             }
@@ -2454,6 +2450,8 @@ internal fun PlayerControls(
     onSpeedChange: (Float) -> Unit = {},
     scaleMode: ScaleMode = ScaleMode.FIT,
     onScaleChange: (ScaleMode) -> Unit = {},
+    isZoomed: Boolean = false,
+    onResetZoom: (() -> Unit)? = null,
     showScale: Boolean = true,
     onMenuOpen: (Boolean) -> Unit = {},
     onScrubChange: (Boolean) -> Unit = {},
@@ -2532,6 +2530,8 @@ internal fun PlayerControls(
                         onChange = onScaleChange,
                         onMenuOpen = onMenuOpen,
                         tint = textColor,
+                        isZoomed = isZoomed,
+                        onResetZoom = onResetZoom,
                         buttonSize = 38.dp,
                         iconSize = 21.dp
                     )
@@ -3186,6 +3186,8 @@ internal fun ScaleButton(
     onChange: (ScaleMode) -> Unit,
     onMenuOpen: (Boolean) -> Unit,
     tint: Color,
+    isZoomed: Boolean = false,
+    onResetZoom: (() -> Unit)? = null,
     buttonSize: Dp = 44.dp,
     iconSize: Dp = 22.dp
 ) {
@@ -3202,10 +3204,15 @@ internal fun ScaleButton(
                 .clip(CircleShape)
                 .combinedClickable(
                     onClick = {
-                        val all = ScaleMode.values()
-                        val next = all[(mode.ordinal + 1) % all.size]
-                        onChange(next)
-                        hint = next.label
+                        if (isZoomed && onResetZoom != null) {
+                            onResetZoom()
+                            hint = "Varsayılan (%100)"
+                        } else {
+                            val all = ScaleMode.values()
+                            val next = all[(mode.ordinal + 1) % all.size]
+                            onChange(next)
+                            hint = next.label
+                        }
                     },
                     onLongClick = { open = true; onMenuOpen(true) }
                 ),
@@ -3234,8 +3241,20 @@ internal fun ScaleButton(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
                     ) {
+                        if (onResetZoom != null) {
+                            OptionChip(
+                                "Varsayılan (%100)",
+                                !isZoomed && mode == ScaleMode.FIT,
+                                Color.White,
+                                Color(0xFF2A2A31)
+                            ) {
+                                onResetZoom()
+                                hint = "Varsayılan (%100)"
+                                close()
+                            }
+                        }
                         ScaleMode.values().forEach { m ->
-                            OptionChip(m.label, m == mode, Color.White, Color(0xFF2A2A31)) { onChange(m); close() }
+                            OptionChip(m.label, !isZoomed && m == mode, Color.White, Color(0xFF2A2A31)) { onChange(m); close() }
                         }
                     }
                 }
@@ -4339,6 +4358,16 @@ internal class SlotPlayerHolder(
         // ağ gecikmesi sürüklemeyi kilitlemez).
         scrubEngine.waitForFrame = !isCloudStream &&
             player.videoFormat?.sampleMimeType != androidx.media3.common.MimeTypes.VIDEO_AV1
+        if (!isCloudStream) {
+            runCatching {
+                val tp = player.trackSelectionParameters
+                if (!tp.disabledTrackTypes.contains(C.TRACK_TYPE_AUDIO)) {
+                    player.trackSelectionParameters = tp.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                        .build()
+                }
+            }
+        }
         if (player.playWhenReady) player.pause()
         scrubEngine.begin()
     }
@@ -4357,6 +4386,7 @@ internal class SlotPlayerHolder(
         pendingSeekTimestamp = System.currentTimeMillis()
         positionMs = snapped
         applySeekParams(live = false)
+        applyPlaybackSpeed(player, speed)
         scrubEngine.waitForFrame = false
         scrubEngine.end(snapped)
         if (wasPlayingBeforeScrub) player.play()
@@ -5129,8 +5159,8 @@ private fun SingleOrFocusedPlayerContent(
                                         val dur = holder.durationMs.takeIf { it > 0L }
                                             ?: holder.player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
                                             ?: 0L
-                                        // Tam ekran genişliği = 120 saniye (veya kısa videolarda toplam süre)
-                                        val fullSwipeMs = if (dur > 0L) dur.coerceIn(30_000L, 120_000L) else 90_000L
+                                        // Tam ekran genişliği = en fazla 45 saniye (her 0,5-1 sn aralığı net görmek için)
+                                        val fullSwipeMs = if (dur > 0L) dur.coerceIn(15_000L, 45_000L) else 40_000L
                                         val deltaX = change.position.x - scrubOriginX
                                         val deltaMs = ((deltaX / w) * fullSwipeMs.toFloat()).toLong()
                                         scrubTargetMs = if (dur > 0L) {
@@ -5574,7 +5604,14 @@ private fun SingleOrFocusedPlayerContent(
                         scaleMode = holder.scaleMode,
                         onScaleChange = { newScale ->
                             onInteraction()
+                            holder.resetZoom()
                             holder.scaleMode = newScale
+                        },
+                        isZoomed = abs(holder.zoom - 1f) > 0.02f,
+                        onResetZoom = {
+                            onInteraction()
+                            holder.resetZoom()
+                            holder.scaleMode = ScaleMode.FIT
                         },
                         onMenuOpen = onMenuOpen,
                         textColor = Color.White,
