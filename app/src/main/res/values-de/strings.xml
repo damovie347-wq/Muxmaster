@@ -175,6 +175,7 @@
     <string name="home_more_desc">Weitere Optionen</string>
     <string name="home_action_play">Abspielen</string>
     <string name="home_action_remove">Aus Liste entfernen</string>
+    <string name="home_recent_clear_all">Alle leeren</string>
 
     <!-- Dialoge (MainActivity) -->
     <string name="dialog_storage_title">Speicherberechtigung</string>
@@ -195,4 +196,7 @@
     <string name="settings_swipe_gestures_section">Player-Wischgesten</string>
     <string name="settings_swipe_gestures_title">Wischen für Helligkeit und Lautstärke</string>
     <string name="settings_swipe_gestures_desc">Links hoch/runter wischen für Helligkeit, rechts hoch/runter wischen für Lautstärke bei der Wiedergabe.</string>
+    <string name="settings_classic_slider_section">Player-Fortschrittsleiste</string>
+    <string name="settings_classic_slider_title">Klassischer Slider (Tippen zum Springen)</string>
+    <string name="settings_classic_slider_desc">Wenn aktiv, springt ein Tippen direkt an die Stelle und zieht den Punkt; sonst wird der YouTube-ähnliche relative Slider verwendet.</string>
 </resources>

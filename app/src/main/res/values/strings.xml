@@ -185,6 +185,7 @@
     <string name="home_more_desc">Diğer seçenekler</string>
     <string name="home_action_play">Oynat</string>
     <string name="home_action_remove">Listeden çıkar</string>
+    <string name="home_recent_clear_all">Toplu Temizle</string>
 
     <!-- Açılış / izin diyalogları (MainActivity) -->
     <string name="dialog_storage_title">Depolama izni</string>
@@ -205,4 +206,7 @@
     <string name="settings_swipe_gestures_section">Oynatıcı Kaydırma Hareketleri</string>
     <string name="settings_swipe_gestures_title">Kaydırmayla parlaklık ve ses kontrolü</string>
     <string name="settings_swipe_gestures_desc">Video oynarken sol tarafta yukarı/aşağı kaydırarak parlaklığı, sağ tarafta yukarı/aşağı kaydırarak sesi ayarlayın.</string>
+    <string name="settings_classic_slider_section">Oynatıcı İlerleme Çubuğu</string>
+    <string name="settings_classic_slider_title">Eski slider (dokunulan yere atla)</string>
+    <string name="settings_classic_slider_desc">Açıkken çubukta dokunduğunuz yere doğrudan atlar ve noktadan sürüklenir; kapalıyken mevcut YouTube benzeri kaydırma kullanılır.</string>
 </resources>

@@ -152,6 +152,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -1638,12 +1639,92 @@ internal fun saveSwipeGesturesEnabled(ctx: Context, enabled: Boolean) {
         .edit().putBoolean("swipe_gestures_enabled", enabled).apply()
 }
 
+internal val classicSliderEnabledState = mutableStateOf(false)
+private var classicSliderLoaded = false
+
+internal fun loadClassicSliderEnabled(ctx: Context): Boolean {
+    if (!classicSliderLoaded) {
+        classicSliderLoaded = true
+        classicSliderEnabledState.value = ctx.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+            .getBoolean("classic_slider_enabled", false)
+    }
+    return classicSliderEnabledState.value
+}
+
+internal fun saveClassicSliderEnabled(ctx: Context, enabled: Boolean) {
+    classicSliderEnabledState.value = enabled
+    classicSliderLoaded = true
+    ctx.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+        .edit().putBoolean("classic_slider_enabled", enabled).apply()
+}
+
+internal val subtitleOffsetXState = mutableFloatStateOf(0f)
+internal val subtitleOffsetYState = mutableFloatStateOf(0f)
+private var subtitleOffsetLoaded = false
+
+internal fun loadSubtitleOffset(ctx: Context) {
+    if (subtitleOffsetLoaded) return
+    subtitleOffsetLoaded = true
+    val prefs = ctx.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+    subtitleOffsetXState.floatValue = prefs.getFloat("subtitle_offset_x", 0f)
+    subtitleOffsetYState.floatValue = prefs.getFloat("subtitle_offset_y", 0f)
+}
+
+internal fun saveSubtitleOffset(ctx: Context, x: Float, y: Float) {
+    subtitleOffsetXState.floatValue = x
+    subtitleOffsetYState.floatValue = y
+    subtitleOffsetLoaded = true
+    ctx.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+        .edit()
+        .putFloat("subtitle_offset_x", x)
+        .putFloat("subtitle_offset_y", y)
+        .apply()
+}
+
 @Composable
-internal fun SubtitleOverlay(text: String, modifier: Modifier = Modifier, fontScale: Float = 1f) {
+internal fun SubtitleOverlay(
+    text: String,
+    modifier: Modifier = Modifier,
+    fontScale: Float = 1f,
+    draggable: Boolean = false
+) {
     val ctx = LocalContext.current
-    LaunchedEffect(Unit) { loadSubtitleSize(ctx) }
+    LaunchedEffect(Unit) {
+        loadSubtitleSize(ctx)
+        if (draggable) loadSubtitleOffset(ctx)
+    }
     if (text.isBlank()) return
     val sp = (subtitleSizeState.floatValue * fontScale).coerceIn(10f, 44f)
+    var isDraggingSub by remember { mutableStateOf(false) }
+    val dragMod = if (draggable) {
+        Modifier
+            .offset {
+                IntOffset(
+                    subtitleOffsetXState.floatValue.roundToInt(),
+                    subtitleOffsetYState.floatValue.roundToInt()
+                )
+            }
+            .pointerInput(Unit) {
+                detectDragGesturesAfterLongPress(
+                    onDragStart = { isDraggingSub = true },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        subtitleOffsetXState.floatValue += dragAmount.x
+                        subtitleOffsetYState.floatValue += dragAmount.y
+                    },
+                    onDragEnd = {
+                        isDraggingSub = false
+                        saveSubtitleOffset(ctx, subtitleOffsetXState.floatValue, subtitleOffsetYState.floatValue)
+                    },
+                    onDragCancel = {
+                        isDraggingSub = false
+                        saveSubtitleOffset(ctx, subtitleOffsetXState.floatValue, subtitleOffsetYState.floatValue)
+                    }
+                )
+            }
+    } else {
+        Modifier
+    }
     Text(
         text,
         color = Color.White,
@@ -1651,7 +1732,12 @@ internal fun SubtitleOverlay(text: String, modifier: Modifier = Modifier, fontSc
         lineHeight = (sp * 1.2f).sp,
         textAlign = TextAlign.Center,
         modifier = modifier
+            .then(dragMod)
             .padding(horizontal = 12.dp, vertical = 4.dp)
+            .then(
+                if (isDraggingSub) Modifier.border(1.5.dp, PlayerTurquoise, RoundedCornerShape(6.dp))
+                else Modifier
+            )
             .background(Color(0xB3000000), RoundedCornerShape(4.dp))
             .padding(horizontal = 8.dp, vertical = 2.dp)
     )
@@ -2302,6 +2388,8 @@ internal fun SmoothVideoSlider(
     /** Sürükleme örnekleme adımı (ms). 500 = her yarım saniyede bir gerçek kare. */
     sampleMs: Long = 0L
 ) {
+    val ctx = LocalContext.current
+    LaunchedEffect(Unit) { loadClassicSliderEnabled(ctx) }
     val safeEnd = endMs.coerceAtLeast(startMs + 1L)
     val enabled = endMs > startMs
     // Sürükleme sırasında sol süre etiketi OYNATICIYI BEKLEMEZ: hedef an parmaktan gelir.
@@ -2337,6 +2425,7 @@ internal fun SmoothVideoSlider(
             markStartMs = markStartMs,
             snapToFrame = snapToFrame,
             sampleMs = sampleMs,
+            preserveTouchOffset = !classicSliderEnabledState.value,
             modifier = Modifier
                 .weight(1f)
                 .padding(horizontal = 6.dp)
@@ -2727,7 +2816,7 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
             .build()
     } else {
         DefaultLoadControl.Builder()
-            .setBufferDurationsMs(2_000, 90_000, 100, 300)
+            .setBufferDurationsMs(2_000, 90_000, 50, 100)
             .setTargetBufferBytes(96 * 1024 * 1024)
             // false = bayt sınırı öncelikli: yüksek bitrate videolarda yükleyici zaman
             // sınırına takılıp erken durmaz, tampon gerçekten dolar.
@@ -2854,11 +2943,11 @@ internal fun VideoSurface(
     videoHpx: Int,
     mode: ScaleMode,
     modifier: Modifier = Modifier,
-    zoom: Float = 1f,
-    panX: Float = 0f,
-    panY: Float = 0f,
+    zoomProvider: () -> Float = { 1f },
+    panXProvider: () -> Float = { 0f },
+    panYProvider: () -> Float = { 0f },
     allowSurfaceView: Boolean = true,
-    onPanLimits: ((Float, Float) -> Unit)? = null
+    onBaseMetrics: ((baseWpx: Float, baseHpx: Float, cwPx: Float, chPx: Float) -> Unit)? = null
 ) {
     val density = LocalDensity.current
     BoxWithConstraints(modifier = modifier.clipToBounds(), contentAlignment = Alignment.Center) {
@@ -2875,19 +2964,30 @@ internal fun VideoSurface(
                 with(density) { Pair(videoWpx.toDp(), videoHpx.toDp()) }
             } else fit
         }
-        // Parmakla yakınlaştırma / uzaklaştırma (%30 – %300)
-        val z = zoom.coerceIn(0.3f, 3.0f)
-        val target: Pair<Dp, Dp> = Pair(baseTarget.first * z, baseTarget.second * z)
 
-        // Kaydırma sınırları (px): video hücreden ne kadar taşıyorsa o kadar kaydırılabilir
-        val maxPanX = with(density) { ((target.first - cw) / 2).coerceAtLeast(0.dp).toPx() }
-        val maxPanY = with(density) { ((target.second - ch) / 2).coerceAtLeast(0.dp).toPx() }
-        if (onPanLimits != null) SideEffect { onPanLimits(maxPanX, maxPanY) }
+        // Ölçek ve kaydırma sınırları yalnızca graphicsLayer içinde okunur:
+        // dokunma sırasında Compose yeniden kompozisyon / layout YAPMAZ (120/240Hz akıcılık).
+        val fitWpx = with(density) { fit.first.toPx() }.coerceAtLeast(1f)
+        val fitHpx = with(density) { fit.second.toPx() }.coerceAtLeast(1f)
+        val baseWpx = with(density) { baseTarget.first.toPx() }
+        val baseHpx = with(density) { baseTarget.second.toPx() }
+        val cwPx = with(density) { cw.toPx() }
+        val chPx = with(density) { ch.toPx() }
+        val baseScaleX = baseWpx / fitWpx
+        val baseScaleY = baseHpx / fitHpx
+        if (onBaseMetrics != null) SideEffect { onBaseMetrics(baseWpx, baseHpx, cwPx, chPx) }
 
-        val fw = fit.first.value.coerceAtLeast(1f)
-        val fh = fit.second.value.coerceAtLeast(1f)
-        val sx = target.first.value / fw
-        val sy = target.second.value / fh
+        val transformModifier = Modifier
+            .requiredSize(fit.first, fit.second)
+            .graphicsLayer {
+                val z = zoomProvider().coerceIn(0.3f, 4.0f)
+                val maxPx = ((baseWpx * z - cwPx) / 2f).coerceAtLeast(0f)
+                val maxPy = ((baseHpx * z - chPx) / 2f).coerceAtLeast(0f)
+                scaleX = baseScaleX * z
+                scaleY = baseScaleY * z
+                translationX = panXProvider().coerceIn(-maxPx, maxPx)
+                translationY = panYProvider().coerceIn(-maxPy, maxPy)
+            }
 
         if (allowSurfaceView) {
             // VPU -> Hardware Composer doğrudan yolu (SurfaceView):
@@ -2914,14 +3014,7 @@ internal fun VideoSurface(
                         }
                         sv.tag = null
                     },
-                    modifier = Modifier
-                        .requiredSize(fit.first, fit.second)
-                        .graphicsLayer {
-                            scaleX = sx
-                            scaleY = sy
-                            translationX = panX.coerceIn(-maxPanX, maxPanX)
-                            translationY = panY.coerceIn(-maxPanY, maxPanY)
-                        }
+                    modifier = transformModifier
                 )
             }
         } else {
@@ -2947,14 +3040,7 @@ internal fun VideoSurface(
                         }
                         tv.tag = null
                     },
-                    modifier = Modifier
-                        .requiredSize(fit.first, fit.second)
-                        .graphicsLayer {
-                            scaleX = sx
-                            scaleY = sy
-                            translationX = panX.coerceIn(-maxPanX, maxPanX)
-                            translationY = panY.coerceIn(-maxPanY, maxPanY)
-                        }
+                    modifier = transformModifier
                 )
             }
         }
@@ -3850,17 +3936,13 @@ internal class SlotPlayerHolder(
      */
     private fun applySeekParams(live: Boolean) {
         val params = if (isCloudStream) {
-            // AĞ KAYNAĞI (Google Drive / http): EXACT sarma, hedef kareden önceki anahtar
-            // kareden itibaren TÜM baytların ağdan inmesini zorunlu kılar. Drive'da bu,
-            // "ileri alıyorum, oynamıyor; 0,1 sn oynayıp donuyor" şikâyetinin ta kendisiydi:
-            // sarma sırasında indirme sürekli sıfırdan başlıyor ve bitmiyordu.
-            // Ağda ±1 sn toleranslı sarma kullanılır: en yakın anahtar kare ANINDA gösterilir,
-            // indirme kaldığı yerden devam eder. Yerel dosyada kare hassasiyeti korunur.
             SEEK_STREAM
         } else if (live) {
             scrubSeekParametersFor(player.videoFormat?.sampleMimeType)
         } else {
-            SEEK_EXACT
+            // Oynatıcıda ileri/geri atlama ve bırakma anında en yakın anahtar kareye atla:
+            // yerel dosyada bile 150-300 ara karenin çözülüp çöpe atılmasını önler -> 0 takılma, anında oynatma.
+            SeekParameters.CLOSEST_SYNC
         }
         if (appliedSeekParams != params) {
             appliedSeekParams = params
@@ -3896,23 +3978,37 @@ internal class SlotPlayerHolder(
     /** Bulut (Google Drive) hazırlık / indirme durumu metni; yalnızca yüklenirken dolu. */
     var cloudStatus: String? by mutableStateOf(null)
 
-    /** Parmakla yakınlaştırma: 0.3 (%30) – 3.0 (%300). */
+    /** Parmakla yakınlaştırma: 0.3 (%30) – 4.0 (%400). */
     var zoom: Float by mutableFloatStateOf(1f)
     var panX: Float by mutableFloatStateOf(0f)
     var panY: Float by mutableFloatStateOf(0f)
     private var rawZoom: Float = 1f
-    var maxPanX: Float = 0f
-    var maxPanY: Float = 0f
+    private var baseWpx: Float = 0f
+    private var baseHpx: Float = 0f
+    private var containerWpx: Float = 0f
+    private var containerHpx: Float = 0f
     var isHolding2x: Boolean by mutableStateOf(false)
     private var savedSpeedBeforeHold: Float = 1f
     @Volatile private var released = false
 
+    fun updateBaseMetrics(bw: Float, bh: Float, cw: Float, ch: Float) {
+        baseWpx = bw
+        baseHpx = bh
+        containerWpx = cw
+        containerHpx = ch
+    }
+
+    private fun currentMaxPanX(): Float = ((baseWpx * zoom - containerWpx) / 2f).coerceAtLeast(0f)
+    private fun currentMaxPanY(): Float = ((baseHpx * zoom - containerHpx) / 2f).coerceAtLeast(0f)
+
     fun applyPinch(factor: Float, panDx: Float, panDy: Float) {
-        rawZoom = (rawZoom * factor).coerceIn(0.3f, 3.0f)
-        zoom = if (abs(rawZoom - 1f) < 0.03f) 1f else rawZoom
+        rawZoom = (rawZoom * factor).coerceIn(0.3f, 4.0f)
+        zoom = rawZoom
         if (zoom > 1f) {
-            panX = (panX + panDx).coerceIn(-maxPanX, maxPanX)
-            panY = (panY + panDy).coerceIn(-maxPanY, maxPanY)
+            val mx = currentMaxPanX()
+            val my = currentMaxPanY()
+            panX = (panX + panDx).coerceIn(-mx, mx)
+            panY = (panY + panDy).coerceIn(-my, my)
         } else {
             panX = 0f
             panY = 0f
@@ -3921,8 +4017,10 @@ internal class SlotPlayerHolder(
 
     fun applyPan(panDx: Float, panDy: Float) {
         if (zoom > 1f) {
-            panX = (panX + panDx).coerceIn(-maxPanX, maxPanX)
-            panY = (panY + panDy).coerceIn(-maxPanY, maxPanY)
+            val mx = currentMaxPanX()
+            val my = currentMaxPanY()
+            panX = (panX + panDx).coerceIn(-mx, mx)
+            panY = (panY + panDy).coerceIn(-my, my)
         }
     }
 
@@ -4259,8 +4357,7 @@ internal class SlotPlayerHolder(
         pendingSeekTimestamp = System.currentTimeMillis()
         positionMs = snapped
         applySeekParams(live = false)
-        // Yerel dosyada son kare beklenir; ağ akışında bekleme kilidini önlemek için hemen uygulanır.
-        scrubEngine.waitForFrame = !isCloudStream
+        scrubEngine.waitForFrame = false
         scrubEngine.end(snapped)
         if (wasPlayingBeforeScrub) player.play()
         wasPlayingBeforeScrub = false
@@ -4463,13 +4560,6 @@ fun StreamPlayerScreen(
     }
 
     val anyPlaying = holders.values.any { it.isPlaying }
-    val anyHdr = holders.values.any { it.isHdrContent }
-    LaunchedEffect(anyHdr) {
-        val actWindow = context.findActivity()?.window ?: return@LaunchedEffect
-        if (Build.VERSION.SDK_INT >= 26) {
-            actWindow.colorMode = if (anyHdr) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
-        }
-    }
     val allMuted = holders.values.isNotEmpty() && holders.values.all { it.muted }
 
     LaunchedEffect(controlsVisible, slots.size) {
@@ -4879,12 +4969,11 @@ private fun SingleOrFocusedPlayerContent(
                 videoHpx = holder.videoHpx,
                 mode = holder.scaleMode,
                 modifier = Modifier.fillMaxSize(),
-                zoom = holder.zoom,
-                panX = holder.panX,
-                panY = holder.panY,
-                onPanLimits = { mx, my ->
-                    holder.maxPanX = mx
-                    holder.maxPanY = my
+                zoomProvider = { holder.zoom },
+                panXProvider = { holder.panX },
+                panYProvider = { holder.panY },
+                onBaseMetrics = { bw, bh, cw, ch ->
+                    holder.updateBaseMetrics(bw, bh, cw, ch)
                 }
             )
         }
@@ -4896,7 +4985,8 @@ private fun SingleOrFocusedPlayerContent(
         val toggleState = rememberUpdatedState(onToggleControls)
         val interactionState = rememberUpdatedState(onInteraction)
 
-        var zoomHint by remember { mutableStateOf<String?>(null) }
+        var zoomHintPct by remember { mutableIntStateOf(-1) }
+        var zoomHintTick by remember { mutableIntStateOf(0) }
         var scrubOverlayText by remember { mutableStateOf<String?>(null) }
         var scrubIsForward by remember { mutableStateOf(true) }
         var gestureHudText by remember { mutableStateOf<String?>(null) }
@@ -4997,8 +5087,9 @@ private fun SingleOrFocusedPlayerContent(
                                 val panChange = event.calculatePan()
                                 if (zoomChange != 1f || panChange != Offset.Zero) {
                                     holder.applyPinch(zoomChange, panChange.x, panChange.y)
-                                    if ( abs(zoomChange - 1f) > 0.002f) {
-                                        zoomHint = "%" + (holder.zoom * 100f).roundToInt()
+                                    if (abs(zoomChange - 1f) > 0.002f) {
+                                        zoomHintPct = (holder.zoom * 100f).roundToInt()
+                                        zoomHintTick++
                                     }
                                 }
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
@@ -5143,20 +5234,21 @@ private fun SingleOrFocusedPlayerContent(
         }
 
         // 2) Yakınlaştırma (%) Göstergesi
-        val hint = zoomHint
-        if (hint != null && !holder.isHolding2x) {
-            LaunchedEffect(hint) {
+        if (zoomHintPct >= 0 && !holder.isHolding2x) {
+            LaunchedEffect(zoomHintTick) {
                 delay(900)
-                zoomHint = null
+                zoomHintPct = -1
             }
             Text(
-                text = hint,
+                text = "%$zoomHintPct",
                 color = Color.White,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 28.dp)
+                    .defaultMinSize(minWidth = 64.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color(0xCC000000))
                     .padding(horizontal = 14.dp, vertical = 6.dp)
@@ -5293,6 +5385,7 @@ private fun SingleOrFocusedPlayerContent(
 
         SubtitleOverlay(
             text = holder.cueText,
+            draggable = true,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = if (controlsVisible) 110.dp else 24.dp)

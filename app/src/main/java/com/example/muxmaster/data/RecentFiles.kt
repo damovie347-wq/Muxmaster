@@ -101,6 +101,10 @@ object RecentFiles {
     fun remove(context: Context, uriString: String) {
         save(context, load(context).filter { it.uriString != uriString })
     }
+
+    fun clear(context: Context) {
+        save(context, emptyList())
+    }
 }
 
 /**

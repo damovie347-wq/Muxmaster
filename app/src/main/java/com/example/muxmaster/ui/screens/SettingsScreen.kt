@@ -56,7 +56,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     val currentLang = LocalConfiguration.current.locales[0].language
 
-    LaunchedEffect(Unit) { loadSkipSeconds(context); loadSwipeGesturesEnabled(context) }
+    LaunchedEffect(Unit) { loadSkipSeconds(context); loadSwipeGesturesEnabled(context); loadClassicSliderEnabled(context) }
 
     fun isIgnoringBatteryOptimizations(): Boolean {
         val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as PowerManager
@@ -288,6 +288,53 @@ fun SettingsScreen(
                     Switch(
                         checked = swipeGesturesEnabledState.value,
                         onCheckedChange = { saveSwipeGesturesEnabled(context, it) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = Purple,
+                            uncheckedThumbColor = TextSec,
+                            uncheckedTrackColor = SurfaceHigh
+                        )
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(24.dp))
+
+            // ── Oynatıcı İlerleme Çubuğu (Klasik / YouTube Benzeri) ──────────
+            Text(
+                stringResource(R.string.settings_classic_slider_section),
+                color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Surface),
+                border = BorderStroke(1.dp, Outline),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            saveClassicSliderEnabled(context, !classicSliderEnabledState.value)
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            stringResource(R.string.settings_classic_slider_title),
+                            color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            stringResource(R.string.settings_classic_slider_desc),
+                            color = TextMuted, fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = classicSliderEnabledState.value,
+                        onCheckedChange = { saveClassicSliderEnabled(context, it) },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = Purple,

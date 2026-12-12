@@ -173,17 +173,20 @@ fun MuxSeekSlider(
                         change.consume()
 
                         // Ofset korunurken parmağın toplam hareketi, tutamağın toplam
-                        // hareketine eşittir (göreli sürükleme).
-                        val dx = if (preserveTouchOffset) change.position.x - downX
-                        else change.position.x - thumbX
-                        if (!moved && abs(dx) > SCRUB_SLOP_PX) {
+                        // hareketine eşittir (göreli sürükleme). Klasik modda parmak doğrudan konumu belirler.
+                        val dxFromDown = change.position.x - downX
+                        if (!moved && abs(dxFromDown) > SCRUB_SLOP_PX) {
                             moved = true
                             reported = true
                             // Sürükleme başladı: üst katman oynatmayı durdurup kareyi sabitler.
                             onScrubState.value(true)
                         }
                         if (moved) {
-                            fraction = (baseFraction + dx / usable).coerceIn(0f, 1f)
+                            fraction = if (preserveTouchOffset) {
+                                (baseFraction + dxFromDown / usable).coerceIn(0f, 1f)
+                            } else {
+                                ((change.position.x - thumbPx) / usable).coerceIn(0f, 1f)
+                            }
                             val target = quantized(msAt(fraction))
                             // Tutamaç, kareye oturmuş hedefe göre çizilir (kare kare ilerler).
                             fraction = fractionOf(target)
@@ -206,6 +209,12 @@ fun MuxSeekSlider(
                         hudMs = target
                         previewState.value(target)
                         if (target != lastSentMs) onSeekState.value(target)
+                    } else if (!preserveTouchOffset) {
+                        // Klasik slider: çubuğa tek dokunuşta doğrudan dokunulan yere atla.
+                        val tapFraction = ((downX - thumbPx) / usable).coerceIn(0f, 1f)
+                        val target = quantized(msAt(tapFraction))
+                        previewState.value(target)
+                        onSeekState.value(target)
                     }
                     if (reported) onScrubState.value(false)
                     dragFraction = -1f
