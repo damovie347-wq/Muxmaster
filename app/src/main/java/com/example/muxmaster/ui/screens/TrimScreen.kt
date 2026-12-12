@@ -146,6 +146,8 @@ import com.example.muxmaster.ui.components.VideoCard
 import com.example.muxmaster.ui.components.VideoFilters
 import com.example.muxmaster.ui.components.VideoFiltersPanel
 import com.example.muxmaster.ui.components.applyVideoFiltersToTextureView
+import com.example.muxmaster.ui.components.loadSavedVideoFilters
+import com.example.muxmaster.ui.components.saveVideoFilters
 import com.example.muxmaster.ui.theme.*
 import com.example.muxmaster.viewmodel.TrimViewModel
 import java.io.File
@@ -3968,9 +3970,8 @@ internal class SlotPlayerHolder(
         } else if (live) {
             scrubSeekParametersFor(player.videoFormat?.sampleMimeType)
         } else {
-            // Oynatıcıda ileri/geri atlama ve bırakma anında en yakın anahtar kareye atla:
-            // yerel dosyada bile 150-300 ara karenin çözülüp çöpe atılmasını önler -> 0 takılma, anında oynatma.
-            SeekParameters.CLOSEST_SYNC
+            // Bırakma / ileri-geri atlama anında tam hedef zamana otur (eski anahtar kareye geri zıplamasın).
+            SeekParameters.EXACT
         }
         if (appliedSeekParams != params) {
             appliedSeekParams = params
@@ -3987,7 +3988,13 @@ internal class SlotPlayerHolder(
     var videoWpx: Int by mutableIntStateOf(0)
     var videoHpx: Int by mutableIntStateOf(0)
     var scaleMode: ScaleMode by mutableStateOf(ScaleMode.FIT)
-    var filters: VideoFilters by mutableStateOf(VideoFilters())
+    var filters: VideoFilters by mutableStateOf(loadSavedVideoFilters(appContext))
+        private set
+
+    fun updateFilters(newFilters: VideoFilters) {
+        filters = newFilters
+        saveVideoFilters(appContext, newFilters)
+    }
     var speed: Float by mutableFloatStateOf(1f)
     var muted: Boolean by mutableStateOf(false)
     var tracks: Tracks by mutableStateOf(Tracks.EMPTY)
@@ -4368,16 +4375,7 @@ internal class SlotPlayerHolder(
         // ağ gecikmesi sürüklemeyi kilitlemez).
         scrubEngine.waitForFrame = !isCloudStream &&
             player.videoFormat?.sampleMimeType != androidx.media3.common.MimeTypes.VIDEO_AV1
-        if (!isCloudStream) {
-            runCatching {
-                val tp = player.trackSelectionParameters
-                if (!tp.disabledTrackTypes.contains(C.TRACK_TYPE_AUDIO)) {
-                    player.trackSelectionParameters = tp.buildUpon()
-                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
-                        .build()
-                }
-            }
-        }
+
         if (player.playWhenReady) player.pause()
         scrubEngine.begin()
     }
@@ -5013,7 +5011,7 @@ private fun SingleOrFocusedPlayerContent(
                 zoomProvider = { holder.zoom },
                 panXProvider = { holder.panX },
                 panYProvider = { holder.panY },
-                allowSurfaceView = holder.filters.isDefault,
+                allowSurfaceView = holder.filters.isDefault && !showFiltersPanel,
                 filters = holder.filters,
                 onBaseMetrics = { bw, bh, cw, ch ->
                     holder.updateBaseMetrics(bw, bh, cw, ch)
@@ -5059,7 +5057,8 @@ private fun SingleOrFocusedPlayerContent(
                             }
                         },
                         onTap = {
-                            toggleState.value()
+                            if (showFiltersPanel) showFiltersPanel = false
+                            else toggleState.value()
                         },
                         onDoubleTap = { offset ->
                             interactionState.value()
@@ -5172,8 +5171,7 @@ private fun SingleOrFocusedPlayerContent(
                                         val dur = holder.durationMs.takeIf { it > 0L }
                                             ?: holder.player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
                                             ?: 0L
-                                        // Tam ekran genişliği = en fazla 45 saniye (her 0,5-1 sn aralığı net görmek için)
-                                        val fullSwipeMs = if (dur > 0L) dur.coerceIn(15_000L, 45_000L) else 40_000L
+                                        val fullSwipeMs = if (dur > 0L) (dur * 0.12f).toLong().coerceIn(45_000L, 120_000L) else 60_000L
                                         val deltaX = change.position.x - scrubOriginX
                                         val deltaMs = ((deltaX / w) * fullSwipeMs.toFloat()).toLong()
                                         scrubTargetMs = if (dur > 0L) {
@@ -5473,7 +5471,7 @@ private fun SingleOrFocusedPlayerContent(
             }
         }
 
-        if (controlsVisible) {
+        if (controlsVisible && !showFiltersPanel) {
             IconButton(
                 onClick = onBackOrUnfocus,
                 modifier = Modifier
@@ -5695,16 +5693,16 @@ private fun SingleOrFocusedPlayerContent(
                 filters = holder.filters,
                 onChange = {
                     onInteraction()
-                    holder.filters = it
+                    holder.updateFilters(it)
                 },
                 onReset = {
                     onInteraction()
-                    holder.filters = VideoFilters()
+                    holder.updateFilters(VideoFilters())
                 },
                 onClose = { showFiltersPanel = false },
                 modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 16.dp, top = 16.dp, bottom = if (controlsVisible) 112.dp else 16.dp)
+                    .align(Alignment.BottomEnd)
+                    .padding(start = 16.dp, end = 20.dp, top = 16.dp, bottom = 20.dp)
             )
         }
     }

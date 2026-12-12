@@ -1,5 +1,6 @@
 package com.example.muxmaster.ui.components
 
+import android.content.Context
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
@@ -7,8 +8,11 @@ import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
 import android.os.Build
 import android.view.TextureView
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,16 +30,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,6 +67,34 @@ data class VideoFilters(
 ) {
     val isDefault: Boolean
         get() = brightness == 0 && saturation == 0 && contrast == 0 && gamma == 0 && hue == 0
+}
+
+private const val FILTER_PREFS = "muxmaster_prefs"
+private const val KEY_VIDEO_FILTERS = "video_filters"
+
+internal fun loadSavedVideoFilters(context: Context): VideoFilters {
+    val raw = context.applicationContext
+        .getSharedPreferences(FILTER_PREFS, Context.MODE_PRIVATE)
+        .getString(KEY_VIDEO_FILTERS, null) ?: return VideoFilters()
+    val parts = raw.split(',')
+    if (parts.size != 5) return VideoFilters()
+    return VideoFilters(
+        brightness = (parts[0].toIntOrNull() ?: 0).coerceIn(-100, 100),
+        saturation = (parts[1].toIntOrNull() ?: 0).coerceIn(-100, 100),
+        contrast = (parts[2].toIntOrNull() ?: 0).coerceIn(-100, 100),
+        gamma = (parts[3].toIntOrNull() ?: 0).coerceIn(-100, 100),
+        hue = (parts[4].toIntOrNull() ?: 0).coerceIn(-100, 100)
+    )
+}
+
+internal fun saveVideoFilters(context: Context, filters: VideoFilters) {
+    val prefs = context.applicationContext.getSharedPreferences(FILTER_PREFS, Context.MODE_PRIVATE)
+    if (filters.isDefault) {
+        prefs.edit().remove(KEY_VIDEO_FILTERS).apply()
+    } else {
+        val serialized = "${filters.brightness},${filters.saturation},${filters.contrast},${filters.gamma},${filters.hue}"
+        prefs.edit().putString(KEY_VIDEO_FILTERS, serialized).apply()
+    }
 }
 
 private const val AGSL_FILTER_SHADER = """
@@ -142,14 +178,12 @@ internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilte
 private fun buildFallbackColorMatrix(filters: VideoFilters): ColorMatrix {
     val result = ColorMatrix()
 
-    // Doygunluk
     if (filters.saturation != 0) {
         val sat = ColorMatrix()
         sat.setSaturation((1f + filters.saturation / 100f).coerceIn(0f, 2f))
         result.postConcat(sat)
     }
 
-    // Renk Tonu (Hue)
     if (filters.hue != 0) {
         val angle = Math.toRadians(filters.hue * 1.8).toFloat()
         val cosVal = cos(angle.toDouble()).toFloat()
@@ -168,7 +202,6 @@ private fun buildFallbackColorMatrix(filters: VideoFilters): ColorMatrix {
         result.postConcat(hueMat)
     }
 
-    // Kontrast + Parlaklık + Gama yaklaşımı
     val contrast = (1f + filters.contrast / 100f * 0.8f).coerceIn(0.2f, 1.8f)
     val gammaLift = (filters.gamma / 100f) * 36f
     val brightOffset = (filters.brightness / 100f) * 115f + gammaLift
@@ -193,14 +226,15 @@ internal fun VideoFiltersPanel(
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val accent = Color(0xFF4ECDC4)
+    val accent = Color(0xFFA8C7FA)
+    val trackInactive = Color(0x4D9AA5B4)
     Column(
         modifier = modifier
-            .widthIn(min = 260.dp, max = 330.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xD914161D))
-            .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(16.dp))
-            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .widthIn(min = 320.dp, max = 430.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color(0xD91A1C22))
+            .border(1.dp, Color(0x2BFFFFFF), RoundedCornerShape(18.dp))
+            .padding(horizontal = 20.dp, vertical = 14.dp)
             .verticalScroll(rememberScrollState())
     ) {
         Row(
@@ -210,8 +244,8 @@ internal fun VideoFiltersPanel(
             Text(
                 text = "Filtreler",
                 color = Color.White,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontSize = 21.sp,
+                fontWeight = FontWeight.Medium,
                 modifier = Modifier.weight(1f)
             )
             TextButton(
@@ -221,50 +255,55 @@ internal fun VideoFiltersPanel(
                 Text(
                     text = "Sıfırla",
                     color = if (filters.isDefault) Color(0x66FFFFFF) else accent,
-                    fontSize = 12.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Medium
                 )
             }
-            IconButton(onClick = onClose, modifier = Modifier.size(30.dp)) {
+            IconButton(onClick = onClose, modifier = Modifier.size(36.dp)) {
                 Icon(
                     Icons.Filled.Close,
                     contentDescription = "Kapat",
                     tint = Color.White,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(22.dp)
                 )
             }
         }
 
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(8.dp))
 
         FilterSliderRow(
             label = "Parlaklık",
             value = filters.brightness,
             accent = accent,
+            inactive = trackInactive,
             onValueChange = { onChange(filters.copy(brightness = it)) }
         )
         FilterSliderRow(
             label = "Doygunluk",
             value = filters.saturation,
             accent = accent,
+            inactive = trackInactive,
             onValueChange = { onChange(filters.copy(saturation = it)) }
         )
         FilterSliderRow(
             label = "Kontrast",
             value = filters.contrast,
             accent = accent,
+            inactive = trackInactive,
             onValueChange = { onChange(filters.copy(contrast = it)) }
         )
         FilterSliderRow(
             label = "Gama",
             value = filters.gamma,
             accent = accent,
+            inactive = trackInactive,
             onValueChange = { onChange(filters.copy(gamma = it)) }
         )
         FilterSliderRow(
             label = "Renk Tonu",
             value = filters.hue,
             accent = accent,
+            inactive = trackInactive,
             onValueChange = { onChange(filters.copy(hue = it)) }
         )
     }
@@ -275,41 +314,98 @@ private fun FilterSliderRow(
     label: String,
     value: Int,
     accent: Color,
+    inactive: Color,
     onValueChange: (Int) -> Unit
 ) {
+    val onChangeState = rememberUpdatedState(onValueChange)
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp)
+            .padding(vertical = 4.dp)
     ) {
-        Column(modifier = Modifier.width(74.dp)) {
+        Column(modifier = Modifier.width(82.dp)) {
             Text(
                 text = label,
                 color = Color(0xFFE5E7EB),
-                fontSize = 12.sp,
+                fontSize = 13.sp,
                 maxLines = 1
             )
             Text(
                 text = value.toString(),
-                color = if (value == 0) Color(0x99FFFFFF) else accent,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold
+                color = if (value == 0) Color(0xB3FFFFFF) else accent,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium
             )
         }
-        Slider(
-            value = value.toFloat(),
-            onValueChange = { onValueChange(it.roundToInt().coerceIn(-100, 100)) },
-            valueRange = -100f..100f,
-            colors = SliderDefaults.colors(
-                thumbColor = accent,
-                activeTrackColor = accent,
-                inactiveTrackColor = Color(0x44FFFFFF)
-            ),
+        Canvas(
             modifier = Modifier
                 .weight(1f)
-                .height(34.dp)
-        )
+                .height(42.dp)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        down.consume()
+
+                        fun updateFromX(x: Float) {
+                            val pad = 8.dp.toPx()
+                            val usable = (size.width - pad * 2f).coerceAtLeast(1f)
+                            val frac = ((x - pad) / usable).coerceIn(0f, 1f)
+                            val newVal = ((frac * 200f) - 100f).roundToInt().coerceIn(-100, 100)
+                            onChangeState.value(newVal)
+                        }
+
+                        updateFromX(down.position.x)
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            change.consume()
+                            if (!change.pressed) break
+                            updateFromX(change.position.x)
+                        }
+                    }
+                }
+        ) {
+            val pad = 8.dp.toPx()
+            val trackH = 12.dp.toPx()
+            val thumbW = 4.5.dp.toPx()
+            val thumbH = 30.dp.toPx()
+            val gap = 4.dp.toPx()
+            val usable = (size.width - pad * 2f).coerceAtLeast(1f)
+            val cy = size.height / 2f
+            val frac = ((value + 100f) / 200f).coerceIn(0f, 1f)
+            val thumbX = pad + usable * frac
+
+            // Sol taraf (aktif dolgu)
+            val leftEnd = (thumbX - thumbW / 2f - gap).coerceAtLeast(pad)
+            if (leftEnd > pad) {
+                drawRoundRect(
+                    color = accent,
+                    topLeft = Offset(pad, cy - trackH / 2f),
+                    size = Size(leftEnd - pad, trackH),
+                    cornerRadius = CornerRadius(trackH / 2f, trackH / 2f)
+                )
+            }
+
+            // Sağ taraf (pasif yol)
+            val rightStart = (thumbX + thumbW / 2f + gap).coerceAtMost(size.width - pad)
+            if (size.width - pad > rightStart) {
+                drawRoundRect(
+                    color = inactive,
+                    topLeft = Offset(rightStart, cy - trackH / 2f),
+                    size = Size((size.width - pad) - rightStart, trackH),
+                    cornerRadius = CornerRadius(trackH / 2f, trackH / 2f)
+                )
+            }
+
+            // Dikey hap tutamaç
+            drawRoundRect(
+                color = accent,
+                topLeft = Offset(thumbX - thumbW / 2f, cy - thumbH / 2f),
+                size = Size(thumbW, thumbH),
+                cornerRadius = CornerRadius(thumbW / 2f, thumbW / 2f)
+            )
+        }
     }
 }
