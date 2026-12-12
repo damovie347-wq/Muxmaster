@@ -119,13 +119,15 @@ class MainActivity : AppCompatActivity() {
         screenState?.value = 5
     }
 
+    private val recentExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
     /** Açılan dosyayı ana ekrandaki "Son Dosyalar" listesine ekler (arka planda, sessizce). */
     private fun rememberRecent(uri: Uri, name: String?) {
         if (name.isNullOrBlank()) return
         val appContext = applicationContext
-        Thread {
+        recentExecutor.execute {
             runCatching { RecentFiles.add(appContext, uri, name) }
-        }.start()
+        }
     }
 
     private fun handleInternalPlayerOpen(uri: Uri, title: String?) {

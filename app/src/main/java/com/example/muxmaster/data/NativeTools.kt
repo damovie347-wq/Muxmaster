@@ -18,6 +18,8 @@ import kotlin.coroutines.coroutineContext
 // sırasında scripts/fetch_mkvtoolnix_assets.py tarafından yerleştirilir).
 object NativeTools {
 
+    private val PROGRESS_REGEX = Regex("progress\\s+(\\d+)%")
+
     data class ExecResult(val exitCode: Int, val output: String)
 
     private fun libDir(context: Context): File {
@@ -98,15 +100,17 @@ object NativeTools {
                     val pidField = p.javaClass.getDeclaredField("pid").apply { isAccessible = true }
                     val childPid = pidField.getInt(p)
                     if (childPid > 0) {
-                        ProcessBuilder("/system/bin/taskset", "-p", "-a", "ff", childPid.toString())
+                        val ts = ProcessBuilder("/system/bin/taskset", "-p", "-a", "ff", childPid.toString())
                             .redirectErrorStream(true)
                             .start()
+                        runCatching { ts.inputStream.close() }
+                        runCatching { ts.outputStream.close() }
+                        runCatching { ts.waitFor() }
                     }
                 }
             }
 
             val output = StringBuilder()
-            val progressRegex = Regex("progress\\s+(\\d+)%")
             var lastProgress = -1
 
             val reader = BufferedReader(InputStreamReader(p.inputStream))
@@ -118,7 +122,7 @@ object NativeTools {
                     val l = line
                     output.append(l).append("\n")
                     if (onProgress != null) {
-                        val m = progressRegex.find(l)
+                        val m = PROGRESS_REGEX.find(l)
                         val pct = m?.groupValues?.get(1)?.toIntOrNull()
                         if (pct != null && pct != lastProgress) {
                             lastProgress = pct

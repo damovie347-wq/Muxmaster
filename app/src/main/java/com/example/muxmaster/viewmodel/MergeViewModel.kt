@@ -21,6 +21,9 @@ import com.example.muxmaster.service.MuxForegroundService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -122,35 +125,40 @@ class MergeViewModel(private val app: Application) : AndroidViewModel(app) {
             isLoading = true
             resultMessage = null; isSuccess = false
 
-            files.forEachIndexed { index, pair ->
-                val uri = pair.first
-                val displayName = pair.second
-                loadingMessage = "${index + 1}/${files.size}: $displayName"
-
-                val ext = extensionFromName(displayName).ifBlank { "mp4" }
-                val id = nextId++
-                val cacheFile = withContext(Dispatchers.IO) {
-                    copyUriToCache(uri, "merge_input_${id}_${System.currentTimeMillis()}.$ext")
+            var processed = 0
+            files.chunked(3).forEach { batch ->
+                val specs = batch.map { (uri, displayName) ->
+                    val id = nextId++
+                    Triple(id, uri, displayName)
                 }
-                if (cacheFile != null) {
-                    val sizeMb = withContext(Dispatchers.IO) { InputAccess.length(cacheFile).toFloat() / (1024 * 1024) }
-                    val probe = withContext(Dispatchers.IO) { TrackProber.probe(cacheFile) }
-                    val firstAudio = probe.audioStreams.firstOrNull()
-
-                    items.add(
-                        MergeItem(
-                            id = id,
-                            uri = uri,
-                            displayName = displayName,
-                            cachePath = cacheFile,
-                            videoCodec = probe.videoCodec,
-                            resolution = probe.resolution,
-                            durationMs = probe.durationMs,
-                            fileSizeMb = sizeMb,
-                            hasAudio = firstAudio != null,
-                            audioCodec = firstAudio?.codec ?: ""
-                        )
-                    )
+                val batchItems = coroutineScope {
+                    specs.map { (id, uri, displayName) ->
+                        val ext = extensionFromName(displayName).ifBlank { "mp4" }
+                        async(Dispatchers.IO) {
+                            val cacheFile = copyUriToCache(uri, "merge_input_${id}_${System.currentTimeMillis()}.$ext")
+                                ?: return@async null
+                            val sizeMb = InputAccess.length(cacheFile).toFloat() / (1024 * 1024)
+                            val probe = TrackProber.probe(cacheFile)
+                            val firstAudio = probe.audioStreams.firstOrNull()
+                            MergeItem(
+                                id = id,
+                                uri = uri,
+                                displayName = displayName,
+                                cachePath = cacheFile,
+                                videoCodec = probe.videoCodec,
+                                resolution = probe.resolution,
+                                durationMs = probe.durationMs,
+                                fileSizeMb = sizeMb,
+                                hasAudio = firstAudio != null,
+                                audioCodec = firstAudio?.codec ?: ""
+                            )
+                        }
+                    }.awaitAll()
+                }
+                processed += batch.size
+                loadingMessage = "$processed/${files.size}"
+                batchItems.forEach { item ->
+                    if (item != null) items.add(item)
                 }
             }
 

@@ -5,7 +5,6 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.os.Process as AndroidProcess
-import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 
@@ -160,19 +159,19 @@ object HeAacEncoder {
             val info = MediaCodec.BufferInfo()
             val totalBytes = pcmFile.length().coerceAtLeast(1L)
             val bytesPerFrame = (channels * 2).coerceAtLeast(2)
-            val chunk = ByteArray(512 * 1024)
+            val maxChunk = 512 * 1024
             var readBytes = 0L
             var totalFrames = 0L
             var inputDone = false
             var outputDone = false
             var lastPct = -1
 
-            BufferedInputStream(FileInputStream(pcmFile), 1024 * 1024).use { stream ->
+            FileInputStream(pcmFile).channel.use { ch ->
                 while (!outputDone) {
                     if (isCancelled()) return false
                     var progressed = false
 
-                    // 1) Hazır olan tüm giriş tamponlarını beklemeden doldur
+                    // 1) Hazır olan tüm giriş tamponlarını beklemeden doğrudan FileChannel ile doldur
                     while (!inputDone) {
                         val inIdx = c.dequeueInputBuffer(0L)
                         if (inIdx < 0) break
@@ -185,11 +184,17 @@ object HeAacEncoder {
                             break
                         }
                         inBuf.clear()
-                        var want = minOf(inBuf.remaining(), chunk.size)
+                        var want = minOf(inBuf.remaining(), maxChunk)
                         want -= want % bytesPerFrame
+                        if (want <= 0) {
+                            c.queueInputBuffer(inIdx, 0, 0, presentationUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                            break
+                        }
+                        inBuf.limit(inBuf.position() + want)
                         var n = 0
-                        while (want > 0 && n < want) {
-                            val r = stream.read(chunk, n, want - n)
+                        while (inBuf.hasRemaining()) {
+                            val r = ch.read(inBuf)
                             if (r <= 0) break
                             n += r
                         }
@@ -198,7 +203,6 @@ object HeAacEncoder {
                             c.queueInputBuffer(inIdx, 0, 0, presentationUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
-                            inBuf.put(chunk, 0, n)
                             c.queueInputBuffer(inIdx, 0, n, presentationUs, 0)
                             totalFrames += (n / bytesPerFrame).toLong()
                             readBytes += n

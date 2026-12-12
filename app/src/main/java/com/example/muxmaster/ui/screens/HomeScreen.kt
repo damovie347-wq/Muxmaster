@@ -78,6 +78,9 @@ import com.example.muxmaster.data.MediaThumbs
 import com.example.muxmaster.data.RecentFiles
 import com.example.muxmaster.data.RecentMedia
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -189,19 +192,59 @@ fun HomeScreen(
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) { RecentFiles.load(context) }
         recents = loaded
-        // Süre ve küçük önizlemeler kullanıcıyı bekletmemek için tek tek yüklenir.
-        loaded.take(8).forEach { item ->
-            val uri = runCatching { Uri.parse(item.uriString) }.getOrNull() ?: return@forEach
-            val duration = if (item.durationMs > 0L) {
-                item.durationMs
-            } else {
-                withContext(Dispatchers.IO) { MediaThumbs.durationMs(context, uri) }
+        val topItems = loaded.take(8)
+        val cachedThumbs = buildMap {
+            topItems.forEach { item ->
+                if (!item.isAudio) {
+                    MediaThumbs.cachedThumbnail(item.uriString)?.let { put(item.uriString, it) }
+                }
             }
-            if (duration > 0L) durations = durations + (item.uriString to duration)
-            if (!item.isAudio) {
-                val bitmap = withContext(Dispatchers.IO) { MediaThumbs.thumbnail(context, uri) }
-                if (bitmap != null) thumbs = thumbs + (item.uriString to bitmap)
+        }
+        if (cachedThumbs.isNotEmpty()) thumbs = cachedThumbs
+        val initialDurations = buildMap {
+            topItems.forEach { item ->
+                if (item.durationMs > 0L) put(item.uriString, item.durationMs)
             }
+        }
+        if (initialDurations.isNotEmpty()) durations = initialDurations
+
+        topItems.chunked(4).forEach { batch ->
+            val results = coroutineScope {
+                batch.map { item ->
+                    async(Dispatchers.IO) {
+                        val uri = runCatching { Uri.parse(item.uriString) }.getOrNull() ?: return@async null
+                        val meta = MediaThumbs.loadMeta(
+                            context = context,
+                            uri = uri,
+                            knownDurationMs = item.durationMs,
+                            needThumb = !item.isAudio
+                        )
+                        if (item.durationMs <= 0L && meta.durationMs > 0L) {
+                            RecentFiles.updateDuration(context, item.uriString, meta.durationMs)
+                        }
+                        Triple(item.uriString, meta.durationMs, meta.thumbnail)
+                    }
+                }.awaitAll()
+            }
+            val newDurs = durations.toMutableMap()
+            val newThumbs = thumbs.toMutableMap()
+            var dChanged = false
+            var tChanged = false
+            results.forEach { res ->
+                if (res != null) {
+                    val (key, dur, bmp) = res
+                    if (dur > 0L && newDurs[key] != dur) {
+                        newDurs[key] = dur
+                        dChanged = true
+                    }
+                    if (bmp != null && newThumbs[key] !== bmp) {
+                        newThumbs[key] = bmp
+                        tChanged = true
+                    }
+                }
+            }
+            if (dChanged) durations = newDurs
+            if (tChanged) thumbs = newThumbs
         }
     }
 
@@ -730,9 +773,10 @@ private fun RecentRow(
                 .background(Brush.linearGradient(pal.thumbGradient)),
             contentAlignment = Alignment.Center
         ) {
-            if (thumbnail != null) {
+            val imageBitmap = remember(thumbnail) { thumbnail?.asImageBitmap() }
+            if (imageBitmap != null) {
                 Image(
-                    bitmap = thumbnail.asImageBitmap(),
+                    bitmap = imageBitmap,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -793,9 +837,13 @@ private fun RecentRow(
     }
 }
 
+private val recentDateFormat = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat = SimpleDateFormat("dd.MM", Locale.getDefault())
+}
+
 private fun buildRecentSubtitle(lastUsedMs: Long, durationMs: Long): String {
     val date = if (lastUsedMs > 0L) {
-        SimpleDateFormat("dd.MM", Locale.getDefault()).format(Date(lastUsedMs))
+        recentDateFormat.get()?.format(Date(lastUsedMs)).orEmpty()
     } else {
         ""
     }

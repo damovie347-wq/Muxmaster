@@ -18,6 +18,7 @@ import androidx.lifecycle.viewModelScope
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.example.muxmaster.R
 import com.example.muxmaster.data.AppPreferences
+import com.example.muxmaster.data.FastCopy
 import com.example.muxmaster.data.HeAacEncoder
 import com.example.muxmaster.data.InputAccess
 import com.example.muxmaster.data.NativeTools
@@ -28,6 +29,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -817,31 +821,46 @@ class ConverterViewModel(private val app: Application) : AndroidViewModel(app) {
             isSuccess = false
 
             var added = 0
-            files.forEachIndexed { index, pair ->
-                val uri = pair.first
-                val displayName = pair.second
-                loadingMessage = "${index + 1}/${files.size}: $displayName"
-
-                val ext = extensionFromName(displayName).ifBlank { "bin" }
-                val id = nextId++
-                val cachePath = withContext(Dispatchers.IO) {
-                    copyUriToCache(uri, "src_${id}_${System.currentTimeMillis()}.$ext")
+            var processed = 0
+            val newItems = mutableListOf<ConvertQueueItem>()
+            files.chunked(4).forEach { batch ->
+                val jobs = batch.map { (uri, displayName) ->
+                    val id = nextId++
+                    Pair(id, Triple(uri, displayName, extensionFromName(displayName).ifBlank { "bin" }))
                 }
-                if (cachePath != null) {
-                    val sizeMb = withContext(Dispatchers.IO) { InputAccess.length(cachePath).toFloat() / (1024 * 1024) }
-                    val probe = withContext(Dispatchers.IO) { TrackProber.probe(cachePath) }
-                    val firstAudio = probe.audioStreams.firstOrNull()
-                    if (firstAudio != null) {
-                        queue = queue + ConvertQueueItem(
-                            id = id, uri = uri, displayName = displayName, cachePath = cachePath,
-                            sourceCodec = firstAudio.codec.uppercase(), sourceChannels = firstAudio.channels,
-                            sourceBitrateLabel = firstAudio.bitrate, durationMs = probe.durationMs, fileSizeMb = sizeMb
-                        )
+                val batchResults = coroutineScope {
+                    jobs.map { (id, info) ->
+                        val (uri, displayName, ext) = info
+                        async(Dispatchers.IO) {
+                            val cachePath = copyUriToCache(uri, "src_${id}_${System.currentTimeMillis()}.$ext")
+                                ?: return@async null
+                            val sizeMb = InputAccess.length(cachePath).toFloat() / (1024 * 1024)
+                            val probe = TrackProber.probe(cachePath)
+                            val firstAudio = probe.audioStreams.firstOrNull()
+                            if (firstAudio != null) {
+                                ConvertQueueItem(
+                                    id = id, uri = uri, displayName = displayName, cachePath = cachePath,
+                                    sourceCodec = firstAudio.codec.uppercase(), sourceChannels = firstAudio.channels,
+                                    sourceBitrateLabel = firstAudio.bitrate, durationMs = probe.durationMs, fileSizeMb = sizeMb
+                                )
+                            } else {
+                                runCatching { InputAccess.release(cachePath) }
+                                null
+                            }
+                        }
+                    }.awaitAll()
+                }
+                processed += batch.size
+                loadingMessage = "$processed/${files.size}"
+                batchResults.forEach { item ->
+                    if (item != null) {
+                        newItems.add(item)
                         added++
-                    } else {
-                        withContext(Dispatchers.IO) { runCatching { InputAccess.release(cachePath) } }
                     }
                 }
+            }
+            if (newItems.isNotEmpty()) {
+                queue = queue + newItems
             }
 
             isLoading = false
@@ -1072,12 +1091,8 @@ class ConverterViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (targetFile.exists()) {
                     targetFile.delete()
                 }
-                tempOutput.inputStream().use { input ->
-                    targetFile.outputStream().use { out ->
-                        input.copyTo(out, 4 * 1024 * 1024)
-                        out.flush()
-                    }
-                }
+                val copiedDirect = targetFile.outputStream().use { out -> FastCopy.copyTo(tempOutput, out) }
+                if (!copiedDirect) throw java.io.IOException("FastCopy failed")
                 if (targetFile.length() != expectedLen) {
                     runCatching { RandomAccessFile(targetFile, "rw").use { it.setLength(expectedLen) } }
                 }
@@ -1131,12 +1146,8 @@ class ConverterViewModel(private val app: Application) : AndroidViewModel(app) {
                 ?: app.contentResolver.openOutputStream(outUri)
                 ?: return false
 
-            stream.use { out ->
-                tempOutput.inputStream().use { input ->
-                    input.copyTo(out, 4 * 1024 * 1024)
-                }
-                out.flush()
-            }
+            val copiedSaf = stream.use { out -> FastCopy.copyTo(tempOutput, out) }
+            if (!copiedSaf) return false
             runCatching {
                 app.contentResolver.openFileDescriptor(outUri, "rw")?.use { pfd ->
                     Os.ftruncate(pfd.fileDescriptor, expectedLen)

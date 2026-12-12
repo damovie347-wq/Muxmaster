@@ -844,7 +844,7 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
             val outUri = outDoc.uri
             val stream = app.contentResolver.openOutputStream(outUri)
             if (stream == null) return null
-            stream.use { o -> src.inputStream().use { it.copyTo(o, 8 * 1024 * 1024) } }
+            if (!stream.use { o -> FastCopy.copyTo(src, o) }) return null
             outDoc.name ?: fileName
         } catch (_: Exception) { null }
     }
@@ -872,7 +872,7 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
             if (input == null) return null
             val output = app.contentResolver.openOutputStream(outUri)
             if (output == null) { input.close(); return null }
-            input.use { i -> output.use { o -> i.copyTo(o, 8 * 1024 * 1024) } }
+            if (!input.use { i -> output.use { o -> FastCopy.copyStream(i, o) } }) return null
             outDoc.name ?: fileName
         } catch (_: Exception) { null }
     }
@@ -913,7 +913,7 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                 // 3-4 dosyalık bir mux'ta bu, muxlama başlamadan saniyeler kaybettiriyordu.
                 // Dosyalar birbirinden bağımsız olduğu için eşzamanlı kopyalama güvenlidir
                 // ve toplam bekleme süresi en yavaş dosyanın süresine iner.
-                val preparedAudio = mutableListOf<AudioTrackItem>()
+                // Ses ve altyazı dosyalarının ikisi de aynı anda eşzamanlı önbelleğe alınır.
                 val audioCopies = enabledAudio.map { track ->
                     val uri = track.fileUri
                     val alreadyCached = track.fileCachePath.isNotBlank() && File(track.fileCachePath).exists()
@@ -922,6 +922,15 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                         async(Dispatchers.IO) { copyUriToCache(uri, "new_audio_${track.id}.$ext") }
                     } else null
                 }
+                val subCopies = enabledSubs.map { track ->
+                    val uri = track.fileUri
+                    if (track.source == TrackSource.NEW_FILE && uri != null) {
+                        val ext = extensionFromName(track.fileDisplayName)
+                        async(Dispatchers.IO) { copyUriToCache(uri, "new_sub_${track.id}.$ext") }
+                    } else null
+                }
+
+                val preparedAudio = mutableListOf<AudioTrackItem>()
                 audioCopies.forEachIndexed { i, deferred ->
                     val track = enabledAudio[i]
                     if (deferred == null) {
@@ -939,13 +948,6 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
 
                 val preparedSubs = mutableListOf<SubtitleTrackItem>()
-                val subCopies = enabledSubs.map { track ->
-                    val uri = track.fileUri
-                    if (track.source == TrackSource.NEW_FILE && uri != null) {
-                        val ext = extensionFromName(track.fileDisplayName)
-                        async(Dispatchers.IO) { copyUriToCache(uri, "new_sub_${track.id}.$ext") }
-                    } else null
-                }
                 subCopies.forEachIndexed { i, deferred ->
                     val track = enabledSubs[i]
                     if (deferred == null) {

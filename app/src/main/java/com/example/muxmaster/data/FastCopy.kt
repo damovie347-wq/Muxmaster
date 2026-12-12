@@ -104,6 +104,30 @@ object FastCopy {
 
     /** Akıştan akışa kopyalama (küçük dosyalar, iç önbellek yazımları). */
     fun copyStream(input: InputStream, out: OutputStream, chunk: Int = FAST_CHUNK): Boolean {
+        val fin = input as? FileInputStream
+        val fout = out as? FileOutputStream
+        if (fin != null && fout != null) {
+            var movedAny = false
+            try {
+                val inCh = fin.channel
+                val outCh = fout.channel
+                val size = inCh.size()
+                var pos = inCh.position()
+                while (pos < size) {
+                    val n = inCh.transferTo(pos, size - pos, outCh)
+                    if (n <= 0L) break
+                    pos += n
+                    movedAny = true
+                }
+                if (pos >= size) {
+                    fout.flush()
+                    return true
+                }
+                if (movedAny) return false
+            } catch (_: Throwable) {
+                if (movedAny) return false
+            }
+        }
         return try {
             val buffer = ByteArray(chunk)
             while (true) {
