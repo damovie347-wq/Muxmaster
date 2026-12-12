@@ -719,7 +719,12 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                 MuxForegroundService.update(app, 0, "Kırpılıyor…")
 
                 val outExt = extensionFromName(outputFileName).ifBlank { extensionFromName(video.displayName).ifBlank { "mkv" } }
-                val tempOutput = File(workDir(), "trim_out_${System.currentTimeMillis()}.$outExt")
+                val directDir = withContext(Dispatchers.IO) { InputAccess.realTreeDir(app, outFolder) }
+                val tempOutput = if (directDir != null) {
+                    File(directDir, ".trimtmp_${System.currentTimeMillis()}.$outExt")
+                } else {
+                    File(workDir(), "trim_out_${System.currentTimeMillis()}.$outExt")
+                }
                 tempOutput.delete()
 
                 var usedSmart = false
@@ -816,8 +821,16 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                 } else {
                     val finalSizeBytes = tempOutput.length()
                     val mime = mimeTypeFor(outputFileName)
-                    val copyStart = System.nanoTime()
                     val copyOk = withContext(Dispatchers.IO) {
+                        if (directDir != null && tempOutput.parentFile == directDir) {
+                            val destFile = InputAccess.createUniqueDestFile(directDir, outputFileName)
+                            if (tempOutput.renameTo(destFile)) {
+                                android.media.MediaScannerConnection.scanFile(
+                                    app, arrayOf(destFile.absolutePath), arrayOf(mime), null
+                                )
+                                return@withContext true
+                            }
+                        }
                         try {
                             val outDoc = DocumentFile.fromTreeUri(app, outFolder)?.createFile(mime, outputFileName)
                             val outUri = outDoc?.uri ?: return@withContext false
@@ -828,48 +841,23 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                             true
                         } catch (e: Exception) { false }
                     }
-                    copyMs = (System.nanoTime() - copyStart) / 1_000_000L
-                    // Kazancı ÖLÇ: aynı çıktı dosyasının 8 MB'lık dilimi hem eski (4 MB
-                    // tamponlu döngü) hem yeni (kanal/sendfile) yolla yazılıp süreleri
-                    // karşılaştırılır. Raporlanan yüzde bu ölçüme dayanır.
-                    if (copyOk) {
-                        copyGain = withContext(Dispatchers.IO) { PerfLab.measureCopyGain(app, tempOutput) }
-                    }
                     runCatching { tempOutput.delete() }
 
                     trimProgress = 100
-                    val baseMessage = if (copyOk) {
+                    val totalSec = PerfLab.elapsedMs(startedAt) / 1000.0
+                    val mb = finalSizeBytes / (1024f * 1024f)
+                    resultMessage = if (copyOk) {
                         if (isMultiCut) {
                             String.format(
                                 Locale.getDefault(),
-                                "Çoklu kesim tamamlandı: %d parça birleştirildi (%.1f MB).",
-                                multiParts,
-                                finalSizeBytes / (1024f * 1024f)
+                                "Çoklu kesim tamamlandı: %d parça (%.1f MB · %.1f sn).",
+                                multiParts, mb, totalSec
                             )
                         } else {
-                            String.format(Locale.getDefault(), "Kırpma tamamlandı (%.1f MB).", finalSizeBytes / (1024f * 1024f)) +
-                                when {
-                                    usedSmart -> " Başlangıç tam hassas."
-                                    smartFailed -> " (Hassas kesim yapılamadı; başlangıç en yakın keyframe'e hizalandı.)"
-                                    else -> ""
-                                }
+                            String.format(Locale.getDefault(), "Kırpma tamamlandı (%.1f MB · %.1f sn).", mb, totalSec)
                         }
                     } else {
                         "Dosya kaydedilemedi."
-                    }
-                    if (copyOk) {
-                        val totalMs = PerfLab.elapsedMs(startedAt)
-                        val previousMs = PerfLab.previousMs(app, "trim", inputBytes)
-                        PerfLab.saveSample(app, "trim", inputBytes, totalMs)
-                        resultMessage = baseMessage + "\n" + PerfLab.summary(
-                            totalMs = totalMs,
-                            processedBytes = finalSizeBytes,
-                            previousMs = previousMs,
-                            copyGain = copyGain,
-                            copyMs = copyMs
-                        )
-                    } else {
-                        resultMessage = baseMessage
                     }
                     isSuccess = copyOk
                 }
@@ -989,19 +977,13 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                     trimProgress = 94 + ((index + 1) * 5 / produced.size)
                     MuxForegroundService.update(app, trimProgress, "Parça ${index + 1}/${produced.size} kaydediliyor…")
                 }
-                copyMs = (System.nanoTime() - copyStart) / 1_000_000L
-                copyGain = withContext(Dispatchers.IO) { PerfLab.measureCopyGain(app, produced.first()) }
-
                 trimProgress = 100
-                val totalMs = PerfLab.elapsedMs(startedAt)
-                val previousMs = PerfLab.previousMs(app, "split", inputBytes)
-                PerfLab.saveSample(app, "split", inputBytes, totalMs)
-                val eachMb = if (saved > 0) savedBytes.toDouble() / saved / (1024.0 * 1024.0) else 0.0
+                val totalSec = PerfLab.elapsedMs(startedAt) / 1000.0
                 resultMessage = String.format(
                     Locale.getDefault(),
-                    "✅ %d parça kaydedildi (her biri ~%.0f MB, toplam %.0f MB).",
-                    saved, eachMb, savedBytes / (1024.0 * 1024.0)
-                ) + "\n" + PerfLab.summary(totalMs, inputBytes, previousMs, copyGain, copyMs)
+                    "✅ %d parça kaydedildi (toplam %.0f MB · %.1f sn).",
+                    saved, savedBytes / (1024.0 * 1024.0), totalSec
+                )
                 isSuccess = true
             } catch (c: CancellationException) {
                 resultMessage = "İptal edildi."; isSuccess = false
@@ -1059,8 +1041,21 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
             ?: emptyList()
     }
 
-    /** Tek bir parçayı çıktı klasörüne (SAF) hızlı kopyalamayla yazar. */
+    /** Tek bir parçayı doğrudan çıktı klasörüne veya SAF üzerinden hızlı kopyalamayla yazar. */
     private fun saveToOutputFolder(folder: Uri, src: File, name: String, mime: String): Boolean {
+        val directDir = InputAccess.realTreeDir(app, folder)
+        if (directDir != null) {
+            try {
+                val dest = InputAccess.createUniqueDestFile(directDir, name)
+                val copied = dest.outputStream().use { out -> FastCopy.copyTo(src, out) }
+                if (copied) {
+                    android.media.MediaScannerConnection.scanFile(
+                        app, arrayOf(dest.absolutePath), arrayOf(mime), null
+                    )
+                    return true
+                }
+            } catch (_: Throwable) { }
+        }
         return try {
             val doc = DocumentFile.fromTreeUri(app, folder)?.createFile(mime, name) ?: return false
             val stream = app.contentResolver.openOutputStream(doc.uri) ?: return false
@@ -1124,8 +1119,10 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
         val totalMs = keep.sumOf { it.durationMs }.coerceAtLeast(1L)
         var doneMs = 0L
         try {
+            val singleDirectExt = if (keep.size == 1) tempOutput.extension.ifBlank { "mkv" } else "mkv"
             keep.forEachIndexed { index, range ->
-                val part = File(dir, "part_${stamp}_$index.mkv")
+                val partExt = if (keep.size == 1) singleDirectExt else "mkv"
+                val part = File(dir, "part_${stamp}_$index.$partExt")
                 part.delete()
 
                 var startSec = range.startMs / 1000.0
@@ -1182,13 +1179,17 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
 
             if (parts.isEmpty()) return false
 
-            // TEK PARÇA: gereksiz tam okuma/yazma yapılmaz. Parça zaten .mkv ve hedef de
-            // .mkv ise dosya doğrudan taşınır (birleştirme adımı tamamen atlanır).
-            if (parts.size == 1 && tempOutput.extension.equals("mkv", ignoreCase = true)) {
+            // TEK PARÇA: gereksiz tam okuma/yazma yapılmaz. Aynı uzantıdaysa (mp4->mp4, mkv->mkv)
+            // dosya doğrudan taşınır veya hızlı kopyalanır (birleştirme adımı tamamen atlanır).
+            if (parts.size == 1 && parts[0].extension.equals(tempOutput.extension, ignoreCase = true)) {
                 trimProgress = 97
                 MuxForegroundService.update(app, 97, "Parça hazırlanıyor…")
-                val moved = runCatching { parts[0].renameTo(tempOutput) }.getOrDefault(false)
+                val moved = runCatching { parts[0].renameTo(tempOutput) }.getOrDefault(false) ||
+                    runCatching {
+                        tempOutput.outputStream().use { out -> FastCopy.copyTo(parts[0], out) }
+                    }.getOrDefault(false)
                 if (moved) {
+                    runCatching { parts[0].delete() }
                     parts.clear()
                     return true
                 }

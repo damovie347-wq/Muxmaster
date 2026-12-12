@@ -12,6 +12,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.example.muxmaster.data.AppPreferences
+import com.example.muxmaster.data.FastCopy
 import com.example.muxmaster.data.InputAccess
 import com.example.muxmaster.data.TrackProber
 import com.example.muxmaster.model.MergeItem
@@ -236,10 +237,16 @@ class MergeViewModel(private val app: Application) : AndroidViewModel(app) {
                     }
                 }
 
+                val startedAt = System.nanoTime()
                 val outExt = extensionFromName(outputFileName).ifBlank {
                     extensionFromName(snapshot.first().displayName).ifBlank { "mkv" }
                 }
-                val tempOutput = File(workDir(), "merge_out_${System.currentTimeMillis()}.$outExt")
+                val directDir = withContext(Dispatchers.IO) { InputAccess.realTreeDir(app, outFolder) }
+                val tempOutput = if (directDir != null) {
+                    File(directDir, ".mergetmp_${System.currentTimeMillis()}.$outExt")
+                } else {
+                    File(workDir(), "merge_out_${System.currentTimeMillis()}.$outExt")
+                }
                 tempOutput.delete()
 
                 val args = arrayOf(
@@ -269,12 +276,21 @@ class MergeViewModel(private val app: Application) : AndroidViewModel(app) {
                     val finalSizeBytes = tempOutput.length()
                     val mime = mimeTypeFor(outputFileName)
                     val copyOk = withContext(Dispatchers.IO) {
+                        if (directDir != null && tempOutput.parentFile == directDir) {
+                            val destFile = InputAccess.createUniqueDestFile(directDir, outputFileName)
+                            if (tempOutput.renameTo(destFile)) {
+                                android.media.MediaScannerConnection.scanFile(
+                                    app, arrayOf(destFile.absolutePath), arrayOf(mime), null
+                                )
+                                return@withContext true
+                            }
+                        }
                         try {
                             val outDoc = DocumentFile.fromTreeUri(app, outFolder)?.createFile(mime, outputFileName)
                             val outUri = outDoc?.uri ?: return@withContext false
-                            app.contentResolver.openOutputStream(outUri)?.use { out ->
-                                tempOutput.inputStream().use { input -> input.copyTo(out, 8 * 1024 * 1024) }
-                            } ?: return@withContext false
+                            val stream = app.contentResolver.openOutputStream(outUri) ?: return@withContext false
+                            val copied = stream.use { out -> FastCopy.copyTo(tempOutput, out) }
+                            if (!copied) return@withContext false
                             triggerMediaScan(outUri, mime)
                             true
                         } catch (e: Exception) { false }
@@ -282,8 +298,9 @@ class MergeViewModel(private val app: Application) : AndroidViewModel(app) {
                     runCatching { tempOutput.delete() }
 
                     mergeProgress = 100
+                    val totalSec = ((System.nanoTime() - startedAt) / 1_000_000_000.0).coerceAtLeast(0.1)
                     resultMessage = if (copyOk) {
-                        String.format(Locale.getDefault(), "Birleştirme tamamlandı (%.1f MB, %d video).", finalSizeBytes / (1024f * 1024f), snapshot.size)
+                        String.format(Locale.getDefault(), "Birleştirme tamamlandı (%.1f MB · %d video · %.1f sn).", finalSizeBytes / (1024f * 1024f), snapshot.size, totalSec)
                     } else {
                         "Dosya kaydedilemedi."
                     }

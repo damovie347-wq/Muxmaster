@@ -192,4 +192,7 @@
     <string name="open_with_trim">Trim / Cut</string>
     <string name="open_with_merge">Merge</string>
     <string name="open_with_convert">Convert audio</string>
+    <string name="settings_swipe_gestures_section">Player Swipe Gestures</string>
+    <string name="settings_swipe_gestures_title">Swipe for brightness and volume</string>
+    <string name="settings_swipe_gestures_desc">Swipe up/down on the left side to adjust brightness, and on the right side to adjust volume during playback.</string>
 </resources>

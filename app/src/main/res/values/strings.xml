@@ -202,4 +202,7 @@
     <string name="open_with_trim">Kırp / Kes</string>
     <string name="open_with_merge">Birleştir</string>
     <string name="open_with_convert">Sesi dönüştür</string>
+    <string name="settings_swipe_gestures_section">Oynatıcı Kaydırma Hareketleri</string>
+    <string name="settings_swipe_gestures_title">Kaydırmayla parlaklık ve ses kontrolü</string>
+    <string name="settings_swipe_gestures_desc">Video oynarken sol tarafta yukarı/aşağı kaydırarak parlaklığı, sağ tarafta yukarı/aşağı kaydırarak sesi ayarlayın.</string>
 </resources>

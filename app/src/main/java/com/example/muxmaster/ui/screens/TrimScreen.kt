@@ -7,9 +7,11 @@ import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.drawable.ColorDrawable
+import android.media.AudioManager
 import android.media.MediaCodec
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowForward
 import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.BrightnessHigh
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -104,7 +107,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ColorInfo
 import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -183,7 +191,7 @@ private val SEEK_SCRUB = SeekParameters.EXACT
  * anlamına gelir; Drive bağlantısı bunu bitiremediği için video donuyordu. ±1 sn tolerans
  * ile en yakın anahtar kare kullanılır: görüntü ANINDA gelir, indirme sürer.
  */
-private val SEEK_STREAM = SeekParameters(1_000_000L, 1_000_000L)
+private val SEEK_STREAM = SeekParameters.CLOSEST_SYNC
 /** Sürükleme sırasında görüntülenecek örnekleme adımı: her 500 ms'de bir gerçek kare. */
 private const val SCRUB_SAMPLE_MS = FrameClock.SCRUB_SAMPLE_MS
 
@@ -1611,6 +1619,25 @@ internal fun saveSkipSeconds(ctx: Context, seconds: Int) {
     ctx.getSharedPreferences("player_prefs", Context.MODE_PRIVATE).edit().putInt("skip_seconds", c).apply()
 }
 
+internal val swipeGesturesEnabledState = mutableStateOf(true)
+private var swipeGesturesLoaded = false
+
+internal fun loadSwipeGesturesEnabled(ctx: Context): Boolean {
+    if (!swipeGesturesLoaded) {
+        swipeGesturesLoaded = true
+        swipeGesturesEnabledState.value = ctx.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+            .getBoolean("swipe_gestures_enabled", true)
+    }
+    return swipeGesturesEnabledState.value
+}
+
+internal fun saveSwipeGesturesEnabled(ctx: Context, enabled: Boolean) {
+    swipeGesturesEnabledState.value = enabled
+    swipeGesturesLoaded = true
+    ctx.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+        .edit().putBoolean("swipe_gestures_enabled", enabled).apply()
+}
+
 @Composable
 internal fun SubtitleOverlay(text: String, modifier: Modifier = Modifier, fontScale: Float = 1f) {
     val ctx = LocalContext.current
@@ -2715,7 +2742,24 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
     val hwFirstSelector = MediaCodecSelector { mimeType, requiresSecure, requiresTunneling ->
         orderedDecoderInfos(mimeType, requiresSecure, requiresTunneling)
     }
-    val renderers = DefaultRenderersFactory(context)
+    val renderers = object : DefaultRenderersFactory(context) {
+        override fun getCodecAdapterFactory(): MediaCodecAdapter.Factory {
+            val delegate = super.getCodecAdapterFactory()
+            return MediaCodecAdapter.Factory { configuration ->
+                if (MimeTypes.isVideo(configuration.format.sampleMimeType)) {
+                    runCatching {
+                        // Qualcomm / MediaTek / Xiaomi OEM yapay keskinleştirme ve PQ filtrelerini kapat
+                        configuration.mediaFormat.setInteger("vendor.qti-ext-dec-image-enhancement.enable", 0)
+                        configuration.mediaFormat.setInteger("vendor.mtk-ext-vdec-pq.enable", 0)
+                        configuration.mediaFormat.setInteger("vendor.mtk.pq.enable", 0)
+                        configuration.mediaFormat.setInteger("vendor.xiaomi.video.enhance", 0)
+                        configuration.mediaFormat.setInteger("vendor.miui.video.pq", 0)
+                    }
+                }
+                delegate.createAdapter(configuration)
+            }
+        }
+    }
         .setMediaCodecSelector(hwFirstSelector)
         // Donanım dekoderi gerçekten çalışmazsa yazılım dekoderine düşmeyi korur.
         .setEnableDecoderFallback(true)
@@ -2725,9 +2769,19 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
         .setConstantBitrateSeekingEnabled(true)
 
     val dataSourceFactory = DriveStreamResolver.buildDataSourceFactory(context)
-    // AĞ DAYANIKLILIĞI: kopan/tazelenen Drive bağlantılarında oynatıcı hata ekranına düşmeden
-    // 8 kez üstel geri çekilmeyle yeniden dener (varsayılan 3). Yerel dosyalarda etkisi yoktur.
-    val loadErrorPolicy = DefaultLoadErrorHandlingPolicy(if (isMultiView) 3 else 8)
+    // AĞ DAYANIKLILIĞI: geçici ağ kopmalarında hızlıca yeniden dener, kalıcı HTTP hatalarında
+    // (401/403/404/410/416) sonsuz yükleme halkasına girmeden hemen hata bildirir.
+    val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(if (isMultiView) 2 else 3) {
+        override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+            val err = loadErrorInfo.exception
+            if (err is HttpDataSource.InvalidResponseCodeException) {
+                if (err.responseCode in setOf(401, 403, 404, 410, 416)) {
+                    return C.TIME_UNSET
+                }
+            }
+            return super.getRetryDelayMsFor(loadErrorInfo)
+        }
+    }
     val mediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
         .setDataSourceFactory(dataSourceFactory)
         .setLoadErrorHandlingPolicy(loadErrorPolicy)
@@ -2748,7 +2802,7 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
             setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_UNKNOWN)
                     .build(),
                 /* handleAudioFocus = */ false
             )
@@ -2803,6 +2857,7 @@ internal fun VideoSurface(
     zoom: Float = 1f,
     panX: Float = 0f,
     panY: Float = 0f,
+    allowSurfaceView: Boolean = true,
     onPanLimits: ((Float, Float) -> Unit)? = null
 ) {
     val density = LocalDensity.current
@@ -2834,43 +2889,74 @@ internal fun VideoSurface(
         val sx = target.first.value / fw
         val sy = target.second.value / fh
 
-        // KÖK NEDEN DÜZELTMESİ: Zoom sırasında SurfaceView <-> TextureView geçişi yapılmaz ve
-        // requiredSize değiştirilmez. Sabit boyutlu TextureView üzerinde %100 GPU graphicsLayer
-        // matris dönüşümü (scaleX, scaleY, translationX, translationY) kullanılarak 60/120fps
-        // sıfır atlamalı (zero-jitter) yakınlaştırma ve kaydırma sağlanır.
-        key("gpu_video_texture") {
-            AndroidView(
-                factory = { ctx ->
-                    TextureView(ctx).also { tv ->
-                        // isOpaque = true: video kareleri alfa kanalı olmadan (opak)
-                        // birleştirilir. GPU her karede fazladan alfa karışımı yapmaz ->
-                        // daha düşük gecikme ve daha az pil tüketimi.
-                        tv.isOpaque = true
-                        tv.tag = player
-                        player.setVideoTextureView(tv)
-                    }
-                },
-                update = { tv ->
-                    if (tv.tag !== player) {
-                        tv.tag = player
-                        player.setVideoTextureView(tv)
-                    }
-                },
-                onRelease = { tv ->
-                    if (tv.tag === player) {
-                        player.clearVideoTextureView(tv)
-                    }
-                    tv.tag = null
-                },
-                modifier = Modifier
-                    .requiredSize(fit.first, fit.second)
-                    .graphicsLayer {
-                        scaleX = sx
-                        scaleY = sy
-                        translationX = panX.coerceIn(-maxPanX, maxPanX)
-                        translationY = panY.coerceIn(-maxPanY, maxPanY)
-                    }
-            )
+        if (allowSurfaceView) {
+            // VPU -> Hardware Composer doğrudan yolu (SurfaceView):
+            // HDR10, HLG ve Dolby Vision renk uzayları/meta verileri bozulmadan ekrana gider,
+            // kareler GPU/CPU belleğine kopyalanmaz ve Xiaomi/OEM ForceDark müdahalesi kapatılır.
+            key("hw_surface_view") {
+                AndroidView(
+                    factory = { ctx ->
+                        SurfaceView(ctx).also { sv ->
+                            if (Build.VERSION.SDK_INT >= 29) sv.isForceDarkAllowed = false
+                            sv.tag = player
+                            player.setVideoSurfaceView(sv)
+                        }
+                    },
+                    update = { sv ->
+                        if (sv.tag !== player) {
+                            sv.tag = player
+                            player.setVideoSurfaceView(sv)
+                        }
+                    },
+                    onRelease = { sv ->
+                        if (sv.tag === player) {
+                            player.clearVideoSurfaceView(sv)
+                        }
+                        sv.tag = null
+                    },
+                    modifier = Modifier
+                        .requiredSize(fit.first, fit.second)
+                        .graphicsLayer {
+                            scaleX = sx
+                            scaleY = sy
+                            translationX = panX.coerceIn(-maxPanX, maxPanX)
+                            translationY = panY.coerceIn(-maxPanY, maxPanY)
+                        }
+                )
+            }
+        } else {
+            key("gpu_video_texture") {
+                AndroidView(
+                    factory = { ctx ->
+                        TextureView(ctx).also { tv ->
+                            if (Build.VERSION.SDK_INT >= 29) tv.isForceDarkAllowed = false
+                            tv.isOpaque = true
+                            tv.tag = player
+                            player.setVideoTextureView(tv)
+                        }
+                    },
+                    update = { tv ->
+                        if (tv.tag !== player) {
+                            tv.tag = player
+                            player.setVideoTextureView(tv)
+                        }
+                    },
+                    onRelease = { tv ->
+                        if (tv.tag === player) {
+                            player.clearVideoTextureView(tv)
+                        }
+                        tv.tag = null
+                    },
+                    modifier = Modifier
+                        .requiredSize(fit.first, fit.second)
+                        .graphicsLayer {
+                            scaleX = sx
+                            scaleY = sy
+                            translationX = panX.coerceIn(-maxPanX, maxPanX)
+                            translationY = panY.coerceIn(-maxPanY, maxPanY)
+                        }
+                )
+            }
         }
     }
 }
@@ -3797,6 +3883,8 @@ internal class SlotPlayerHolder(
     var cueText: String by mutableStateOf("")
     var buffering: Boolean by mutableStateOf(true)
     var errorText: String? by mutableStateOf(null)
+    var isHdrContent: Boolean by mutableStateOf(false)
+    private var retriedOnceOnError: Boolean = false
 
     /**
      * Videonun GERÇEK kare zamanlaması (konteynerdeki Format.frameRate'ten okunur).
@@ -3879,12 +3967,14 @@ internal class SlotPlayerHolder(
             buffering = false
             errorText = null
             cloudStatus = null
+            retriedOnceOnError = false
             if (loadStartedAt > 0L) {
                 PlayerPerf.log("İLK KARE " + (android.os.SystemClock.elapsedRealtime() - loadStartedAt) + " ms")
             }
         }
         override fun onTracksChanged(t: Tracks) {
             tracks = t
+            isHdrContent = ColorInfo.isTransferHdr(player.videoFormat?.colorInfo)
             // Ölçüm (yalnızca logcat): hangi kodek geldi.
             runCatching {
                 val v = player.videoFormat
@@ -3926,6 +4016,16 @@ internal class SlotPlayerHolder(
             }
         }
         override fun onPlayerError(error: PlaybackException) {
+            if (isCloudStream && !retriedOnceOnError && loadedUri != null) {
+                retriedOnceOnError = true
+                errorText = null
+                buffering = true
+                val resumePos = positionMs.coerceAtLeast(0L)
+                player.seekTo(resumePos)
+                player.prepare()
+                player.play()
+                return
+            }
             buffering = false
             errorText = "Oynatılamadı: " + (error.localizedMessage ?: error.errorCodeName)
         }
@@ -3944,6 +4044,8 @@ internal class SlotPlayerHolder(
         loadedUri = uri
         errorText = null
         buffering = true
+        isHdrContent = false
+        retriedOnceOnError = false
         loadStartedAt = android.os.SystemClock.elapsedRealtime()
 
         resetZoom()
@@ -4099,7 +4201,8 @@ internal class SlotPlayerHolder(
     fun seekTo(targetMs: Long, isLiveScrub: Boolean = false) {
         val d = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: durationMs
         if (d > 0L && durationMs != d) durationMs = d
-        val safe = if (d > 0L) targetMs.coerceIn(0L, d) else targetMs.coerceAtLeast(0L)
+        val maxTarget = if (isCloudStream && d > 1000L) (d - 500L).coerceAtLeast(0L) else d
+        val safe = if (maxTarget > 0L) targetMs.coerceIn(0L, maxTarget) else targetMs.coerceAtLeast(0L)
         val live = isLiveScrub || scrubActive
         val snapped = if (live) {
             frameClock.snapToSample(safe, SCRUB_SAMPLE_MS)
@@ -4156,8 +4259,8 @@ internal class SlotPlayerHolder(
         pendingSeekTimestamp = System.currentTimeMillis()
         positionMs = snapped
         applySeekParams(live = false)
-        // Parmak kalktı: son kare kesin gösterilsin (kare gelene kadar beklenir).
-        scrubEngine.waitForFrame = true
+        // Yerel dosyada son kare beklenir; ağ akışında bekleme kilidini önlemek için hemen uygulanır.
+        scrubEngine.waitForFrame = !isCloudStream
         scrubEngine.end(snapped)
         if (wasPlayingBeforeScrub) player.play()
         wasPlayingBeforeScrub = false
@@ -4310,6 +4413,7 @@ fun StreamPlayerScreen(
         val activity = context.findActivity()
         val actWindow = activity?.window
         val prevOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val prevColorMode = if (Build.VERSION.SDK_INT >= 26 && actWindow != null) actWindow.colorMode else ActivityInfo.COLOR_MODE_DEFAULT
         val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
 
         view.keepScreenOn = true
@@ -4344,6 +4448,14 @@ fun StreamPlayerScreen(
             if (actWindow != null) {
                 WindowInsetsControllerCompat(actWindow, view).show(WindowInsetsCompat.Type.systemBars())
             }
+            if (Build.VERSION.SDK_INT >= 26 && actWindow != null) {
+                actWindow.colorMode = prevColorMode
+            }
+            if (actWindow != null) {
+                val lp = actWindow.attributes
+                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                actWindow.attributes = lp
+            }
             activity?.requestedOrientation = prevOrientation
             holders.values.forEach { it.release() }
             holders.clear()
@@ -4351,6 +4463,13 @@ fun StreamPlayerScreen(
     }
 
     val anyPlaying = holders.values.any { it.isPlaying }
+    val anyHdr = holders.values.any { it.isHdrContent }
+    LaunchedEffect(anyHdr) {
+        val actWindow = context.findActivity()?.window ?: return@LaunchedEffect
+        if (Build.VERSION.SDK_INT >= 26) {
+            actWindow.colorMode = if (anyHdr) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
+        }
+    }
     val allMuted = holders.values.isNotEmpty() && holders.values.all { it.muted }
 
     LaunchedEffect(controlsVisible, slots.size) {
@@ -4729,6 +4848,17 @@ private fun SingleOrFocusedPlayerContent(
         if (holder.buffering) {
             delay(if (holder.isCloudStream) 350L else 1000L)
             showRing = true
+            if (holder.isCloudStream) {
+                delay(18_000L)
+                if (holder.buffering && holder.errorText == null) {
+                    val buffered = holder.player.bufferedPosition
+                    val cur = holder.player.currentPosition
+                    if (buffered <= cur + 250L) {
+                        holder.buffering = false
+                        holder.errorText = "Ağ bağlantısı zaman aşımına uğradı."
+                    }
+                }
+            }
         } else {
             showRing = false
         }
@@ -4759,13 +4889,18 @@ private fun SingleOrFocusedPlayerContent(
             )
         }
 
-        LaunchedEffect(Unit) { loadSkipSeconds(context) }
+        LaunchedEffect(Unit) {
+            loadSkipSeconds(context)
+            loadSwipeGesturesEnabled(context)
+        }
         val toggleState = rememberUpdatedState(onToggleControls)
         val interactionState = rememberUpdatedState(onInteraction)
 
         var zoomHint by remember { mutableStateOf<String?>(null) }
         var scrubOverlayText by remember { mutableStateOf<String?>(null) }
         var scrubIsForward by remember { mutableStateOf(true) }
+        var gestureHudText by remember { mutableStateOf<String?>(null) }
+        var gestureHudMode by remember { mutableIntStateOf(0) } // 0=parlaklık, 1=ses, 2=sessiz
 
         // 3 Bölgeli Çift Tıklama Geri Bildirimi:
         // -1 = Sol (-10sn / -15sn), 0 = Orta (Duraklat/Oynat), +1 = Sağ (+10sn / +15sn)
@@ -4836,6 +4971,11 @@ private fun SingleOrFocusedPlayerContent(
                         val startPos = down.position
                         var isPinching = false
                         var isHorizontalSeeking = false
+                        var isVerticalGesturing = false
+                        var verticalIsLeft = false
+                        var verticalOriginY = startPos.y
+                        var startBrightness = 0.5f
+                        var startVolumeRatio = 0.5f
                         var isPanningZoomed = false
                         var scrubOriginX = startPos.x
                         var scrubBaseMs = 0L
@@ -4878,8 +5018,8 @@ private fun SingleOrFocusedPlayerContent(
                                         if (change.positionChanged()) change.consume()
                                     }
                                 } else {
-                                    // Normal görünümde tek parmakla sağa/sola kaydırarak ileri/geri sarma
-                                    if (!isHorizontalSeeking) {
+                                    // Normal görünümde tek parmak: yatay = sarma, dikey = parlaklık (sol) / ses (sağ)
+                                    if (!isHorizontalSeeking && !isVerticalGesturing) {
                                         if (abs(dxTotal) > slop * 1.2f && abs(dxTotal) > abs(dyTotal) * 1.15f) {
                                             isHorizontalSeeking = true
                                             scrubOriginX = change.position.x
@@ -4921,6 +5061,53 @@ private fun SingleOrFocusedPlayerContent(
                                         // Aynı örnek tekrar gönderilmez ve eski istekler
                                         // "en son istek kazanır" motorunda iptal edilir.
                                         holder.seekTo(scrubTargetMs, isLiveScrub = true)
+                                    } else if (!isHorizontalSeeking && swipeGesturesEnabledState.value) {
+                                        if (!isVerticalGesturing && abs(dyTotal) > slop * 1.2f && abs(dyTotal) > abs(dxTotal) * 1.15f) {
+                                            isVerticalGesturing = true
+                                            verticalIsLeft = startPos.x < size.width / 2f
+                                            verticalOriginY = change.position.y
+                                            interactionState.value()
+                                            if (verticalIsLeft) {
+                                                val w = context.findActivity()?.window
+                                                val curB = w?.attributes?.screenBrightness ?: -1f
+                                                startBrightness = if (curB >= 0f) curB else {
+                                                    runCatching {
+                                                        Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f
+                                                    }.getOrDefault(0.5f)
+                                                }
+                                            } else {
+                                                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                                                val maxV = am?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+                                                val curV = am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+                                                startVolumeRatio = curV.toFloat() / maxV.toFloat()
+                                            }
+                                        }
+                                        if (isVerticalGesturing) {
+                                            if (change.positionChanged()) change.consume()
+                                            val h = size.height.coerceAtLeast(1).toFloat()
+                                            val deltaRatio = (verticalOriginY - change.position.y) / (h * 0.65f)
+                                            if (verticalIsLeft) {
+                                                val targetB = (startBrightness + deltaRatio).coerceIn(0.01f, 1.0f)
+                                                context.findActivity()?.window?.let { w ->
+                                                    val lp = w.attributes
+                                                    lp.screenBrightness = targetB
+                                                    w.attributes = lp
+                                                }
+                                                gestureHudMode = 0
+                                                gestureHudText = "%${(targetB * 100f).roundToInt()}"
+                                            } else {
+                                                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                                                if (am != null) {
+                                                    val maxV = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                                    val targetRatio = (startVolumeRatio + deltaRatio).coerceIn(0f, 1f)
+                                                    val newVol = (targetRatio * maxV).roundToInt().coerceIn(0, maxV)
+                                                    am.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0)
+                                                    val pct = (targetRatio * 100f).roundToInt()
+                                                    gestureHudMode = if (newVol == 0) 2 else 1
+                                                    gestureHudText = "%$pct"
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -4930,6 +5117,9 @@ private fun SingleOrFocusedPlayerContent(
                             // Sürükleme bitti: seçilen konum korunur, video otomatik devam eder.
                             holder.finishScrub(scrubTargetMs)
                             scrubOverlayText = null
+                        }
+                        if (isVerticalGesturing) {
+                            gestureHudText = null
                         }
                     }
                 }
@@ -4971,6 +5161,37 @@ private fun SingleOrFocusedPlayerContent(
                     .background(Color(0xCC000000))
                     .padding(horizontal = 14.dp, vertical = 6.dp)
             )
+        }
+
+        // 3a) Parlaklık / Ses Kaydırma Göstergesi
+        val gHud = gestureHudText
+        if (gHud != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xD9000000))
+                    .padding(horizontal = 18.dp, vertical = 10.dp)
+            ) {
+                Icon(
+                    imageVector = when (gestureHudMode) {
+                        0 -> Icons.Filled.BrightnessHigh
+                        2 -> Icons.Filled.VolumeOff
+                        else -> Icons.Filled.VolumeUp
+                    },
+                    contentDescription = null,
+                    tint = PlayerTurquoise,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = gHud,
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
 
         // 3) Parmakla Sağa/Sola Sürükleyerek Sarma Göstergesi
@@ -5362,6 +5583,7 @@ private fun MultiGridVideoCell(
             videoWpx = holder.videoWpx,
             videoHpx = holder.videoHpx,
             mode = holder.scaleMode,
+            allowSurfaceView = (holder.scaleMode == ScaleMode.FIT || holder.scaleMode == ScaleMode.STRETCH),
             modifier = Modifier.fillMaxSize()
         )
 

@@ -192,4 +192,7 @@
     <string name="open_with_trim">Kürzen / Schneiden</string>
     <string name="open_with_merge">Zusammenfügen</string>
     <string name="open_with_convert">Audio umwandeln</string>
+    <string name="settings_swipe_gestures_section">Player-Wischgesten</string>
+    <string name="settings_swipe_gestures_title">Wischen für Helligkeit und Lautstärke</string>
+    <string name="settings_swipe_gestures_desc">Links hoch/runter wischen für Helligkeit, rechts hoch/runter wischen für Lautstärke bei der Wiedergabe.</string>
 </resources>

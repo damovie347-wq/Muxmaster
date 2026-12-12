@@ -979,7 +979,14 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
 
                 setProgress(15)
-                val tempOutput = File(wd, "temp_output_${System.currentTimeMillis()}.mkv").also { it.delete() }
+                val rawName = outputFileName.trim().ifBlank { "output_mux.mkv" }
+                val finalName = if (rawName.endsWith(".mkv", true)) rawName else "$rawName.mkv"
+                val directDir = withContext(Dispatchers.IO) { InputAccess.realTreeDir(app, outFolder) }
+                val tempOutput = if (directDir != null) {
+                    File(directDir, ".muxtmp_${System.currentTimeMillis()}.mkv").also { it.delete() }
+                } else {
+                    File(wd, "temp_output_${System.currentTimeMillis()}.mkv").also { it.delete() }
+                }
                 runTempFiles.add(tempOutput)
 
                 val args = buildMkvmergeArgs(video, preparedAudio, audioPlans, preparedSubs, subPlans, tempOutput.absolutePath)
@@ -1020,15 +1027,18 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
 
                 setProgress(88, app.getString(R.string.notif_saving_output))
-                val rawName = outputFileName.trim().ifBlank { "output_mux.mkv" }
-                val finalName = if (rawName.endsWith(".mkv", true)) rawName else "$rawName.mkv"
                 val finalBytes = tempOutput.length()
 
-                // HIZLI KOPYALAMA: 4 MB'lık Java döngüsü yerine çekirdeğin kendi kopyalama
-                // yolu (FileChannel.transferTo / sendfile) kullanılır. Veri kullanıcı
-                // alanına çıkmadan taşınır; GB'lık dosyalarda fark belirgindir.
-                val copyStart = System.nanoTime()
                 val copyOk = withContext(Dispatchers.IO) {
+                    if (directDir != null && tempOutput.parentFile == directDir) {
+                        val destFile = InputAccess.createUniqueDestFile(directDir, finalName)
+                        if (tempOutput.renameTo(destFile)) {
+                            android.media.MediaScannerConnection.scanFile(
+                                app, arrayOf(destFile.absolutePath), arrayOf("video/x-matroska"), null
+                            )
+                            return@withContext true
+                        }
+                    }
                     try {
                         val outDoc = DocumentFile.fromTreeUri(app, outFolder)?.createFile("video/x-matroska", finalName)
                         val outUri = outDoc?.uri ?: return@withContext false
@@ -1039,21 +1049,14 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                         true
                     } catch (_: Exception) { false }
                 }
-                copyMs = (System.nanoTime() - copyStart) / 1_000_000L
-                // Kazancı ÖLÇ: aynı çıktının 8 MB'lık dilimi eski ve yeni yolla yazılır.
-                if (copyOk) {
-                    copyGain = withContext(Dispatchers.IO) { PerfLab.measureCopyGain(app, tempOutput) }
-                }
 
                 withContext(Dispatchers.IO) { runTempFiles.forEach { runCatching { InputAccess.release(it.path) } } }
                 setProgress(100)
 
                 if (copyOk) {
-                    val totalMs = PerfLab.elapsedMs(startedAt)
-                    val previousMs = PerfLab.previousMs(app, "mux", inputBytes)
-                    PerfLab.saveSample(app, "mux", inputBytes, totalMs)
-                    resultMessage = app.getString(R.string.result_mux_success, finalBytes / (1024f*1024f)) +
-                        "\n" + PerfLab.summary(totalMs, finalBytes, previousMs, copyGain, copyMs)
+                    val totalSec = PerfLab.elapsedMs(startedAt) / 1000.0
+                    resultMessage = app.getString(R.string.result_mux_success, finalBytes / (1024f * 1024f)) +
+                        String.format(java.util.Locale.getDefault(), " (%.1f sn)", totalSec)
                     isSuccess = true
                 } else {
                     resultMessage = app.getString(R.string.err_save_to_folder_failed)

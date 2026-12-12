@@ -275,6 +275,47 @@ object InputAccess {
         return File(path).length()
     }
 
+    /**
+     * SAF çıktı klasörü yerel depolamada yazılabilir bir gerçek dizine karşılık geliyorsa
+     * (örn. primary:Movies -> /storage/emulated/0/Movies) o dizini döner.
+     * Böylece çıktı doğrudan hedef klasöre yazılır ve ekstra GB'lık kopyalama adımı atlanır.
+     */
+    fun realTreeDir(context: Context, treeUri: Uri): File? {
+        if (!hasStorageAccess(context)) return null
+        if (!DocumentsContract.isTreeUri(treeUri)) return null
+        if (treeUri.authority != "com.android.externalstorage.documents") return null
+        return try {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri) ?: return null
+            val parts = docId.split(":", limit = 2)
+            if (parts.size != 2) return null
+            val base = if (parts[0].equals("primary", true)) {
+                Environment.getExternalStorageDirectory().absolutePath
+            } else {
+                "/storage/${parts[0]}"
+            }
+            val dir = if (parts[1].isBlank()) File(base) else File(base, parts[1])
+            if (dir.isDirectory && dir.canWrite()) dir else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** SAF'ın otomatik numaralandırma davranışıyla uyumlu benzersiz hedef dosya üretir. */
+    fun createUniqueDestFile(dir: File, fileName: String): File {
+        val candidate = File(dir, fileName)
+        if (!candidate.exists()) return candidate
+        val dot = fileName.lastIndexOf('.')
+        val base = if (dot > 0) fileName.substring(0, dot) else fileName
+        val ext = if (dot > 0) fileName.substring(dot) else ""
+        var i = 1
+        while (i < 1000) {
+            val f = File(dir, "$base ($i)$ext")
+            if (!f.exists()) return f
+            i++
+        }
+        return File(dir, "${base}_${System.currentTimeMillis()}$ext")
+    }
+
     fun clearWorkCache(context: Context) {
         runCatching {
             context.cacheDir.listFiles()?.forEach { f ->
@@ -385,11 +426,10 @@ object DriveStreamResolver {
             .setUserAgent(DEFAULT_USER_AGENT)
             .setAllowCrossProtocolRedirects(true)
             .setKeepPostFor302Redirects(true)
-            // AĞ OPTİMİZASYONU: uzun zaman aşımı, kopan bir Drive bağlantısında oynatıcıyı
-            // onlarca saniye "tampon dolduruyorum" ekranında kilitliyordu. Kısa zaman aşımı +
-            // LoadErrorHandlingPolicy'deki yeniden deneme sayesinde bağlantı hızla tazelenir.
-            .setConnectTimeoutMs(8_000)
-            .setReadTimeoutMs(15_000)
+            .setDefaultRequestProperties(mapOf("Connection" to "keep-alive"))
+            // AĞ OPTİMİZASYONU: kopan/bekleyen bağlantılarda oynatıcıyı kilitlemeden hızlı tazeler.
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(12_000)
         val defaultFactory = DefaultDataSource.Factory(appCtx, httpFactory)
         // Ağ (http/https) kaynakları için kalıcı disk ön belleği: sarma anında diskten gelir.
         val cacheFactory = DataSource.Factory {
@@ -783,7 +823,11 @@ private class SafNativeDataSource(
         return c
     }
 
-    override fun getUri(): Uri? = if (usingDelegate) fallbackDelegate.uri else currentUri
+    override fun getUri(): Uri? = when {
+        usingCache -> cacheDelegate?.uri ?: currentUri
+        usingDelegate -> fallbackDelegate.uri
+        else -> currentUri
+    }
 
     override fun close() {
         if (usingCache) {

@@ -192,16 +192,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Oynatıcıdan çıkış: dışarıdan açıldıysa çağıran uygulamaya (dosya yöneticisi) geri döner. */
+    /** Oynatıcıdan çıkış: dışarıdan açıldıysa ana ekranı 0,1 ms bile göstermeden doğrudan uygulamadan çıkar. */
+    @Suppress("DEPRECATION")
     private fun exitPlayer() {
         val external = playFromExternal.value
         playFromExternal.value = false
         DriveStreamResolver.releaseAllSessions()
-        playSlots.clear()
-        screenState?.value = if (external) HOME_SCREEN else 6
         if (external) {
-            if (!moveTaskToBack(true)) finish()
+            finish()
+            overridePendingTransition(0, 0)
+            return
         }
+        playSlots.clear()
+        screenState?.value = 6
     }
 
     /** Depolama (Tüm dosyalara erişim) izni sorulsun mu? */
