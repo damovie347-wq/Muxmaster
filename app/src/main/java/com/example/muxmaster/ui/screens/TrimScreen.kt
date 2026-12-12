@@ -4096,6 +4096,8 @@ internal class SlotPlayerHolder(
     private var pendingSeekTargetMs: Long = -1L
     private var pendingSeekTimestamp: Long = 0L
     private var scrubActive: Boolean = false
+    var isScrubbing: Boolean by mutableStateOf(false)
+        private set
 
     private val listener = object : Player.Listener {
         override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -4133,6 +4135,10 @@ internal class SlotPlayerHolder(
             // Tampon doldururken isPlaying=false olur; oynatma NİYETİ (playWhenReady)
             // açıksa arayüzde "Duraklat" gösterilir, böylece Play'e basınca video
             // yanlışlıkla duraklatılmaz.
+            if (playing) {
+                buffering = false
+                cloudStatus = null
+            }
             isPlaying = (playing || player.playWhenReady) && player.playbackState != Player.STATE_ENDED
             if (System.currentTimeMillis() - pendingSeekTimestamp > 700L) {
                 positionMs = player.currentPosition.coerceAtLeast(0L)
@@ -4144,8 +4150,10 @@ internal class SlotPlayerHolder(
             isPlaying = playWhenReady && player.playbackState != Player.STATE_ENDED
         }
         override fun onPlaybackStateChanged(playbackState: Int) {
-            buffering = playbackState == Player.STATE_BUFFERING
+            buffering = playbackState == Player.STATE_BUFFERING && !player.isPlaying && !isScrubbing
             if (playbackState == Player.STATE_READY) {
+                buffering = false
+                cloudStatus = null
                 errorText = null
                 val d = player.duration
                 if (d != C.TIME_UNSET && d > 0) durationMs = d
@@ -4154,7 +4162,10 @@ internal class SlotPlayerHolder(
                     positionMs = player.currentPosition.coerceAtLeast(0L)
                 }
             } else if (playbackState == Player.STATE_ENDED) {
+                buffering = false
                 isPlaying = false
+            } else if (playbackState == Player.STATE_IDLE) {
+                buffering = false
             }
         }
         override fun onPlayerError(error: PlaybackException) {
@@ -4377,6 +4388,8 @@ internal class SlotPlayerHolder(
     fun pauseForScrub() {
         wasPlayingBeforeScrub = player.playWhenReady
         scrubActive = true
+        isScrubbing = true
+        buffering = false
         applySeekParams(live = true)
         // AV1 anahtar kare sarması: kare bekleme kapalı (istekler doğrudan akar).
         // AV1 anahtar kare sarması + ağ kaynağı: kare bekleme kapalı (istekler doğrudan akar,
@@ -4395,6 +4408,7 @@ internal class SlotPlayerHolder(
      */
     fun finishScrub(targetMs: Long) {
         scrubActive = false
+        isScrubbing = false
         val d = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: durationMs
         val safe = if (d > 0L) targetMs.coerceIn(0L, d) else targetMs.coerceAtLeast(0L)
         val snapped = if (detectedFps > 0f) frameClock.snap(safe) else safe
@@ -4448,6 +4462,10 @@ internal class SlotPlayerHolder(
     fun applyMute(targetMuted: Boolean) {
         muted = targetMuted
         player.volume = if (targetMuted) 0f else 1f
+        player.trackSelectionParameters = player.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, targetMuted)
+            .build()
     }
 
     fun toggleMute() {
@@ -4455,6 +4473,10 @@ internal class SlotPlayerHolder(
     }
 
     fun syncPositionFromPlayer() {
+        if (buffering && (player.isPlaying || player.playbackState == Player.STATE_READY)) {
+            buffering = false
+            cloudStatus = null
+        }
         val d = player.duration
         if (d != C.TIME_UNSET && d > 0 && durationMs != d) {
             durationMs = d
@@ -4609,9 +4631,10 @@ fun StreamPlayerScreen(
     val allMuted = holders.values.isNotEmpty() && holders.values.all { it.muted }
 
     LaunchedEffect(controlsVisible, slots.size) {
+        if (!controlsVisible) return@LaunchedEffect
         while (true) {
             holders.values.forEach { it.syncPositionFromPlayer() }
-            delay(if (controlsVisible) 200L else 1000L)
+            delay(200L)
         }
     }
 
@@ -4981,20 +5004,24 @@ private fun SingleOrFocusedPlayerContent(
 
     // Yerel videolarda sarma sırasında gereksiz yüklenme halkası göstermemek için:
     // Bulut/ağ akışlarında 350ms, yerel dosyalarda yalnızca 1000ms'yi aşarsa gösterilir.
-    LaunchedEffect(holder.buffering, holder.isCloudStream) {
-        if (holder.buffering) {
+    LaunchedEffect(holder.buffering, holder.isCloudStream, holder.isScrubbing) {
+        if (holder.buffering && !holder.isScrubbing && !holder.player.isPlaying) {
             delay(if (holder.isCloudStream) 350L else 1000L)
-            showRing = true
-            if (holder.isCloudStream) {
-                delay(18_000L)
-                if (holder.buffering && holder.errorText == null) {
-                    val buffered = holder.player.bufferedPosition
-                    val cur = holder.player.currentPosition
-                    if (buffered <= cur + 250L) {
-                        holder.buffering = false
-                        holder.errorText = "Ağ bağlantısı zaman aşımına uğradı."
+            if (holder.buffering && !holder.isScrubbing && !holder.player.isPlaying) {
+                showRing = true
+                if (holder.isCloudStream) {
+                    delay(18_000L)
+                    if (holder.buffering && !holder.player.isPlaying && holder.errorText == null) {
+                        val buffered = holder.player.bufferedPosition
+                        val cur = holder.player.currentPosition
+                        if (buffered <= cur + 250L) {
+                            holder.buffering = false
+                            holder.errorText = "Ağ bağlantısı zaman aşımına uğradı."
+                        }
                     }
                 }
+            } else {
+                showRing = false
             }
         } else {
             showRing = false
@@ -5019,7 +5046,7 @@ private fun SingleOrFocusedPlayerContent(
                 zoomProvider = { holder.zoom },
                 panXProvider = { holder.panX },
                 panYProvider = { holder.panY },
-                allowSurfaceView = holder.isHdrContent && holder.filters.isDefault && !showFiltersPanel,
+                allowSurfaceView = holder.filters.isDefault,
                 filters = holder.filters,
                 onBaseMetrics = { bw, bh, cw, ch ->
                     holder.updateBaseMetrics(bw, bh, cw, ch)
@@ -5036,10 +5063,8 @@ private fun SingleOrFocusedPlayerContent(
 
         var zoomHintPct by remember { mutableIntStateOf(-1) }
         var zoomHintTick by remember { mutableIntStateOf(0) }
-        var scrubOverlayText by remember { mutableStateOf<String?>(null) }
-        var scrubIsForward by remember { mutableStateOf(true) }
-        var gestureHudText by remember { mutableStateOf<String?>(null) }
-        var gestureHudMode by remember { mutableIntStateOf(0) } // 0=parlaklık, 1=ses, 2=sessiz
+        val scrubHudState = remember { ScrubHudState() }
+        val gestureHudState = remember { GestureHudState() }
 
         // 3 Bölgeli Çift Tıklama Geri Bildirimi:
         // -1 = Sol (-10sn / -15sn), 0 = Orta (Duraklat/Oynat), +1 = Sağ (+10sn / +15sn)
@@ -5129,7 +5154,7 @@ private fun SingleOrFocusedPlayerContent(
                                 // 2 Parmak: Akıcı GPU Yakınlaştırma / Uzaklaştırma ve Kaydırma
                                 if (isHorizontalSeeking) {
                                     isHorizontalSeeking = false
-                                    scrubOverlayText = null
+                                    scrubHudState.text = null
                                 }
                                 holder.setTemporarySpeedHold(false)
                                 isPinching = true
@@ -5188,15 +5213,18 @@ private fun SingleOrFocusedPlayerContent(
                                             (scrubBaseMs + deltaMs).coerceAtLeast(0L)
                                         }
                                         val actualDeltaSec = ((scrubTargetMs - scrubBaseMs) / 1000L).toInt()
-                                        scrubIsForward = actualDeltaSec >= 0
-                                        val sign = if (actualDeltaSec >= 0) "+" else "-"
-                                        val absSec = abs(actualDeltaSec)
-                                        val dMin = absSec / 60
-                                        val dSec = absSec % 60
-                                        val deltaFormatted = String.format(Locale.US, "%s%02d:%02d", sign, dMin, dSec)
-                                        scrubOverlayText = "${formatShortTime(scrubTargetMs)} ($deltaFormatted)"
-
-                                        holder.positionMs = scrubTargetMs
+                                        val targetSec = scrubTargetMs / 1000L
+                                        if (scrubHudState.lastDeltaSec != actualDeltaSec || scrubHudState.lastTargetSec != targetSec) {
+                                            scrubHudState.lastDeltaSec = actualDeltaSec
+                                            scrubHudState.lastTargetSec = targetSec
+                                            scrubHudState.isForward = actualDeltaSec >= 0
+                                            val sign = if (actualDeltaSec >= 0) "+" else "-"
+                                            val absSec = abs(actualDeltaSec)
+                                            val dMin = absSec / 60
+                                            val dSec = absSec % 60
+                                            val deltaFormatted = String.format(Locale.US, "%s%02d:%02d", sign, dMin, dSec)
+                                            scrubHudState.text = "${formatShortTime(scrubTargetMs)} ($deltaFormatted)"
+                                        }
                                         // GECİKME YOK: her yeni 500 ms örneği anında gönderilir.
                                         // Aynı örnek tekrar gönderilmez ve eski istekler
                                         // "en son istek kazanır" motorunda iptal edilir.
@@ -5209,16 +5237,23 @@ private fun SingleOrFocusedPlayerContent(
                                             interactionState.value()
                                             if (verticalIsLeft) {
                                                 val w = context.findActivity()?.window
+                                                gestureHudState.cachedWindow = w
                                                 val curB = w?.attributes?.screenBrightness ?: -1f
                                                 startBrightness = if (curB >= 0f) curB else {
                                                     runCatching {
                                                         Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f
                                                     }.getOrDefault(0.5f)
                                                 }
+                                                gestureHudState.lastAppliedBrightness = startBrightness
+                                                gestureHudState.lastPct = -1
                                             } else {
                                                 val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                                                gestureHudState.cachedAudioManager = am
                                                 val maxV = am?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
                                                 val curV = am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+                                                gestureHudState.cachedMaxVol = maxV
+                                                gestureHudState.lastAppliedVol = curV
+                                                gestureHudState.lastPct = -1
                                                 startVolumeRatio = curV.toFloat() / maxV.toFloat()
                                             }
                                         }
@@ -5228,23 +5263,38 @@ private fun SingleOrFocusedPlayerContent(
                                             val deltaRatio = (verticalOriginY - change.position.y) / (h * 0.65f)
                                             if (verticalIsLeft) {
                                                 val targetB = (startBrightness + deltaRatio).coerceIn(0.01f, 1.0f)
-                                                context.findActivity()?.window?.let { w ->
-                                                    val lp = w.attributes
-                                                    lp.screenBrightness = targetB
-                                                    w.attributes = lp
+                                                val pct = (targetB * 100f).roundToInt()
+                                                if (abs(targetB - gestureHudState.lastAppliedBrightness) >= 0.01f ||
+                                                    ((targetB == 0.01f || targetB == 1.0f) && targetB != gestureHudState.lastAppliedBrightness)
+                                                ) {
+                                                    gestureHudState.lastAppliedBrightness = targetB
+                                                    gestureHudState.cachedWindow?.let { w ->
+                                                        val lp = w.attributes
+                                                        lp.screenBrightness = targetB
+                                                        w.attributes = lp
+                                                    }
                                                 }
-                                                gestureHudMode = 0
-                                                gestureHudText = "%${(targetB * 100f).roundToInt()}"
+                                                if (pct != gestureHudState.lastPct) {
+                                                    gestureHudState.lastPct = pct
+                                                    gestureHudState.mode = 0
+                                                    gestureHudState.text = "%$pct"
+                                                }
                                             } else {
-                                                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                                                val am = gestureHudState.cachedAudioManager
                                                 if (am != null) {
-                                                    val maxV = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                                    val maxV = gestureHudState.cachedMaxVol
                                                     val targetRatio = (startVolumeRatio + deltaRatio).coerceIn(0f, 1f)
                                                     val newVol = (targetRatio * maxV).roundToInt().coerceIn(0, maxV)
-                                                    am.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0)
+                                                    if (newVol != gestureHudState.lastAppliedVol) {
+                                                        gestureHudState.lastAppliedVol = newVol
+                                                        am.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0)
+                                                    }
                                                     val pct = (targetRatio * 100f).roundToInt()
-                                                    gestureHudMode = if (newVol == 0) 2 else 1
-                                                    gestureHudText = "%$pct"
+                                                    if (pct != gestureHudState.lastPct) {
+                                                        gestureHudState.lastPct = pct
+                                                        gestureHudState.mode = if (newVol == 0) 2 else 1
+                                                        gestureHudState.text = "%$pct"
+                                                    }
                                                 }
                                             }
                                         }
@@ -5256,10 +5306,14 @@ private fun SingleOrFocusedPlayerContent(
                         if (isHorizontalSeeking) {
                             // Sürükleme bitti: seçilen konum korunur, video otomatik devam eder.
                             holder.finishScrub(scrubTargetMs)
-                            scrubOverlayText = null
+                            scrubHudState.text = null
+                            scrubHudState.lastDeltaSec = Int.MIN_VALUE
+                            scrubHudState.lastTargetSec = -1L
                         }
                         if (isVerticalGesturing) {
-                            gestureHudText = null
+                            gestureHudState.text = null
+                            gestureHudState.cachedWindow = null
+                            gestureHudState.cachedAudioManager = null
                         }
                     }
                 }
@@ -5304,64 +5358,17 @@ private fun SingleOrFocusedPlayerContent(
             )
         }
 
-        // 3a) Parlaklık / Ses Kaydırma Göstergesi
-        val gHud = gestureHudText
-        if (gHud != null) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xD9000000))
-                    .padding(horizontal = 18.dp, vertical = 10.dp)
-            ) {
-                Icon(
-                    imageVector = when (gestureHudMode) {
-                        0 -> Icons.Filled.BrightnessHigh
-                        2 -> Icons.Filled.VolumeOff
-                        else -> Icons.Filled.VolumeUp
-                    },
-                    contentDescription = null,
-                    tint = PlayerTurquoise,
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = gHud,
-                    color = Color.White,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-        }
+        // 3a) Parlaklık / Ses Kaydırma Göstergesi (izole Composable: VideoSurface'i yeniden çizmez)
+        GestureHudOverlay(
+            state = gestureHudState,
+            modifier = Modifier.align(Alignment.Center)
+        )
 
-        // 3) Parmakla Sağa/Sola Sürükleyerek Sarma Göstergesi
-        val scrubText = scrubOverlayText
-        if (scrubText != null) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xD9000000))
-                    .padding(horizontal = 18.dp, vertical = 10.dp)
-            ) {
-                Icon(
-                    if (scrubIsForward) Icons.Filled.FastForward else Icons.Filled.FastRewind,
-                    contentDescription = null,
-                    tint = PlayerTurquoise,
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = scrubText,
-                    color = Color.White,
-                    fontSize = 16.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-        }
+        // 3) Parmakla Sağa/Sola Sürükleyerek Sarma Göstergesi (izole Composable)
+        ScrubHudOverlay(
+            state = scrubHudState,
+            modifier = Modifier.align(Alignment.Center)
+        )
 
         // 4) 3 Bölgeli Çift Tıklama Göstergesi (Sol: -10sn, Orta: Duraklat/Oynat, Sağ: +10sn)
         val activeZone = doubleTapZone
@@ -5440,7 +5447,7 @@ private fun SingleOrFocusedPlayerContent(
                 .padding(bottom = if (controlsVisible) 110.dp else 24.dp)
         )
 
-        if (showRing && holder.errorText == null) {
+        if (showRing && holder.buffering && !holder.isScrubbing && !holder.player.isPlaying && holder.errorText == null) {
             LoadingRing(Modifier.align(Alignment.Center))
             val status = holder.cloudStatus
             if (status != null) {
@@ -5720,6 +5727,89 @@ private fun SingleOrFocusedPlayerContent(
     }
 }
 
+@Stable
+private class GestureHudState {
+    var text by mutableStateOf<String?>(null)
+    var mode by mutableIntStateOf(0) // 0=parlaklık, 1=ses, 2=sessiz
+    var cachedWindow: android.view.Window? = null
+    var lastAppliedBrightness: Float = -1f
+    var cachedAudioManager: AudioManager? = null
+    var cachedMaxVol: Int = 15
+    var lastAppliedVol: Int = -1
+    var lastPct: Int = -1
+}
+
+@Stable
+private class ScrubHudState {
+    var text by mutableStateOf<String?>(null)
+    var isForward by mutableStateOf(true)
+    var lastDeltaSec: Int = Int.MIN_VALUE
+    var lastTargetSec: Long = -1L
+}
+
+@Composable
+private fun GestureHudOverlay(
+    state: GestureHudState,
+    modifier: Modifier = Modifier
+) {
+    val gHud = state.text ?: return
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xD9000000))
+            .padding(horizontal = 18.dp, vertical = 10.dp)
+    ) {
+        Icon(
+            imageVector = when (state.mode) {
+                0 -> Icons.Filled.BrightnessHigh
+                2 -> Icons.Filled.VolumeOff
+                else -> Icons.Filled.VolumeUp
+            },
+            contentDescription = null,
+            tint = PlayerTurquoise,
+            modifier = Modifier.size(22.dp)
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = gHud,
+            color = Color.White,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
+@Composable
+private fun ScrubHudOverlay(
+    state: ScrubHudState,
+    modifier: Modifier = Modifier
+) {
+    val scrubText = state.text ?: return
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xD9000000))
+            .padding(horizontal = 18.dp, vertical = 10.dp)
+    ) {
+        Icon(
+            if (state.isForward) Icons.Filled.FastForward else Icons.Filled.FastRewind,
+            contentDescription = null,
+            tint = PlayerTurquoise,
+            modifier = Modifier.size(22.dp)
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = scrubText,
+            color = Color.White,
+            fontSize = 16.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
 @Composable
 private fun MultiGridVideoCell(
     holder: SlotPlayerHolder,
@@ -5741,10 +5831,10 @@ private fun MultiGridVideoCell(
         onPopupStateChange(speedMenuOpen || isDraggingSlider)
     }
 
-    LaunchedEffect(holder.buffering, holder.isCloudStream) {
-        if (holder.buffering) {
+    LaunchedEffect(holder.buffering, holder.isCloudStream, holder.isScrubbing) {
+        if (holder.buffering && !holder.isScrubbing && !holder.player.isPlaying) {
             delay(if (holder.isCloudStream) 350L else 1000L)
-            showRing = true
+            showRing = holder.buffering && !holder.isScrubbing && !holder.player.isPlaying
         } else {
             showRing = false
         }
@@ -5803,7 +5893,7 @@ private fun MultiGridVideoCell(
             fontScale = 0.72f
         )
 
-        if (showRing && holder.errorText == null) {
+        if (showRing && holder.buffering && !holder.isScrubbing && !holder.player.isPlaying && holder.errorText == null) {
             LoadingRing(Modifier.align(Alignment.Center))
         }
 
