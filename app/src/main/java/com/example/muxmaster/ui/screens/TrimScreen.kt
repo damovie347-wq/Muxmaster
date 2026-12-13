@@ -2892,7 +2892,7 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
             .build()
     } else {
         DefaultLoadControl.Builder()
-            .setBufferDurationsMs(3_000, 50_000, 150, 350)
+            .setBufferDurationsMs(3_000, 50_000, 300, 750)
             .setTargetBufferBytes(128 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(15_000, true)
@@ -4621,17 +4621,10 @@ internal class SlotPlayerHolder(
             httpFactory,
             YouTubeChunkedDataSource.DEFAULT_VIDEO_CHUNK_SIZE
         )
-        val videoCachedFactory = DataSource.Factory {
-            MediaCache.newDataSource(appContext, videoChunked) ?: videoChunked.createDataSource()
-        }
-        val videoFactory = DefaultMediaSourceFactory(videoCachedFactory, extractors)
+        val videoFactory = DefaultMediaSourceFactory(videoChunked, extractors)
             .setLoadErrorHandlingPolicy(loadErrorPolicy)
-        val videoItem = MediaItem.Builder()
-            .setUri(q.videoUrl)
-            .apply { q.videoCacheKey?.let { setCustomCacheKey(it) } }
-            .build()
-        val videoSource = videoFactory.createMediaSource(videoItem)
-        val (audioUrl, audioCacheKey, _) = q.resolveAudio(
+        val videoSource = videoFactory.createMediaSource(MediaItem.fromUri(q.videoUrl))
+        val (audioUrl, _, _) = q.resolveAudio(
             youtubeAudioPrefState.value,
             YouTubeResolver.isOpusSupported()
         )
@@ -4642,16 +4635,9 @@ internal class SlotPlayerHolder(
                 httpFactory,
                 YouTubeChunkedDataSource.DEFAULT_AUDIO_CHUNK_SIZE
             )
-            val audioCachedFactory = DataSource.Factory {
-                MediaCache.newDataSource(appContext, audioChunked) ?: audioChunked.createDataSource()
-            }
-            val audioFactory = DefaultMediaSourceFactory(audioCachedFactory, extractors)
+            val audioFactory = DefaultMediaSourceFactory(audioChunked, extractors)
                 .setLoadErrorHandlingPolicy(loadErrorPolicy)
-            val audioItem = MediaItem.Builder()
-                .setUri(audioUrl)
-                .apply { audioCacheKey?.let { setCustomCacheKey(it) } }
-                .build()
-            val audioSource = audioFactory.createMediaSource(audioItem)
+            val audioSource = audioFactory.createMediaSource(MediaItem.fromUri(audioUrl))
             MergingMediaSource(true, true, videoSource, audioSource)
         }
     }

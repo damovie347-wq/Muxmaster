@@ -8,6 +8,7 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
+import org.json.JSONObject
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.downloader.Downloader
@@ -22,7 +23,9 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 enum class YouTubeAudioPreference { AUTO, OPUS, M4A }
 enum class YouTubeHdrPreference { AUTO, SDR, HDR }
@@ -93,15 +96,26 @@ object YouTubeResolver {
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
+    private const val ANDROID_VR_UA =
+        "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 14; en_US; Quest 3; Build/UP1A.231005.007; Cronet/124.0.6367.207)"
+
     private val HOST_REGEX = Regex(
         """^(?:https?://)?(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/""",
         RegexOption.IGNORE_CASE
     )
 
+    private val VIDEO_ID_REGEX = Regex(
+        """(?:[?&]v=|youtu\.be/|youtube\.com/(?:shorts|live|embed)/)([A-Za-z0-9_-]{11})"""
+    )
+
     private val RES_HEIGHT_REGEX = Regex("""(\d{3,4})p""")
+    private val CODEC_PARAM_REGEX = Regex("codecs=\"([^\"]+)\"")
     private val hwSupportCache = ConcurrentHashMap<String, Boolean>()
 
     fun isYouTubeUrl(raw: String): Boolean = HOST_REGEX.containsMatchIn(raw.trim())
+
+    fun extractVideoId(url: String): String? =
+        VIDEO_ID_REGEX.find(url)?.groupValues?.getOrNull(1)
 
     fun isOpusSupported(): Boolean {
         cachedOpusSupported?.let { return it }
@@ -122,19 +136,59 @@ object YouTubeResolver {
         }
     }
 
+    private data class VrRawFormat(
+        val url: String,
+        val isVideo: Boolean,
+        val isAudio: Boolean,
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val bitrateBps: Int,
+        val codecString: String,
+        val mimeType: String,
+        val explicitHdr: Boolean
+    )
+
+    private data class VrResult(
+        val title: String?,
+        val formats: List<VrRawFormat>
+    )
+
     fun resolve(rawUrl: String): YouTubeStreamResult {
         ensureInit()
         val normalized = rawUrl.trim().let { if (it.contains("://")) it else "https://$it" }
-        val info = StreamInfo.getInfo(ServiceList.YouTube, normalized)
-        val title = info.name.orEmpty().ifBlank { "YouTube Video" }
-        val videoId = info.id.orEmpty().ifBlank { normalized.hashCode().toString() }
+        val parsedId = extractVideoId(normalized)
 
-        val validAudio = info.audioStreams
+        // NewPipeExtractor ile paralel olarak YouTube ANDROID_VR Innertube API'sini sorgula:
+        // 8K (4320p) ve eksik AV1/HDR akışları doğrudan buradan gelir.
+        val vrFuture: CompletableFuture<VrResult?>? = parsedId?.let { id ->
+            CompletableFuture.supplyAsync {
+                runCatching { fetchAndroidVrFormats(id) }.getOrNull()
+            }
+        }
+
+        val info = runCatching { StreamInfo.getInfo(ServiceList.YouTube, normalized) }.getOrNull()
+        val vr = runCatching { vrFuture?.get(10, TimeUnit.SECONDS) }.getOrNull()
+
+        if (info == null && (vr == null || vr.formats.isEmpty())) {
+            throw IllegalStateException("YouTube akış bilgisi alınamadı.")
+        }
+
+        val title = info?.name?.takeIf { it.isNotBlank() }
+            ?: vr?.title?.takeIf { it.isNotBlank() }
+            ?: "YouTube Video"
+        val videoId = info?.id?.takeIf { it.isNotBlank() }
+            ?: parsedId
+            ?: normalized.hashCode().toString()
+
+        val validAudio = info?.audioStreams.orEmpty()
             .filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
-        val bestM4a = validAudio
+        val vrAudios = vr?.formats.orEmpty().filter { it.isAudio }
+
+        val bestM4aNewPipe = validAudio
             .filter { it.format?.name.orEmpty().uppercase(Locale.US) in setOf("M4A", "MP4A") }
             .maxByOrNull { it.averageBitrate }
-        val bestOpus = validAudio
+        val bestOpusNewPipe = validAudio
             .filter {
                 val fmt = it.format?.name.orEmpty().uppercase(Locale.US)
                 val c = it.codec.orEmpty().lowercase(Locale.US)
@@ -143,19 +197,30 @@ object YouTubeResolver {
             .maxByOrNull { it.averageBitrate }
         val bestFallbackAudio = pickBestAudio(validAudio)
 
-        val m4aUrl = bestM4a?.content
-        val m4aKey = bestM4a?.let { "yt:$videoId:a:m4a_${it.averageBitrate.coerceAtLeast(0)}" }
-        val opusUrl = bestOpus?.content
-        val opusKey = bestOpus?.let { "yt:$videoId:a:opus_${it.averageBitrate.coerceAtLeast(0)}" }
-        val defaultAudioUrl = m4aUrl ?: opusUrl ?: bestFallbackAudio?.content
+        val vrM4a = vrAudios
+            .filter { it.mimeType.contains("mp4", ignoreCase = true) || it.codecString.contains("mp4a", ignoreCase = true) }
+            .maxByOrNull { it.bitrateBps }
+        val vrOpus = vrAudios
+            .filter { it.mimeType.contains("webm", ignoreCase = true) || it.codecString.contains("opus", ignoreCase = true) }
+            .maxByOrNull { it.bitrateBps }
+
+        val m4aUrl = bestM4aNewPipe?.content ?: vrM4a?.url
+        val m4aBps = bestM4aNewPipe?.averageBitrate?.coerceAtLeast(0) ?: vrM4a?.bitrateBps ?: 0
+        val m4aKey = m4aUrl?.let { "yt:$videoId:a:m4a_$m4aBps" }
+
+        val opusUrl = bestOpusNewPipe?.content ?: vrOpus?.url
+        val opusBps = bestOpusNewPipe?.averageBitrate?.coerceAtLeast(0) ?: vrOpus?.bitrateBps ?: 0
+        val opusKey = opusUrl?.let { "yt:$videoId:a:opus_$opusBps" }
+
+        val defaultAudioUrl = m4aUrl ?: opusUrl ?: bestFallbackAudio?.content ?: vrAudios.firstOrNull()?.url
         val defaultAudioKey = m4aKey ?: opusKey ?: bestFallbackAudio?.let {
             "yt:$videoId:a:${it.format?.name.orEmpty()}_${it.averageBitrate.coerceAtLeast(0)}"
         }
 
         val byKey = LinkedHashMap<String, YouTubeQuality>()
 
-        // 1) Adaptif video-only akışlar (144p -> 4K -> 8K 4320p): HDR / Dolby Vision / SDR ayrı tutulur.
-        if (defaultAudioUrl != null) {
+        // 1) Adaptif video-only akışlar (NewPipeExtractor)
+        if (defaultAudioUrl != null && info != null) {
             val sortedVideoOnly = info.videoOnlyStreams
                 .filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
                 .sortedWith(
@@ -169,7 +234,7 @@ object YouTubeResolver {
                 if (h <= 0) continue
                 val fps = vs.fps
                 val codecName = readableCodec(vs.codec, vs.format?.name)
-                val hdrType = detectHdrType(vs.codec)
+                val hdrType = detectHdrType(vs.codec, explicitHdr = false)
                 val isDv = hdrType == "DV"
                 val isHdr = hdrType == "HDR" || isDv
                 val key = "${h}_${fps}_${codecName}_$hdrType"
@@ -206,53 +271,107 @@ object YouTubeResolver {
             }
         }
 
-        // 2) Muxed akışlar (360p/720p vb.): aynı çözünürlük+kodek yoksa yedek olarak eklenir.
-        val sortedMuxed = info.videoStreams
-            .filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
-            .sortedWith(
-                compareByDescending<VideoStream> { parseHeight(it.resolution) }
-                    .thenByDescending { it.fps }
-                    .thenBy { codecSortOrder(readableCodec(it.codec, it.format?.name)) }
-                    .thenByDescending { it.bitrate }
-            )
-        for (vs in sortedMuxed) {
-            val h = parseHeight(vs.resolution)
-            if (h <= 0) continue
-            val fps = vs.fps
-            val codecName = readableCodec(vs.codec, vs.format?.name)
-            val hdrType = detectHdrType(vs.codec)
-            val isDv = hdrType == "DV"
-            val isHdr = hdrType == "HDR" || isDv
-            val key = "${h}_${fps}_${codecName}_$hdrType"
-            if (!byKey.containsKey(key)) {
-                val bps = vs.bitrate.coerceAtLeast(0)
-                val hwOk = isHardwareSupportedFor(
-                    codecName = codecName,
-                    isDolbyVision = isDv,
-                    width = (h * 16) / 9,
-                    height = h,
-                    fps = fps.coerceAtLeast(30)
+        // 2) ANDROID_VR Innertube akışlarını birleştir (8K 4320p, eksik AV1 ve HDR dahil)
+        if (defaultAudioUrl != null && vr != null) {
+            val vrVideos = vr.formats
+                .filter { it.isVideo && it.height > 0 }
+                .sortedWith(
+                    compareByDescending<VrRawFormat> { it.height }
+                        .thenByDescending { it.fps }
+                        .thenBy { codecSortOrder(readableCodec(it.codecString, null)) }
+                        .thenByDescending { it.bitrateBps }
                 )
-                byKey[key] = YouTubeQuality(
-                    label = formatQualityLabel(h, fps, codecName, bps, hwOk, hdrType),
-                    shortLabel = formatShortLabel(h, fps, codecName, hdrType),
-                    height = h,
-                    fps = fps,
-                    codec = codecName,
-                    bitrateBps = bps,
-                    videoUrl = vs.content,
-                    audioUrl = null,
-                    isMuxed = true,
-                    hwSupported = hwOk,
-                    isHdr = isHdr,
-                    isDolbyVision = isDv,
-                    videoCacheKey = "yt:$videoId:m:${h}_${fps}_${codecName}_${hdrType}_$bps",
-                    audioCacheKey = null
-                )
+            for (vf in vrVideos) {
+                val h = vf.height
+                val w = if (vf.width > 0) vf.width else (h * 16) / 9
+                val fps = vf.fps.coerceAtLeast(24)
+                val codecName = readableCodec(vf.codecString, null)
+                val hdrType = detectHdrType(vf.codecString, explicitHdr = vf.explicitHdr)
+                val isDv = hdrType == "DV"
+                val isHdr = hdrType == "HDR" || isDv
+                val key = "${h}_${fps}_${codecName}_$hdrType"
+                if (!byKey.containsKey(key)) {
+                    val bps = vf.bitrateBps.coerceAtLeast(0)
+                    val hwOk = isHardwareSupportedFor(
+                        codecName = codecName,
+                        isDolbyVision = isDv,
+                        width = w,
+                        height = h,
+                        fps = fps.coerceAtLeast(30)
+                    )
+                    byKey[key] = YouTubeQuality(
+                        label = formatQualityLabel(h, fps, codecName, bps, hwOk, hdrType),
+                        shortLabel = formatShortLabel(h, fps, codecName, hdrType),
+                        height = h,
+                        fps = fps,
+                        codec = codecName,
+                        bitrateBps = bps,
+                        videoUrl = vf.url,
+                        audioUrl = defaultAudioUrl,
+                        isMuxed = false,
+                        hwSupported = hwOk,
+                        isHdr = isHdr,
+                        isDolbyVision = isDv,
+                        videoCacheKey = "yt:$videoId:v:${h}_${fps}_${codecName}_${hdrType}_$bps",
+                        audioCacheKey = defaultAudioKey,
+                        opusAudioUrl = opusUrl,
+                        opusAudioCacheKey = opusKey,
+                        m4aAudioUrl = m4aUrl,
+                        m4aAudioCacheKey = m4aKey
+                    )
+                }
             }
         }
 
-        val hls = info.hlsUrl?.takeIf { it.isNotBlank() }
+        // 3) Muxed akışlar (360p/720p vb.): aynı çözünürlük+kodek yoksa yedek olarak eklenir.
+        if (info != null) {
+            val sortedMuxed = info.videoStreams
+                .filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
+                .sortedWith(
+                    compareByDescending<VideoStream> { parseHeight(it.resolution) }
+                        .thenByDescending { it.fps }
+                        .thenBy { codecSortOrder(readableCodec(it.codec, it.format?.name)) }
+                        .thenByDescending { it.bitrate }
+                )
+            for (vs in sortedMuxed) {
+                val h = parseHeight(vs.resolution)
+                if (h <= 0) continue
+                val fps = vs.fps
+                val codecName = readableCodec(vs.codec, vs.format?.name)
+                val hdrType = detectHdrType(vs.codec, explicitHdr = false)
+                val isDv = hdrType == "DV"
+                val isHdr = hdrType == "HDR" || isDv
+                val key = "${h}_${fps}_${codecName}_$hdrType"
+                if (!byKey.containsKey(key)) {
+                    val bps = vs.bitrate.coerceAtLeast(0)
+                    val hwOk = isHardwareSupportedFor(
+                        codecName = codecName,
+                        isDolbyVision = isDv,
+                        width = (h * 16) / 9,
+                        height = h,
+                        fps = fps.coerceAtLeast(30)
+                    )
+                    byKey[key] = YouTubeQuality(
+                        label = formatQualityLabel(h, fps, codecName, bps, hwOk, hdrType),
+                        shortLabel = formatShortLabel(h, fps, codecName, hdrType),
+                        height = h,
+                        fps = fps,
+                        codec = codecName,
+                        bitrateBps = bps,
+                        videoUrl = vs.content,
+                        audioUrl = null,
+                        isMuxed = true,
+                        hwSupported = hwOk,
+                        isHdr = isHdr,
+                        isDolbyVision = isDv,
+                        videoCacheKey = "yt:$videoId:m:${h}_${fps}_${codecName}_${hdrType}_$bps",
+                        audioCacheKey = null
+                    )
+                }
+            }
+        }
+
+        val hls = info?.hlsUrl?.takeIf { it.isNotBlank() }
         val list = byKey.values
             .sortedWith(
                 compareByDescending<YouTubeQuality> { it.height }
@@ -287,6 +406,69 @@ object YouTubeResolver {
         return YouTubeStreamResult(title = title, qualities = list, hlsUrl = hls)
     }
 
+    private fun fetchAndroidVrFormats(videoId: String): VrResult? {
+        val url = URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 8_000
+            readTimeout = 10_000
+            useCaches = false
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("User-Agent", ANDROID_VR_UA)
+            setRequestProperty("X-YouTube-Client-Name", "28")
+            setRequestProperty("X-YouTube-Client-Version", "1.60.19")
+            setRequestProperty("Connection", "close")
+        }
+        val body = """{"context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.60.19","androidSdkVersion":34,"hl":"en","gl":"US"}},"videoId":"$videoId"}"""
+        return try {
+            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) return null
+            val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val json = JSONObject(raw)
+            val title = json.optJSONObject("videoDetails")?.optString("title")
+            val streamingData = json.optJSONObject("streamingData") ?: return VrResult(title, emptyList())
+            val adaptive = streamingData.optJSONArray("adaptiveFormats") ?: return VrResult(title, emptyList())
+            val list = ArrayList<VrRawFormat>(adaptive.length())
+            for (i in 0 until adaptive.length()) {
+                val obj = adaptive.optJSONObject(i) ?: continue
+                val streamUrl = obj.optString("url")
+                if (streamUrl.isBlank() || !streamUrl.startsWith("http", ignoreCase = true)) continue
+                val mimeType = obj.optString("mimeType")
+                val isVideo = mimeType.startsWith("video/", ignoreCase = true)
+                val isAudio = mimeType.startsWith("audio/", ignoreCase = true)
+                if (!isVideo && !isAudio) continue
+                val codecStr = CODEC_PARAM_REGEX.find(mimeType)?.groupValues?.getOrNull(1).orEmpty()
+                val width = obj.optInt("width", 0)
+                val height = obj.optInt("height", 0)
+                val fps = obj.optInt("fps", 30)
+                val bitrate = obj.optInt("averageBitrate", 0).takeIf { it > 0 } ?: obj.optInt("bitrate", 0)
+                val transfer = obj.optJSONObject("colorInfo")?.optString("transferCharacteristics").orEmpty()
+                val explicitHdr = transfer.contains("SMPTEST2084", ignoreCase = true) ||
+                    transfer.contains("ARIB_STD_B67", ignoreCase = true) ||
+                    transfer.contains("HLG", ignoreCase = true) ||
+                    transfer.contains("PQ", ignoreCase = true)
+                list.add(
+                    VrRawFormat(
+                        url = streamUrl,
+                        isVideo = isVideo,
+                        isAudio = isAudio,
+                        width = width,
+                        height = height,
+                        fps = fps,
+                        bitrateBps = bitrate,
+                        codecString = codecStr,
+                        mimeType = mimeType,
+                        explicitHdr = explicitHdr
+                    )
+                )
+            }
+            VrResult(title = title, formats = list)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     fun pickDefaultQuality(
         qualities: List<YouTubeQuality>,
         hdrPref: YouTubeHdrPreference = YouTubeHdrPreference.AUTO
@@ -306,12 +488,13 @@ object YouTubeResolver {
             ?: qualities.first()
     }
 
-    private fun detectHdrType(rawCodec: String?): String {
+    private fun detectHdrType(rawCodec: String?, explicitHdr: Boolean): String {
         val c = rawCodec?.lowercase(Locale.US).orEmpty()
-        if (c.isBlank()) return "SDR"
         if (c.startsWith("dvh1") || c.startsWith("dvhe") || c.startsWith("dav1")) {
             return "DV"
         }
+        if (explicitHdr) return "HDR"
+        if (c.isBlank()) return "SDR"
         if (c.startsWith("vp09.02") || c.startsWith("vp9.2")) {
             return "HDR"
         }
@@ -372,7 +555,9 @@ object YouTubeResolver {
 
     private fun parseHeight(res: String?): Int {
         if (res.isNullOrBlank()) return 0
-        val m = RES_HEIGHT_REGEX.find(res.lowercase(Locale.US))
+        val lower = res.lowercase(Locale.US)
+        if (lower.contains("8k")) return 4320
+        val m = RES_HEIGHT_REGEX.find(lower)
         return m?.groupValues?.getOrNull(1)?.toIntOrNull()
             ?: res.filter { it.isDigit() }.toIntOrNull()
             ?: 0
@@ -517,7 +702,7 @@ object YouTubeResolver {
 /**
  * YouTube CDN (googlevideo.com) açık uçlu Range isteklerini bant genişliği kısıtlamasına
  * sokabildiği için (özellikle 4K60/8K AV1 ve ileri sarmada donma), her isteği sınırlı
- * Range parçalarına böler (video: 4 MB, ses: 512 KB).
+ * Range parçalarına böler (video: 2 MB, ses: 512 KB).
  */
 class YouTubeChunkedDataSource private constructor(
     private val upstream: HttpDataSource,
@@ -533,7 +718,7 @@ class YouTubeChunkedDataSource private constructor(
     }
 
     companion object {
-        const val DEFAULT_VIDEO_CHUNK_SIZE = 4L * 1024L * 1024L // 4 MB
+        const val DEFAULT_VIDEO_CHUNK_SIZE = 2L * 1024L * 1024L // 2 MB: hızlı ilk bayt + dar boğazsız akış
         const val DEFAULT_AUDIO_CHUNK_SIZE = 512L * 1024L       // 512 KB
         private val CONTENT_RANGE_TOTAL = Regex("""/(\d+)$""")
     }
