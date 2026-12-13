@@ -175,21 +175,19 @@ object YouTubeResolver {
     )
 
     fun resolve(rawUrl: String): YouTubeStreamResult {
+        ensureInit()
         val normalized = rawUrl.trim().let { if (it.contains("://")) it else "https://$it" }
         val parsedId = extractVideoId(normalized)
 
-        // Hızlı yol: Önce doğrudan ANDROID_VR (Quest 3) Innertube API'sini sorgula (~350-600 ms, base.js/JS motoru gerektirmez).
-        // 8K (4320p), 4K/2K/1080p AV1/VP9/H.264, HDR, Opus ve M4A akışlarının tamamı tek istekte gelir.
-        val vr = parsedId?.let { id -> runCatching { fetchAndroidVrFormats(id) }.getOrNull() }
-        val vrHasPlayable = vr != null && vr.formats.any { it.isVideo } && vr.formats.any { it.isAudio }
-
-        // Sadece ANDROID_VR akış döndürmezse (canlı yayın/HLS veya kısıtlı video) NewPipeExtractor'a düş.
-        val info = if (!vrHasPlayable) {
-            ensureInit()
-            runCatching { StreamInfo.getInfo(ServiceList.YouTube, normalized) }.getOrNull()
-        } else {
-            null
+        // NewPipeExtractor (4K ve altı + kararlı ses akışları) ile ANDROID_VR (8K 4320p + HDR) paralel çalışır.
+        val vrFuture: CompletableFuture<VrResult?>? = parsedId?.let { id ->
+            CompletableFuture.supplyAsync {
+                runCatching { fetchAndroidVrFormats(id) }.getOrNull()
+            }
         }
+
+        val info = runCatching { StreamInfo.getInfo(ServiceList.YouTube, normalized) }.getOrNull()
+        val vr = runCatching { vrFuture?.get(15, TimeUnit.SECONDS) }.getOrNull()
 
         if (info == null && (vr == null || vr.formats.isEmpty())) {
             throw IllegalStateException("YouTube akış bilgisi alınamadı.")
@@ -734,12 +732,11 @@ object YouTubeResolver {
             val url = URL(request.url())
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
-                connectTimeout = 12_000
-                readTimeout = 15_000
+                connectTimeout = 8_000
+                readTimeout = 10_000
                 useCaches = false
                 requestMethod = request.httpMethod()
                 setRequestProperty("User-Agent", USER_AGENT)
-                setRequestProperty("Connection", "close")
                 for ((key, values) in request.headers()) {
                     for (v in values) {
                         addRequestProperty(key, v)

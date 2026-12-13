@@ -4346,9 +4346,9 @@ internal class SlotPlayerHolder(
                         cloudStatus = "${fallback.shortLabel} uyumlu akışa geçildi"
                         selectedQualityLabel = fallback.label
                         selectedQualityShort = fallback.shortLabel
-                        player.setMediaSource(buildYouTubeMediaSource(fallback))
+                        val ms = buildYouTubeMediaSource(fallback)
+                        if (resumePos > 0L) player.setMediaSource(ms, resumePos) else player.setMediaSource(ms)
                         player.prepare()
-                        if (resumePos > 0L) player.seekTo(resumePos)
                         player.play()
                         return
                     }
@@ -4380,9 +4380,9 @@ internal class SlotPlayerHolder(
                         selectedQualityLabel = picked.label
                         selectedQualityShort = picked.shortLabel
                         cloudStatus = null
-                        player.setMediaSource(buildYouTubeMediaSource(picked))
+                        val ms = buildYouTubeMediaSource(picked)
+                        if (resumePos > 0L) player.setMediaSource(ms, resumePos) else player.setMediaSource(ms)
                         player.prepare()
-                        if (resumePos > 0L) player.seekTo(resumePos)
                         player.play()
                     }
                     return
@@ -4406,9 +4406,9 @@ internal class SlotPlayerHolder(
                         cloudStatus = "${lowerFallback.shortLabel} uyumlu akışa geçildi"
                         selectedQualityLabel = lowerFallback.label
                         selectedQualityShort = lowerFallback.shortLabel
-                        player.setMediaSource(buildYouTubeMediaSource(lowerFallback))
+                        val ms = buildYouTubeMediaSource(lowerFallback)
+                        if (resumePos > 0L) player.setMediaSource(ms, resumePos) else player.setMediaSource(ms)
                         player.prepare()
-                        if (resumePos > 0L) player.seekTo(resumePos)
                         player.play()
                         return
                     }
@@ -4637,7 +4637,7 @@ internal class SlotPlayerHolder(
     private fun buildYouTubeMediaSource(q: YouTubeQuality): MediaSource {
         val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext)
         val videoHttpFactory = createYouTubeHttpFactory(q.videoUrl, bandwidthMeter)
-        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(2) {
+        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(4) {
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
                 val err = loadErrorInfo.exception
                 if (err is HttpDataSource.InvalidResponseCodeException &&
@@ -4655,11 +4655,16 @@ internal class SlotPlayerHolder(
         }
         val extractors = DefaultExtractorsFactory()
             .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
-        val videoChunked = YouTubeChunkedDataSource.Factory(
-            videoHttpFactory,
-            YouTubeChunkedDataSource.DEFAULT_VIDEO_CHUNK_SIZE
-        )
-        val videoFactory = DefaultMediaSourceFactory(videoChunked, extractors)
+        val videoDataSourceFactory: androidx.media3.datasource.DataSource.Factory =
+            if (YouTubeResolver.isAndroidVrStreamUrl(q.videoUrl)) {
+                videoHttpFactory
+            } else {
+                YouTubeChunkedDataSource.Factory(
+                    videoHttpFactory,
+                    YouTubeChunkedDataSource.DEFAULT_VIDEO_CHUNK_SIZE
+                )
+            }
+        val videoFactory = DefaultMediaSourceFactory(videoDataSourceFactory, extractors)
             .setLoadErrorHandlingPolicy(loadErrorPolicy)
         val videoSource = videoFactory.createMediaSource(MediaItem.fromUri(q.videoUrl))
         val (audioUrl, _, _) = q.resolveAudio(
@@ -4670,11 +4675,16 @@ internal class SlotPlayerHolder(
             videoSource
         } else {
             val audioHttpFactory = createYouTubeHttpFactory(audioUrl, bandwidthMeter)
-            val audioChunked = YouTubeChunkedDataSource.Factory(
-                audioHttpFactory,
-                YouTubeChunkedDataSource.DEFAULT_AUDIO_CHUNK_SIZE
-            )
-            val audioFactory = DefaultMediaSourceFactory(audioChunked, extractors)
+            val audioDataSourceFactory: androidx.media3.datasource.DataSource.Factory =
+                if (YouTubeResolver.isAndroidVrStreamUrl(audioUrl)) {
+                    audioHttpFactory
+                } else {
+                    YouTubeChunkedDataSource.Factory(
+                        audioHttpFactory,
+                        YouTubeChunkedDataSource.DEFAULT_AUDIO_CHUNK_SIZE
+                    )
+                }
+            val audioFactory = DefaultMediaSourceFactory(audioDataSourceFactory, extractors)
                 .setLoadErrorHandlingPolicy(loadErrorPolicy)
             val audioSource = audioFactory.createMediaSource(MediaItem.fromUri(audioUrl))
             MergingMediaSource(true, true, videoSource, audioSource)
@@ -4689,9 +4699,16 @@ internal class SlotPlayerHolder(
         selectedQualityShort = q.shortLabel
         buffering = true
         errorText = null
-        player.setMediaSource(buildYouTubeMediaSource(q))
+        youtubeReResolvedOnError = false
+        youtubeFallbackCount = 0
+        retriedOnceOnError = false
+        val ms = buildYouTubeMediaSource(q)
+        if (resumePos > 0L) {
+            player.setMediaSource(ms, resumePos)
+        } else {
+            player.setMediaSource(ms)
+        }
         player.prepare()
-        if (resumePos > 0L) player.seekTo(resumePos)
         player.playWhenReady = resumePlay
     }
 
@@ -4703,9 +4720,13 @@ internal class SlotPlayerHolder(
         val resumePlay = player.playWhenReady
         buffering = true
         errorText = null
-        player.setMediaSource(buildYouTubeMediaSource(current))
+        val ms = buildYouTubeMediaSource(current)
+        if (resumePos > 0L) {
+            player.setMediaSource(ms, resumePos)
+        } else {
+            player.setMediaSource(ms)
+        }
         player.prepare()
-        if (resumePos > 0L) player.seekTo(resumePos)
         player.playWhenReady = resumePlay
     }
 
