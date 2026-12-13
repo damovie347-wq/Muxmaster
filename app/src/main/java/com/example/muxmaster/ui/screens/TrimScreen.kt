@@ -4387,6 +4387,32 @@ internal class SlotPlayerHolder(
                     }
                     return
                 }
+                // Yeniden çözmeye rağmen aynı akış yine Source/IO hatası verirse bir alt uyumlu kaliteye düş
+                if (youtubeFallbackCount < 3) {
+                    val current = youtubeQualities.firstOrNull { it.label == selectedQualityLabel }
+                    val curHeight = current?.height ?: 4320
+                    val lowerFallback = youtubeQualities.firstOrNull { q ->
+                        q.label != selectedQualityLabel &&
+                            q.hwSupported &&
+                            !q.isDolbyVision &&
+                            q.height < curHeight
+                    } ?: youtubeQualities.firstOrNull { q ->
+                        q.label != selectedQualityLabel && q.hwSupported
+                    }
+                    if (lowerFallback != null) {
+                        youtubeFallbackCount++
+                        errorText = null
+                        buffering = true
+                        cloudStatus = "${lowerFallback.shortLabel} uyumlu akışa geçildi"
+                        selectedQualityLabel = lowerFallback.label
+                        selectedQualityShort = lowerFallback.shortLabel
+                        player.setMediaSource(buildYouTubeMediaSource(lowerFallback))
+                        player.prepare()
+                        if (resumePos > 0L) player.seekTo(resumePos)
+                        player.play()
+                        return
+                    }
+                }
             }
             if (isCloudStream && !retriedOnceOnError && loadedUri != null) {
                 retriedOnceOnError = true
@@ -4427,6 +4453,7 @@ internal class SlotPlayerHolder(
         player.addListener(listener)
         player.addAnalyticsListener(analyticsListener)
         PlayerPerf.attach(player, "P")
+        YouTubeResolver.warmUpAsync()
     }
 
     private var retryScope: CoroutineScope? = null
@@ -4585,20 +4612,31 @@ internal class SlotPlayerHolder(
         }
     }
 
-    private fun buildYouTubeMediaSource(q: YouTubeQuality): MediaSource {
-        val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext)
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(YouTubeResolver.USER_AGENT)
-            .setDefaultRequestProperties(
+    private fun createYouTubeHttpFactory(
+        streamUrl: String,
+        bandwidthMeter: DefaultBandwidthMeter
+    ): DefaultHttpDataSource.Factory {
+        val isVr = YouTubeResolver.isAndroidVrStreamUrl(streamUrl)
+        val factory = DefaultHttpDataSource.Factory()
+            .setUserAgent(if (isVr) YouTubeResolver.ANDROID_VR_UA else YouTubeResolver.USER_AGENT)
+            .setTransferListener(bandwidthMeter)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(15_000)
+        if (!isVr) {
+            factory.setDefaultRequestProperties(
                 mapOf(
                     "Referer" to "https://www.youtube.com/",
                     "Origin" to "https://www.youtube.com"
                 )
             )
-            .setTransferListener(bandwidthMeter)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(10_000)
-            .setReadTimeoutMs(15_000)
+        }
+        return factory
+    }
+
+    private fun buildYouTubeMediaSource(q: YouTubeQuality): MediaSource {
+        val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext)
+        val videoHttpFactory = createYouTubeHttpFactory(q.videoUrl, bandwidthMeter)
         val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(2) {
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
                 val err = loadErrorInfo.exception
@@ -4611,14 +4649,14 @@ internal class SlotPlayerHolder(
             }
         }
         if (q.isHls) {
-            return HlsMediaSource.Factory(httpFactory)
+            return HlsMediaSource.Factory(videoHttpFactory)
                 .setLoadErrorHandlingPolicy(loadErrorPolicy)
                 .createMediaSource(MediaItem.fromUri(q.videoUrl))
         }
         val extractors = DefaultExtractorsFactory()
             .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
         val videoChunked = YouTubeChunkedDataSource.Factory(
-            httpFactory,
+            videoHttpFactory,
             YouTubeChunkedDataSource.DEFAULT_VIDEO_CHUNK_SIZE
         )
         val videoFactory = DefaultMediaSourceFactory(videoChunked, extractors)
@@ -4631,8 +4669,9 @@ internal class SlotPlayerHolder(
         return if (q.isMuxed || audioUrl.isNullOrBlank()) {
             videoSource
         } else {
+            val audioHttpFactory = createYouTubeHttpFactory(audioUrl, bandwidthMeter)
             val audioChunked = YouTubeChunkedDataSource.Factory(
-                httpFactory,
+                audioHttpFactory,
                 YouTubeChunkedDataSource.DEFAULT_AUDIO_CHUNK_SIZE
             )
             val audioFactory = DefaultMediaSourceFactory(audioChunked, extractors)
@@ -4672,10 +4711,14 @@ internal class SlotPlayerHolder(
 
     fun retry() {
         val u = loadedUri ?: return
+        val hadError = errorText != null
         errorText = null
         buffering = true
-        if (player.mediaItemCount == 0 && player.playbackState == Player.STATE_IDLE) {
-            // Bulut oturumu hiç açılamadıysa baştan yükle
+        youtubeReResolvedOnError = false
+        youtubeFallbackCount = 0
+        retriedOnceOnError = false
+        if ((isYouTube && hadError) || (player.mediaItemCount == 0 && player.playbackState == Player.STATE_IDLE)) {
+            // Hata sonrası veya oturum açılamadıysa bağlantıyı tazeleyerek baştan yükle
             DriveStreamResolver.releaseSession(u)
             loadedUri = null
             retryScope?.let { loadIfNeeded(u, it) }

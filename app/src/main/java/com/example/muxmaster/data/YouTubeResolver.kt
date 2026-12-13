@@ -99,8 +99,11 @@ object YouTubeResolver {
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-    private const val ANDROID_VR_UA =
+    const val ANDROID_VR_UA =
         "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+
+    fun isAndroidVrStreamUrl(url: String?): Boolean =
+        url != null && url.contains("c=ANDROID_VR", ignoreCase = true)
 
     private val HOST_REGEX = Regex(
         """^(?:https?://)?(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/""",
@@ -136,6 +139,13 @@ object YouTubeResolver {
         return ok
     }
 
+    fun warmUpAsync() {
+        CompletableFuture.runAsync {
+            runCatching { ensureInit() }
+            runCatching { getOrFetchVisitorData(forceRefresh = false) }
+        }
+    }
+
     private fun ensureInit() {
         if (initialized) return
         synchronized(this) {
@@ -165,20 +175,21 @@ object YouTubeResolver {
     )
 
     fun resolve(rawUrl: String): YouTubeStreamResult {
-        ensureInit()
         val normalized = rawUrl.trim().let { if (it.contains("://")) it else "https://$it" }
         val parsedId = extractVideoId(normalized)
 
-        // NewPipeExtractor ile paralel olarak YouTube ANDROID_VR (Quest 3) Innertube API'sini sorgula:
-        // 8K (4320p) ve eksik AV1/HDR akışları doğrudan buradan gelir.
-        val vrFuture: CompletableFuture<VrResult?>? = parsedId?.let { id ->
-            CompletableFuture.supplyAsync {
-                runCatching { fetchAndroidVrFormats(id) }.getOrNull()
-            }
-        }
+        // Hızlı yol: Önce doğrudan ANDROID_VR (Quest 3) Innertube API'sini sorgula (~350-600 ms, base.js/JS motoru gerektirmez).
+        // 8K (4320p), 4K/2K/1080p AV1/VP9/H.264, HDR, Opus ve M4A akışlarının tamamı tek istekte gelir.
+        val vr = parsedId?.let { id -> runCatching { fetchAndroidVrFormats(id) }.getOrNull() }
+        val vrHasPlayable = vr != null && vr.formats.any { it.isVideo } && vr.formats.any { it.isAudio }
 
-        val info = runCatching { StreamInfo.getInfo(ServiceList.YouTube, normalized) }.getOrNull()
-        val vr = runCatching { vrFuture?.get(15, TimeUnit.SECONDS) }.getOrNull()
+        // Sadece ANDROID_VR akış döndürmezse (canlı yayın/HLS veya kısıtlı video) NewPipeExtractor'a düş.
+        val info = if (!vrHasPlayable) {
+            ensureInit()
+            runCatching { StreamInfo.getInfo(ServiceList.YouTube, normalized) }.getOrNull()
+        } else {
+            null
+        }
 
         if (info == null && (vr == null || vr.formats.isEmpty())) {
             throw IllegalStateException("YouTube akış bilgisi alınamadı.")
@@ -927,23 +938,37 @@ class YouTubeChunkedDataSource private constructor(
             .setLength(reqLen)
             .build()
 
-        val returnedLen = try {
-            upstream.open(chunkSpec)
-        } catch (e: HttpDataSource.InvalidResponseCodeException) {
-            if (!isInitial && e.responseCode == 416) {
-                currentChunkRemaining = 0L
-                totalRemaining = 0L
-                return 0L
+        var returnedLen: Long = 0L
+        var attempt = 0
+        while (true) {
+            try {
+                returnedLen = upstream.open(chunkSpec)
+                break
+            } catch (e: HttpDataSource.InvalidResponseCodeException) {
+                closeUpstreamQuietly()
+                if (!isInitial && e.responseCode == 416) {
+                    currentChunkRemaining = 0L
+                    totalRemaining = 0L
+                    return 0L
+                }
+                if (e.responseCode in setOf(401, 403, 404, 410, 416) || attempt >= 1) {
+                    throw e
+                }
+                attempt++
+            } catch (e: IOException) {
+                closeUpstreamQuietly()
+                if (attempt >= 1) throw e
+                attempt++
             }
-            throw e
         }
         upstreamOpened = true
 
         currentChunkRemaining = if (returnedLen != C.LENGTH_UNSET.toLong()) returnedLen else reqLen
 
         if (totalRemaining == C.LENGTH_UNSET.toLong()) {
-            val contentRange = upstream.responseHeaders["Content-Range"]?.firstOrNull()
-                ?: upstream.responseHeaders["content-range"]?.firstOrNull()
+            val contentRange = upstream.responseHeaders.entries
+                .firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
+                ?.value?.firstOrNull()
             val totalSize = contentRange?.let { CONTENT_RANGE_TOTAL.find(it)?.groupValues?.getOrNull(1)?.toLongOrNull() }
             if (totalSize != null && totalSize > currentPos) {
                 totalRemaining = totalSize - currentPos
@@ -1012,7 +1037,15 @@ class YouTubeChunkedDataSource private constructor(
             } else {
                 length
             }
-            val n = upstream.read(buffer, offset, toRead)
+            val n = try {
+                upstream.read(buffer, offset, toRead)
+            } catch (e: IOException) {
+                closeUpstreamQuietly()
+                // Anlık soket kopmalarında kaldığı bayttan tek seferlik yeniden bağlan
+                val reopened = runCatching { openNextChunk(isInitial = false) }.getOrElse { throw e }
+                if (reopened == 0L) return C.RESULT_END_OF_INPUT
+                continue
+            }
             if (n == C.RESULT_END_OF_INPUT) {
                 closeUpstreamQuietly()
                 if (currentChunkRemaining > 0L && totalRemaining == C.LENGTH_UNSET.toLong()) {
