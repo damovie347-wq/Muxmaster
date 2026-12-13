@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.HighQuality
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
@@ -112,6 +113,7 @@ import androidx.media3.common.C
 import androidx.media3.common.ColorInfo
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
@@ -131,6 +133,8 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.mkv.MatroskaExtractor
@@ -142,6 +146,7 @@ import com.example.muxmaster.data.MediaCache
 import com.example.muxmaster.data.PlayerPerf
 import com.example.muxmaster.data.ScrubSeeker
 import com.example.muxmaster.data.YouTubeQuality
+import com.example.muxmaster.data.YouTubeChunkedDataSource
 import com.example.muxmaster.data.YouTubeResolver
 import com.example.muxmaster.model.TimeRange
 import com.example.muxmaster.model.VideoFile
@@ -2841,12 +2846,10 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
             .build()
     } else {
         DefaultLoadControl.Builder()
-            .setBufferDurationsMs(2_000, 90_000, 50, 100)
+            .setBufferDurationsMs(3_000, 50_000, 150, 350)
             .setTargetBufferBytes(96 * 1024 * 1024)
-            // false = bayt sınırı öncelikli: yüksek bitrate videolarda yükleyici zaman
-            // sınırına takılıp erken durmaz, tampon gerçekten dolar.
-            .setPrioritizeTimeOverSizeThresholds(false)
-            .setBackBuffer(10_000, true)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .setBackBuffer(15_000, true)
             .build()
     }
 
@@ -2900,9 +2903,11 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
         .setDataSourceFactory(dataSourceFactory)
         .setLoadErrorHandlingPolicy(loadErrorPolicy)
 
+    val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(context)
     return ExoPlayer.Builder(context, renderers)
         .setMediaSourceFactory(mediaSourceFactory)
         .setLoadControl(loadControl)
+        .setBandwidthMeter(bandwidthMeter)
         // Oynatıcıda en yakın anahtar kareye (keyframe) atla: 15. dakikaya dokunulduğunda
         // dekoder önceki keyframe'den hedefe kadar yüzlerce kareyi çözüp atmak zorunda kalmaz -> anında başlar.
         // Kırpma ekranı (fastSeek = false) kare hassasiyetini korur.
@@ -4065,6 +4070,11 @@ internal class SlotPlayerHolder(
     var youtubeQualities: List<YouTubeQuality> by mutableStateOf(emptyList())
     var selectedQualityLabel: String? by mutableStateOf(null)
     var selectedQualityShort: String? by mutableStateOf(null)
+    var showStatsForNerds: Boolean by mutableStateOf(false)
+    var activeVideoDecoder: String by mutableStateOf("-")
+    var droppedVideoFrames: Int by mutableIntStateOf(0)
+    var renderedVideoFrames: Int by mutableIntStateOf(0)
+    var estimatedBandwidthMbps: Float by mutableFloatStateOf(0f)
     var isPlaying: Boolean by mutableStateOf(false)
     var positionMs: Long by mutableLongStateOf(0L)
     var durationMs: Long by mutableLongStateOf(0L)
@@ -4095,6 +4105,8 @@ internal class SlotPlayerHolder(
     var errorText: String? by mutableStateOf(null)
     var isHdrContent: Boolean by mutableStateOf(false)
     private var retriedOnceOnError: Boolean = false
+    private var youtubeReResolvedOnError: Boolean = false
+    private var youtubeFallbackCount: Int = 0
 
     /**
      * Videonun GERÇEK kare zamanlaması (konteynerdeki Format.frameRate'ten okunur).
@@ -4196,6 +4208,8 @@ internal class SlotPlayerHolder(
             errorText = null
             cloudStatus = null
             retriedOnceOnError = false
+            youtubeReResolvedOnError = false
+            youtubeFallbackCount = 0
             if (loadStartedAt > 0L) {
                 PlayerPerf.log("İLK KARE " + (android.os.SystemClock.elapsedRealtime() - loadStartedAt) + " ms")
             }
@@ -4253,11 +4267,78 @@ internal class SlotPlayerHolder(
             }
         }
         override fun onPlayerError(error: PlaybackException) {
+            val resumePos = positionMs.coerceAtLeast(0L)
+            if (isYouTube && youtubeQualities.isNotEmpty()) {
+                val isDecoderErr = error.errorCode in setOf(
+                    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                    PlaybackException.ERROR_CODE_DECODING_FAILED,
+                    PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+                    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+                )
+                if (isDecoderErr && youtubeFallbackCount < 3) {
+                    val current = youtubeQualities.firstOrNull { it.label == selectedQualityLabel }
+                    val curHeight = current?.height ?: 2160
+                    val fallback = youtubeQualities.firstOrNull { q ->
+                        q.label != selectedQualityLabel &&
+                            q.hwSupported &&
+                            q.height <= curHeight &&
+                            (q.codec == "VP9" || q.codec == "H.264" || q.codec == "HEVC")
+                    } ?: youtubeQualities.firstOrNull { q ->
+                        q.label != selectedQualityLabel && q.hwSupported
+                    }
+                    if (fallback != null) {
+                        youtubeFallbackCount++
+                        errorText = null
+                        buffering = true
+                        cloudStatus = "${fallback.shortLabel} uyumlu akışa geçildi"
+                        selectedQualityLabel = fallback.label
+                        selectedQualityShort = fallback.shortLabel
+                        player.setMediaSource(buildYouTubeMediaSource(fallback))
+                        player.prepare()
+                        if (resumePos > 0L) player.seekTo(resumePos)
+                        player.play()
+                        return
+                    }
+                }
+                val uriNow = loadedUri
+                val scopeNow = retryScope
+                if (!youtubeReResolvedOnError && uriNow != null && scopeNow != null) {
+                    youtubeReResolvedOnError = true
+                    errorText = null
+                    buffering = true
+                    cloudStatus = "YouTube bağlantısı yenileniyor…"
+                    val prevLabel = selectedQualityLabel
+                    val prevHeight = youtubeQualities.firstOrNull { it.label == prevLabel }?.height ?: 1080
+                    val prevCodec = youtubeQualities.firstOrNull { it.label == prevLabel }?.codec
+                    scopeNow.launch {
+                        val refreshed = runCatching {
+                            withContext(Dispatchers.IO) { YouTubeResolver.resolve(uriNow.toString()) }
+                        }.getOrNull()
+                        if (released || loadedUri != uriNow || refreshed == null) {
+                            buffering = false
+                            cloudStatus = null
+                            errorText = "Oynatılamadı: " + (error.localizedMessage ?: error.errorCodeName)
+                            return@launch
+                        }
+                        youtubeQualities = refreshed.qualities
+                        val picked = refreshed.qualities.firstOrNull { it.height == prevHeight && it.codec == prevCodec }
+                            ?: refreshed.qualities.firstOrNull { it.height == prevHeight && it.hwSupported }
+                            ?: YouTubeResolver.pickDefaultQuality(refreshed.qualities)
+                        selectedQualityLabel = picked.label
+                        selectedQualityShort = picked.shortLabel
+                        cloudStatus = null
+                        player.setMediaSource(buildYouTubeMediaSource(picked))
+                        player.prepare()
+                        if (resumePos > 0L) player.seekTo(resumePos)
+                        player.play()
+                    }
+                    return
+                }
+            }
             if (isCloudStream && !retriedOnceOnError && loadedUri != null) {
                 retriedOnceOnError = true
                 errorText = null
                 buffering = true
-                val resumePos = positionMs.coerceAtLeast(0L)
                 player.seekTo(resumePos)
                 player.prepare()
                 player.play()
@@ -4268,8 +4349,30 @@ internal class SlotPlayerHolder(
         }
     }
 
+    private val analyticsListener = object : AnalyticsListener {
+        override fun onVideoDecoderInitialized(
+            eventTime: AnalyticsListener.EventTime,
+            decoderName: String,
+            initializedTimestampMs: Long,
+            initializationDurationMs: Long
+        ) {
+            val lower = decoderName.lowercase(Locale.US)
+            val isSoft = lower.startsWith("c2.android.") || lower.startsWith("omx.google.") || lower.contains(".sw.")
+            activeVideoDecoder = if (isSoft) "$decoderName (Yazılım CPU)" else "$decoderName (Donanım)"
+        }
+
+        override fun onDroppedVideoFrames(
+            eventTime: AnalyticsListener.EventTime,
+            droppedFrames: Int,
+            elapsedMs: Long
+        ) {
+            droppedVideoFrames += droppedFrames
+        }
+    }
+
     init {
         player.addListener(listener)
+        player.addAnalyticsListener(analyticsListener)
         PlayerPerf.attach(player, "P")
     }
 
@@ -4283,6 +4386,8 @@ internal class SlotPlayerHolder(
         buffering = true
         isHdrContent = false
         retriedOnceOnError = false
+        youtubeReResolvedOnError = false
+        youtubeFallbackCount = 0
         loadStartedAt = android.os.SystemClock.elapsedRealtime()
 
         resetZoom()
@@ -4292,6 +4397,9 @@ internal class SlotPlayerHolder(
         youtubeQualities = emptyList()
         selectedQualityLabel = null
         selectedQualityShort = null
+        activeVideoDecoder = "-"
+        droppedVideoFrames = 0
+        renderedVideoFrames = 0
 
         scope.launch {
             val urlStr = uri.toString()
@@ -4415,21 +4523,71 @@ internal class SlotPlayerHolder(
     }
 
     private fun buildYouTubeMediaSource(q: YouTubeQuality): MediaSource {
+        val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext)
         val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent(YouTubeResolver.USER_AGENT)
+            .setDefaultRequestProperties(
+                mapOf(
+                    "Referer" to "https://www.youtube.com/",
+                    "Origin" to "https://www.youtube.com",
+                    "Connection" to "keep-alive"
+                )
+            )
+            .setTransferListener(bandwidthMeter)
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(20_000)
-        if (q.isHls) {
-            return HlsMediaSource.Factory(httpFactory).createMediaSource(MediaItem.fromUri(q.videoUrl))
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(15_000)
+        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(2) {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val err = loadErrorInfo.exception
+                if (err is HttpDataSource.InvalidResponseCodeException &&
+                    err.responseCode in setOf(401, 403, 404, 410, 416)
+                ) {
+                    return C.TIME_UNSET
+                }
+                return super.getRetryDelayMsFor(loadErrorInfo)
+            }
         }
-        val factory = DefaultMediaSourceFactory(httpFactory)
-        val videoSource = factory.createMediaSource(MediaItem.fromUri(q.videoUrl))
+        if (q.isHls) {
+            return HlsMediaSource.Factory(httpFactory)
+                .setLoadErrorHandlingPolicy(loadErrorPolicy)
+                .createMediaSource(MediaItem.fromUri(q.videoUrl))
+        }
+        val extractors = DefaultExtractorsFactory()
+            .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
+        val videoChunked = YouTubeChunkedDataSource.Factory(
+            httpFactory,
+            YouTubeChunkedDataSource.DEFAULT_VIDEO_CHUNK_SIZE
+        )
+        val videoCachedFactory = DataSource.Factory {
+            MediaCache.newDataSource(appContext, videoChunked) ?: videoChunked.createDataSource()
+        }
+        val videoFactory = DefaultMediaSourceFactory(videoCachedFactory, extractors)
+            .setLoadErrorHandlingPolicy(loadErrorPolicy)
+        val videoItem = MediaItem.Builder()
+            .setUri(q.videoUrl)
+            .apply { q.videoCacheKey?.let { setCustomCacheKey(it) } }
+            .build()
+        val videoSource = videoFactory.createMediaSource(videoItem)
         val audioUrl = q.audioUrl
         return if (q.isMuxed || audioUrl.isNullOrBlank()) {
             videoSource
         } else {
-            val audioSource = factory.createMediaSource(MediaItem.fromUri(audioUrl))
-            MergingMediaSource(true, videoSource, audioSource)
+            val audioChunked = YouTubeChunkedDataSource.Factory(
+                httpFactory,
+                YouTubeChunkedDataSource.DEFAULT_AUDIO_CHUNK_SIZE
+            )
+            val audioCachedFactory = DataSource.Factory {
+                MediaCache.newDataSource(appContext, audioChunked) ?: audioChunked.createDataSource()
+            }
+            val audioFactory = DefaultMediaSourceFactory(audioCachedFactory, extractors)
+                .setLoadErrorHandlingPolicy(loadErrorPolicy)
+            val audioItem = MediaItem.Builder()
+                .setUri(audioUrl)
+                .apply { q.audioCacheKey?.let { setCustomCacheKey(it) } }
+                .build()
+            val audioSource = audioFactory.createMediaSource(audioItem)
+            MergingMediaSource(true, true, videoSource, audioSource)
         }
     }
 
@@ -4523,7 +4681,9 @@ internal class SlotPlayerHolder(
             player.prepare()
         }
         if (live) {
-            scrubEngine.request(snapped)
+            if (!isCloudStream) {
+                scrubEngine.request(snapped)
+            }
         } else {
             scrubEngine.cancelPending()
             player.seekTo(snapped)
@@ -4567,7 +4727,12 @@ internal class SlotPlayerHolder(
         applySeekParams(live = false)
         applyPlaybackSpeed(player, speed)
         scrubEngine.waitForFrame = false
-        scrubEngine.end(snapped)
+        if (isCloudStream) {
+            scrubEngine.cancelPending()
+            player.seekTo(snapped)
+        } else {
+            scrubEngine.end(snapped)
+        }
         if (wasPlayingBeforeScrub) player.play()
         wasPlayingBeforeScrub = false
     }
@@ -4640,6 +4805,7 @@ internal class SlotPlayerHolder(
         cloudStatus = null
         scrubEngine.release()
         player.removeListener(listener)
+        player.removeAnalyticsListener(analyticsListener)
         player.release()
     }
 }
@@ -5170,13 +5336,20 @@ private fun SingleOrFocusedPlayerContent(
             if (holder.buffering && !holder.isScrubbing && !holder.player.isPlaying) {
                 showRing = true
                 if (holder.isCloudStream) {
-                    delay(18_000L)
+                    val startBuffered = holder.player.bufferedPosition
+                    delay(14_000L)
                     if (holder.buffering && !holder.player.isPlaying && holder.errorText == null) {
-                        val buffered = holder.player.bufferedPosition
+                        val midBuffered = holder.player.bufferedPosition
                         val cur = holder.player.currentPosition
-                        if (buffered <= cur + 250L) {
-                            holder.buffering = false
-                            holder.errorText = "Ağ bağlantısı zaman aşımına uğradı."
+                        if (midBuffered <= cur + 250L && midBuffered <= startBuffered && !holder.player.isLoading) {
+                            delay(8_000L)
+                            val endBuffered = holder.player.bufferedPosition
+                            if (holder.buffering && !holder.player.isPlaying && holder.errorText == null &&
+                                endBuffered <= holder.player.currentPosition + 250L && !holder.player.isLoading
+                            ) {
+                                holder.buffering = false
+                                holder.errorText = "Ağ bağlantısı zaman aşımına uğradı."
+                            }
                         }
                     }
                 }
@@ -5658,6 +5831,53 @@ private fun SingleOrFocusedPlayerContent(
                 Icon(Icons.Filled.ArrowBack, "Geri", tint = Color.White)
             }
 
+            if (holder.showStatsForNerds) {
+                LaunchedEffect(holder, holder.showStatsForNerds) {
+                    val meter = DefaultBandwidthMeter.getSingletonInstance(context)
+                    while (holder.showStatsForNerds) {
+                        holder.estimatedBandwidthMbps = (meter.bitrateEstimate.coerceAtLeast(0L) / 1_000_000f)
+                        holder.renderedVideoFrames = holder.player.videoDecoderCounters?.renderedOutputBufferCount ?: holder.renderedVideoFrames
+                        delay(500L)
+                    }
+                }
+                val vf = holder.player.videoFormat
+                val af = holder.player.audioFormat
+                val vCodec = vf?.codecs ?: vf?.sampleMimeType ?: "-"
+                val aCodec = af?.codecs ?: af?.sampleMimeType ?: "-"
+                val fpsTxt = vf?.frameRate?.takeIf { it > 0f }?.let { "${it.roundToInt()} fps" } ?: "-"
+                val resTxt = if (holder.videoWpx > 0 && holder.videoHpx > 0) "${holder.videoWpx}x${holder.videoHpx} @ $fpsTxt" else "-"
+                val bufSec = ((holder.player.bufferedPosition - holder.player.currentPosition).coerceAtLeast(0L) / 1000f)
+                val bwTxt = String.format(Locale.US, "%.1f Mbps", holder.estimatedBandwidthMbps)
+                val bufTxt = String.format(Locale.US, "%.1f sn", bufSec)
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 10.dp, top = 54.dp)
+                        .widthIn(max = 310.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.Black.copy(alpha = 0.78f))
+                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Text("Meraklısı için istatistikler", color = PlayerTurquoise, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Kapat",
+                            color = Color(0xFFFF8A8A),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable { holder.showStatsForNerds = false }
+                        )
+                    }
+                    Text("Çözünürlük: $resTxt", color = Color.White, fontSize = 11.sp)
+                    Text("Video Kodek: $vCodec", color = Color.White, fontSize = 11.sp)
+                    Text("Dekoder: ${holder.activeVideoDecoder}", color = Color(0xFFD6DCFF), fontSize = 10.sp)
+                    Text("Ses Kodek: $aCodec", color = Color.White, fontSize = 11.sp)
+                    Text("Düşen Kare: ${holder.droppedVideoFrames} / ${holder.renderedVideoFrames}", color = if (holder.droppedVideoFrames > 0) Color(0xFFFFC24B) else Color(0xFF8CE99A), fontSize = 11.sp)
+                    Text("Bağlantı: $bwTxt  ·  Tampon: $bufTxt", color = Color.White, fontSize = 11.sp)
+                }
+            }
+
             if (holder.isYouTube && holder.youtubeQualities.isNotEmpty()) {
                 var qualityMenuOpen by remember { mutableStateOf(false) }
                 Box(
@@ -5700,6 +5920,24 @@ private fun SingleOrFocusedPlayerContent(
                         properties = NonFocusPopup
                     ) {
                         KeepSystemBarsHidden()
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (holder.showStatsForNerds) "İstatistikleri Gizle" else "Meraklısı için istatistikler",
+                                    color = PlayerTurquoise,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Filled.Info, null, tint = PlayerTurquoise, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = {
+                                holder.showStatsForNerds = !holder.showStatsForNerds
+                                qualityMenuOpen = false
+                                onMenuOpen(false)
+                            }
+                        )
+                        HorizontalDivider()
                         holder.youtubeQualities.forEach { q ->
                             val selected = q.label == holder.selectedQualityLabel
                             DropdownMenuItem(
@@ -5792,6 +6030,20 @@ private fun SingleOrFocusedPlayerContent(
                             }
                         }
                         TrackMenuButtons(holder.player, holder.tracks, Color.White) { onMenuOpen(it) }
+                        IconButton(
+                            onClick = {
+                                onInteraction()
+                                holder.showStatsForNerds = !holder.showStatsForNerds
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.Info,
+                                contentDescription = "İstatistikler",
+                                tint = if (holder.showStatsForNerds) PlayerTurquoise else Color.White,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
                         IconButton(
                             onClick = {
                                 onInteraction()
