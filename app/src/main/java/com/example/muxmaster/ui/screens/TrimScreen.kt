@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
@@ -111,6 +112,7 @@ import androidx.media3.common.C
 import androidx.media3.common.ColorInfo
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
@@ -125,7 +127,10 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.mkv.MatroskaExtractor
@@ -136,6 +141,8 @@ import com.example.muxmaster.data.FrameClock
 import com.example.muxmaster.data.MediaCache
 import com.example.muxmaster.data.PlayerPerf
 import com.example.muxmaster.data.ScrubSeeker
+import com.example.muxmaster.data.YouTubeQuality
+import com.example.muxmaster.data.YouTubeResolver
 import com.example.muxmaster.model.TimeRange
 import com.example.muxmaster.model.VideoFile
 import com.example.muxmaster.ui.components.CutTimelineBar
@@ -4053,6 +4060,11 @@ internal class SlotPlayerHolder(
 
     var loadedUri: Uri? by mutableStateOf(null)
     var isCloudStream: Boolean by mutableStateOf(false)
+    var isYouTube: Boolean by mutableStateOf(false)
+    var youtubeTitle: String? by mutableStateOf(null)
+    var youtubeQualities: List<YouTubeQuality> by mutableStateOf(emptyList())
+    var selectedQualityLabel: String? by mutableStateOf(null)
+    var selectedQualityShort: String? by mutableStateOf(null)
     var isPlaying: Boolean by mutableStateOf(false)
     var positionMs: Long by mutableLongStateOf(0L)
     var durationMs: Long by mutableLongStateOf(0L)
@@ -4275,9 +4287,41 @@ internal class SlotPlayerHolder(
 
         resetZoom()
         cloudStatus = null
+        isYouTube = false
+        youtubeTitle = null
+        youtubeQualities = emptyList()
+        selectedQualityLabel = null
+        selectedQualityShort = null
 
         scope.launch {
             val urlStr = uri.toString()
+            if ((uri.scheme == "http" || uri.scheme == "https") && YouTubeResolver.isYouTubeUrl(urlStr)) {
+                isYouTube = true
+                isCloudStream = true
+                cloudStatus = "YouTube akışı hazırlanıyor…"
+                val resolved = try {
+                    withContext(Dispatchers.IO) { YouTubeResolver.resolve(urlStr) }
+                } catch (t: Throwable) {
+                    if (loadedUri == uri) {
+                        buffering = false
+                        cloudStatus = null
+                        errorText = "YouTube videosu açılamadı: " + (t.localizedMessage ?: t.javaClass.simpleName)
+                    }
+                    return@launch
+                }
+                if (released || loadedUri != uri) return@launch
+                youtubeTitle = resolved.title
+                youtubeQualities = resolved.qualities
+                val initial = YouTubeResolver.pickDefaultQuality(resolved.qualities)
+                selectedQualityLabel = initial.label
+                selectedQualityShort = initial.shortLabel
+                cloudStatus = null
+                player.setMediaSource(buildYouTubeMediaSource(initial))
+                player.prepare()
+                player.playWhenReady = true
+                return@launch
+            }
+
             val isDriveSaf = DriveStreamResolver.isGoogleDriveSafUri(uri)
             val isCloud = isDriveSaf || (uri.scheme == "content" && isCloudAuthority(uri.authority))
             isCloudStream = isCloud || uri.scheme == "http" || uri.scheme == "https"
@@ -4368,6 +4412,39 @@ internal class SlotPlayerHolder(
             player.prepare()
             player.playWhenReady = true
         }
+    }
+
+    private fun buildYouTubeMediaSource(q: YouTubeQuality): MediaSource {
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
+        if (q.isHls) {
+            return HlsMediaSource.Factory(httpFactory).createMediaSource(MediaItem.fromUri(q.videoUrl))
+        }
+        val factory = DefaultMediaSourceFactory(httpFactory)
+        val videoSource = factory.createMediaSource(MediaItem.fromUri(q.videoUrl))
+        val audioUrl = q.audioUrl
+        return if (q.isMuxed || audioUrl.isNullOrBlank()) {
+            videoSource
+        } else {
+            val audioSource = factory.createMediaSource(MediaItem.fromUri(audioUrl))
+            MergingMediaSource(true, videoSource, audioSource)
+        }
+    }
+
+    fun selectYouTubeQuality(q: YouTubeQuality) {
+        if (released || selectedQualityLabel == q.label) return
+        val resumePos = currentAccuratePosition().coerceAtLeast(0L)
+        val resumePlay = player.playWhenReady
+        selectedQualityLabel = q.label
+        selectedQualityShort = q.shortLabel
+        buffering = true
+        errorText = null
+        player.setMediaSource(buildYouTubeMediaSource(q))
+        player.prepare()
+        if (resumePos > 0L) player.seekTo(resumePos)
+        player.playWhenReady = resumePlay
     }
 
     fun retry() {
@@ -5581,6 +5658,72 @@ private fun SingleOrFocusedPlayerContent(
                 Icon(Icons.Filled.ArrowBack, "Geri", tint = Color.White)
             }
 
+            if (holder.isYouTube && holder.youtubeQualities.isNotEmpty()) {
+                var qualityMenuOpen by remember { mutableStateOf(false) }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color.Black.copy(alpha = 0.65f))
+                            .clickable {
+                                onInteraction()
+                                qualityMenuOpen = true
+                                onMenuOpen(true)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.HighQuality,
+                            contentDescription = "Kalite",
+                            tint = PlayerTurquoise,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = holder.selectedQualityShort ?: holder.selectedQualityLabel ?: "Kalite",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = qualityMenuOpen,
+                        onDismissRequest = {
+                            qualityMenuOpen = false
+                            onMenuOpen(false)
+                        },
+                        properties = NonFocusPopup
+                    ) {
+                        KeepSystemBarsHidden()
+                        holder.youtubeQualities.forEach { q ->
+                            val selected = q.label == holder.selectedQualityLabel
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = q.label,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                leadingIcon = {
+                                    if (selected) Icon(Icons.Filled.Check, null, modifier = Modifier.size(18.dp))
+                                    else Spacer(Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    holder.selectYouTubeQuality(q)
+                                    qualityMenuOpen = false
+                                    onMenuOpen(false)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -6302,7 +6445,8 @@ private fun AddVideoSourceDialog(
             OutlinedTextField(
                 value = urlText,
                 onValueChange = { urlText = it },
-                label = { Text("URL") },
+                label = { Text("Video veya YouTube URL") },
+                placeholder = { Text("https://youtu.be/...") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
                 keyboardActions = KeyboardActions(onGo = {
