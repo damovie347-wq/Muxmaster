@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 object MediaCache {
 
     /** Ön bellek üst sınırı (LRU ile otomatik tahliye). */
-    private const val MAX_BYTES: Long = 512L * 1024L * 1024L
+    private const val MAX_BYTES: Long = 192L * 1024L * 1024L
 
     /** `clearWorkCache` bu klasörü silmez (açık SimpleCache bozulmasın). */
     const val DIR_NAME = "media_cache"

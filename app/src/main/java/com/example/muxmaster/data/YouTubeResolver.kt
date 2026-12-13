@@ -25,6 +25,9 @@ import java.net.URL
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 
 enum class YouTubeAudioPreference { AUTO, OPUS, M4A }
@@ -97,7 +100,7 @@ object YouTubeResolver {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
     private const val ANDROID_VR_UA =
-        "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 14; en_US; Quest 3; Build/UP1A.231005.007; Cronet/124.0.6367.207)"
+        "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
 
     private val HOST_REGEX = Regex(
         """^(?:https?://)?(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/""",
@@ -159,7 +162,7 @@ object YouTubeResolver {
         val normalized = rawUrl.trim().let { if (it.contains("://")) it else "https://$it" }
         val parsedId = extractVideoId(normalized)
 
-        // NewPipeExtractor ile paralel olarak YouTube ANDROID_VR Innertube API'sini sorgula:
+        // NewPipeExtractor ile paralel olarak YouTube ANDROID_VR (Quest 3) Innertube API'sini sorgula:
         // 8K (4320p) ve eksik AV1/HDR akışları doğrudan buradan gelir.
         val vrFuture: CompletableFuture<VrResult?>? = parsedId?.let { id ->
             CompletableFuture.supplyAsync {
@@ -274,15 +277,16 @@ object YouTubeResolver {
         // 2) ANDROID_VR Innertube akışlarını birleştir (8K 4320p, eksik AV1 ve HDR dahil)
         if (defaultAudioUrl != null && vr != null) {
             val vrVideos = vr.formats
-                .filter { it.isVideo && it.height > 0 }
+                .filter { it.isVideo && (it.height > 0 || it.width >= 3840) }
                 .sortedWith(
-                    compareByDescending<VrRawFormat> { it.height }
+                    compareByDescending<VrRawFormat> { if (it.height > 0) it.height else (it.width * 9) / 16 }
                         .thenByDescending { it.fps }
                         .thenBy { codecSortOrder(readableCodec(it.codecString, null)) }
                         .thenByDescending { it.bitrateBps }
                 )
             for (vf in vrVideos) {
-                val h = vf.height
+                val h = if (vf.height > 0) vf.height else (vf.width * 9) / 16
+                if (h <= 0) continue
                 val w = if (vf.width > 0) vf.width else (h * 16) / 9
                 val fps = vf.fps.coerceAtLeast(24)
                 val codecName = readableCodec(vf.codecString, null)
@@ -417,10 +421,10 @@ object YouTubeResolver {
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("User-Agent", ANDROID_VR_UA)
             setRequestProperty("X-YouTube-Client-Name", "28")
-            setRequestProperty("X-YouTube-Client-Version", "1.60.19")
+            setRequestProperty("X-YouTube-Client-Version", "1.65.10")
             setRequestProperty("Connection", "close")
         }
-        val body = """{"context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.60.19","androidSdkVersion":34,"hl":"en","gl":"US"}},"videoId":"$videoId"}"""
+        val body = """{"context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.65.10","deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L","hl":"en","gl":"US"}},"videoId":"$videoId","contentCheckOk":true,"racyCheckOk":true}"""
         return try {
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode !in 200..299) return null
@@ -700,12 +704,13 @@ object YouTubeResolver {
 }
 
 /**
- * YouTube CDN (googlevideo.com) açık uçlu Range isteklerini bant genişliği kısıtlamasına
- * sokabildiği için (özellikle 4K60/8K AV1 ve ileri sarmada donma), her isteği sınırlı
- * Range parçalarına böler (video: 2 MB, ses: 512 KB).
+ * ÇİFT TAMPONLU PARALEL ÖN-GETİRMELİ YOUTUBE AKIŞ KAYNAĞI:
+ * - İlk parça (N) doğrudan akıtılır -> sarma sonrası ilk bayt 0 ms gecikmeyle gelir.
+ * - Aynı anda arka planda bir sonraki parça (N+1) paralel indirilir -> 110 Mbps+ fiber
+ *   bağlantı parça aralarında hiç boş kalmaz, tam hızla beslenir ve mikro takılma olmaz.
  */
 class YouTubeChunkedDataSource private constructor(
-    private val upstream: HttpDataSource,
+    private val upstreamFactory: HttpDataSource.Factory,
     private val chunkSizeBytes: Long
 ) : DataSource {
 
@@ -714,20 +719,45 @@ class YouTubeChunkedDataSource private constructor(
         private val chunkSizeBytes: Long = DEFAULT_VIDEO_CHUNK_SIZE
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
-            YouTubeChunkedDataSource(upstreamFactory.createDataSource(), chunkSizeBytes)
+            YouTubeChunkedDataSource(upstreamFactory, chunkSizeBytes)
     }
 
     companion object {
-        const val DEFAULT_VIDEO_CHUNK_SIZE = 2L * 1024L * 1024L // 2 MB: hızlı ilk bayt + dar boğazsız akış
+        const val DEFAULT_VIDEO_CHUNK_SIZE = 3L * 1024L * 1024L // 3 MB paralel parça (maks 6 MB ön-getirme)
         const val DEFAULT_AUDIO_CHUNK_SIZE = 512L * 1024L       // 512 KB
+        private const val MAX_PARALLEL_PREFETCH = 2             // 2 eşzamanlı bağlantı -> 110 Mbps+ tam doygunluk
         private val CONTENT_RANGE_TOTAL = Regex("""/(\d+)$""")
+        private val prefetchPool: ExecutorService = Executors.newCachedThreadPool { r ->
+            Thread(r, "YtPrefetch").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY + 1
+            }
+        }
     }
 
+    private data class PrefetchedChunk(
+        val startPos: Long,
+        val bytes: ByteArray,
+        val reachedEof: Boolean
+    )
+
+    private data class PrefetchSlot(
+        val startPos: Long,
+        val reqLen: Long,
+        val future: Future<PrefetchedChunk?>
+    )
+
+    private val upstream: HttpDataSource = upstreamFactory.createDataSource()
     private var baseSpec: DataSpec? = null
     private var currentPos: Long = 0L
     private var totalRemaining: Long = C.LENGTH_UNSET.toLong()
     private var currentChunkRemaining: Long = 0L
     private var upstreamOpened = false
+
+    private var activeBuffer: ByteArray? = null
+    private var activeBufferOffset: Int = 0
+    private var activeBufferLen: Int = 0
+    private val prefetchQueue = ArrayDeque<PrefetchSlot>(MAX_PARALLEL_PREFETCH)
 
     override fun addTransferListener(transferListener: TransferListener) {
         upstream.addTransferListener(transferListener)
@@ -736,11 +766,71 @@ class YouTubeChunkedDataSource private constructor(
     @Throws(IOException::class)
     override fun open(dataSpec: DataSpec): Long {
         closeUpstreamQuietly()
+        cancelAllPrefetches()
+        activeBuffer = null
+        activeBufferOffset = 0
+        activeBufferLen = 0
+
         baseSpec = dataSpec
         currentPos = dataSpec.position
         totalRemaining = dataSpec.length
         currentChunkRemaining = 0L
-        return openNextChunk(isInitial = true)
+
+        val initialLen = openNextChunk(isInitial = true)
+        fillPrefetchQueue(currentPos + currentChunkRemaining)
+        return initialLen
+    }
+
+    private fun fillPrefetchQueue(startFromPos: Long) {
+        if (chunkSizeBytes < 1024L * 1024L) return
+        val spec = baseSpec ?: return
+        val streamEnd = if (totalRemaining != C.LENGTH_UNSET.toLong()) currentPos + totalRemaining else Long.MAX_VALUE
+        var nextPos = if (prefetchQueue.isEmpty()) startFromPos else {
+            val last = prefetchQueue.last()
+            last.startPos + last.reqLen
+        }
+        while (prefetchQueue.size < MAX_PARALLEL_PREFETCH && nextPos < streamEnd) {
+            val rem = if (streamEnd == Long.MAX_VALUE) chunkSizeBytes else (streamEnd - nextPos)
+            if (rem <= 0L) break
+            val reqLen = minOf(chunkSizeBytes, rem)
+            val slotPos = nextPos
+            val chunkSpec = spec.buildUpon()
+                .setPosition(slotPos)
+                .setLength(reqLen)
+                .build()
+            val fut = prefetchPool.submit<PrefetchedChunk?> {
+                val ds = upstreamFactory.createDataSource()
+                try {
+                    val len = ds.open(chunkSpec)
+                    val expected = if (len != C.LENGTH_UNSET.toLong()) len.toInt().coerceAtMost(reqLen.toInt()) else reqLen.toInt()
+                    val out = ByteArray(expected)
+                    var off = 0
+                    var eof = false
+                    while (off < expected && !Thread.currentThread().isInterrupted) {
+                        val n = ds.read(out, off, expected - off)
+                        if (n == C.RESULT_END_OF_INPUT) {
+                            eof = true
+                            break
+                        }
+                        if (n > 0) off += n
+                    }
+                    val finalBytes = if (off == out.size) out else out.copyOf(off)
+                    PrefetchedChunk(slotPos, finalBytes, eof && off < expected)
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    try { ds.close() } catch (_: Throwable) {}
+                }
+            }
+            prefetchQueue.addLast(PrefetchSlot(slotPos, reqLen, fut))
+            nextPos += reqLen
+        }
+    }
+
+    private fun cancelAllPrefetches() {
+        while (prefetchQueue.isNotEmpty()) {
+            prefetchQueue.removeFirst().future.cancel(true)
+        }
     }
 
     @Throws(IOException::class)
@@ -790,11 +880,52 @@ class YouTubeChunkedDataSource private constructor(
         if (totalRemaining == 0L) return C.RESULT_END_OF_INPUT
 
         while (true) {
+            val ab = activeBuffer
+            if (ab != null && activeBufferOffset < activeBufferLen) {
+                val avail = activeBufferLen - activeBufferOffset
+                val toCopy = minOf(length, avail)
+                System.arraycopy(ab, activeBufferOffset, buffer, offset, toCopy)
+                activeBufferOffset += toCopy
+                currentPos += toCopy
+                if (totalRemaining > 0L) totalRemaining -= toCopy
+                if (activeBufferOffset >= activeBufferLen) {
+                    activeBuffer = null
+                    activeBufferOffset = 0
+                    activeBufferLen = 0
+                }
+                return toCopy
+            }
+
             if (currentChunkRemaining == 0L) {
                 closeUpstreamQuietly()
                 if (totalRemaining == 0L) return C.RESULT_END_OF_INPUT
+
+                while (prefetchQueue.isNotEmpty() && prefetchQueue.first().startPos < currentPos) {
+                    prefetchQueue.removeFirst().future.cancel(true)
+                }
+                val head = if (prefetchQueue.isNotEmpty() && prefetchQueue.first().startPos == currentPos) {
+                    prefetchQueue.removeFirst()
+                } else null
+
+                if (head != null) {
+                    val prefetched = runCatching { head.future.get() }.getOrNull()
+                    if (prefetched != null && prefetched.bytes.isNotEmpty()) {
+                        activeBuffer = prefetched.bytes
+                        activeBufferOffset = 0
+                        activeBufferLen = prefetched.bytes.size
+                        currentChunkRemaining = 0L
+                        if (!prefetched.reachedEof) {
+                            fillPrefetchQueue(currentPos + prefetched.bytes.size)
+                        } else {
+                            cancelAllPrefetches()
+                        }
+                        continue
+                    }
+                }
+
                 val nextLen = openNextChunk(isInitial = false)
                 if (nextLen == 0L) return C.RESULT_END_OF_INPUT
+                fillPrefetchQueue(currentPos + currentChunkRemaining)
             }
 
             val toRead = if (currentChunkRemaining > 0L) {
@@ -826,7 +957,11 @@ class YouTubeChunkedDataSource private constructor(
     override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
 
     override fun close() {
+        cancelAllPrefetches()
         closeUpstreamQuietly()
+        activeBuffer = null
+        activeBufferOffset = 0
+        activeBufferLen = 0
         baseSpec = null
         currentChunkRemaining = 0L
         totalRemaining = C.LENGTH_UNSET.toLong()

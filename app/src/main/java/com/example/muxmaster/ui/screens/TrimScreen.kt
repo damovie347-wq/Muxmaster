@@ -2892,10 +2892,10 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
             .build()
     } else {
         DefaultLoadControl.Builder()
-            .setBufferDurationsMs(3_000, 50_000, 300, 750)
-            .setTargetBufferBytes(128 * 1024 * 1024)
+            .setBufferDurationsMs(3_000, 20_000, 300, 750)
+            .setTargetBufferBytes(64 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(15_000, true)
+            .setBackBuffer(8_000, true)
             .build()
     }
 
