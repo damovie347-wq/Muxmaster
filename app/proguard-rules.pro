@@ -14,7 +14,11 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 
-# NewPipeExtractor + Rhino JS engine
+# NewPipeExtractor + Rhino JS engine (Android'de olmayan masaüstü JDK sınıflarını yoksay)
 -keep class org.mozilla.javascript.** { *; }
 -keep class org.mozilla.classfile.ClassFileWriter
--dontwarn org.mozilla.javascript.tools.**
+-dontwarn org.mozilla.javascript.**
+-dontwarn org.mozilla.classfile.**
+-dontwarn java.beans.**
+-dontwarn javax.script.**
+-dontwarn jdk.dynalink.**
