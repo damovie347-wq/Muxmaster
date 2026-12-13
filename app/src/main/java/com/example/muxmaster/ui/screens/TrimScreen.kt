@@ -145,6 +145,8 @@ import com.example.muxmaster.data.FrameClock
 import com.example.muxmaster.data.MediaCache
 import com.example.muxmaster.data.PlayerPerf
 import com.example.muxmaster.data.ScrubSeeker
+import com.example.muxmaster.data.YouTubeAudioPreference
+import com.example.muxmaster.data.YouTubeHdrPreference
 import com.example.muxmaster.data.YouTubeQuality
 import com.example.muxmaster.data.YouTubeChunkedDataSource
 import com.example.muxmaster.data.YouTubeResolver
@@ -1688,6 +1690,50 @@ internal fun saveClassicSliderEnabled(ctx: Context, enabled: Boolean) {
         .edit().putBoolean("classic_slider_enabled", enabled).apply()
 }
 
+internal val youtubeAudioPrefState = mutableStateOf(YouTubeAudioPreference.AUTO)
+private var youtubeAudioPrefLoaded = false
+
+internal fun loadYouTubeAudioPref(ctx: Context): YouTubeAudioPreference {
+    if (!youtubeAudioPrefLoaded) {
+        youtubeAudioPrefLoaded = true
+        val raw = ctx.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+            .getString("yt_audio_pref", YouTubeAudioPreference.AUTO.name)
+        youtubeAudioPrefState.value = runCatching {
+            YouTubeAudioPreference.valueOf(raw ?: YouTubeAudioPreference.AUTO.name)
+        }.getOrDefault(YouTubeAudioPreference.AUTO)
+    }
+    return youtubeAudioPrefState.value
+}
+
+internal fun saveYouTubeAudioPref(ctx: Context, pref: YouTubeAudioPreference) {
+    youtubeAudioPrefState.value = pref
+    youtubeAudioPrefLoaded = true
+    ctx.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+        .edit().putString("yt_audio_pref", pref.name).apply()
+}
+
+internal val youtubeHdrPrefState = mutableStateOf(YouTubeHdrPreference.AUTO)
+private var youtubeHdrPrefLoaded = false
+
+internal fun loadYouTubeHdrPref(ctx: Context): YouTubeHdrPreference {
+    if (!youtubeHdrPrefLoaded) {
+        youtubeHdrPrefLoaded = true
+        val raw = ctx.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+            .getString("yt_hdr_pref", YouTubeHdrPreference.AUTO.name)
+        youtubeHdrPrefState.value = runCatching {
+            YouTubeHdrPreference.valueOf(raw ?: YouTubeHdrPreference.AUTO.name)
+        }.getOrDefault(YouTubeHdrPreference.AUTO)
+    }
+    return youtubeHdrPrefState.value
+}
+
+internal fun saveYouTubeHdrPref(ctx: Context, pref: YouTubeHdrPreference) {
+    youtubeHdrPrefState.value = pref
+    youtubeHdrPrefLoaded = true
+    ctx.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+        .edit().putString("yt_hdr_pref", pref.name).apply()
+}
+
 internal val subtitleOffsetXState = mutableFloatStateOf(0f)
 internal val subtitleOffsetYState = mutableFloatStateOf(0f)
 private var subtitleOffsetLoaded = false
@@ -2847,7 +2893,7 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
     } else {
         DefaultLoadControl.Builder()
             .setBufferDurationsMs(3_000, 50_000, 150, 350)
-            .setTargetBufferBytes(96 * 1024 * 1024)
+            .setTargetBufferBytes(128 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(15_000, true)
             .build()
@@ -4281,8 +4327,15 @@ internal class SlotPlayerHolder(
                     val fallback = youtubeQualities.firstOrNull { q ->
                         q.label != selectedQualityLabel &&
                             q.hwSupported &&
+                            !q.isDolbyVision &&
+                            !q.isHdr &&
                             q.height <= curHeight &&
                             (q.codec == "VP9" || q.codec == "H.264" || q.codec == "HEVC")
+                    } ?: youtubeQualities.firstOrNull { q ->
+                        q.label != selectedQualityLabel &&
+                            q.hwSupported &&
+                            !q.isDolbyVision &&
+                            q.height <= curHeight
                     } ?: youtubeQualities.firstOrNull { q ->
                         q.label != selectedQualityLabel && q.hwSupported
                     }
@@ -4323,7 +4376,7 @@ internal class SlotPlayerHolder(
                         youtubeQualities = refreshed.qualities
                         val picked = refreshed.qualities.firstOrNull { it.height == prevHeight && it.codec == prevCodec }
                             ?: refreshed.qualities.firstOrNull { it.height == prevHeight && it.hwSupported }
-                            ?: YouTubeResolver.pickDefaultQuality(refreshed.qualities)
+                            ?: YouTubeResolver.pickDefaultQuality(refreshed.qualities, youtubeHdrPrefState.value)
                         selectedQualityLabel = picked.label
                         selectedQualityShort = picked.shortLabel
                         cloudStatus = null
@@ -4384,6 +4437,10 @@ internal class SlotPlayerHolder(
         loadedUri = uri
         errorText = null
         buffering = true
+        runCatching {
+            player.stop()
+            player.clearMediaItems()
+        }
         isHdrContent = false
         retriedOnceOnError = false
         youtubeReResolvedOnError = false
@@ -4404,11 +4461,17 @@ internal class SlotPlayerHolder(
         scope.launch {
             val urlStr = uri.toString()
             if ((uri.scheme == "http" || uri.scheme == "https") && YouTubeResolver.isYouTubeUrl(urlStr)) {
+                loadYouTubeAudioPref(appContext)
+                loadYouTubeHdrPref(appContext)
                 isYouTube = true
                 isCloudStream = true
                 cloudStatus = "YouTube akışı hazırlanıyor…"
                 val resolved = try {
-                    withContext(Dispatchers.IO) { YouTubeResolver.resolve(urlStr) }
+                    withContext(Dispatchers.IO) {
+                        withTimeoutOrNull(20_000L) { YouTubeResolver.resolve(urlStr) }
+                            ?: withTimeoutOrNull(20_000L) { YouTubeResolver.resolve(urlStr) }
+                            ?: throw IllegalStateException("YouTube sunucusu yanıt vermedi (zaman aşımı).")
+                    }
                 } catch (t: Throwable) {
                     if (loadedUri == uri) {
                         buffering = false
@@ -4420,7 +4483,7 @@ internal class SlotPlayerHolder(
                 if (released || loadedUri != uri) return@launch
                 youtubeTitle = resolved.title
                 youtubeQualities = resolved.qualities
-                val initial = YouTubeResolver.pickDefaultQuality(resolved.qualities)
+                val initial = YouTubeResolver.pickDefaultQuality(resolved.qualities, youtubeHdrPrefState.value)
                 selectedQualityLabel = initial.label
                 selectedQualityShort = initial.shortLabel
                 cloudStatus = null
@@ -4529,8 +4592,7 @@ internal class SlotPlayerHolder(
             .setDefaultRequestProperties(
                 mapOf(
                     "Referer" to "https://www.youtube.com/",
-                    "Origin" to "https://www.youtube.com",
-                    "Connection" to "keep-alive"
+                    "Origin" to "https://www.youtube.com"
                 )
             )
             .setTransferListener(bandwidthMeter)
@@ -4569,7 +4631,10 @@ internal class SlotPlayerHolder(
             .apply { q.videoCacheKey?.let { setCustomCacheKey(it) } }
             .build()
         val videoSource = videoFactory.createMediaSource(videoItem)
-        val audioUrl = q.audioUrl
+        val (audioUrl, audioCacheKey, _) = q.resolveAudio(
+            youtubeAudioPrefState.value,
+            YouTubeResolver.isOpusSupported()
+        )
         return if (q.isMuxed || audioUrl.isNullOrBlank()) {
             videoSource
         } else {
@@ -4584,7 +4649,7 @@ internal class SlotPlayerHolder(
                 .setLoadErrorHandlingPolicy(loadErrorPolicy)
             val audioItem = MediaItem.Builder()
                 .setUri(audioUrl)
-                .apply { q.audioCacheKey?.let { setCustomCacheKey(it) } }
+                .apply { audioCacheKey?.let { setCustomCacheKey(it) } }
                 .build()
             val audioSource = audioFactory.createMediaSource(audioItem)
             MergingMediaSource(true, true, videoSource, audioSource)
@@ -4600,6 +4665,20 @@ internal class SlotPlayerHolder(
         buffering = true
         errorText = null
         player.setMediaSource(buildYouTubeMediaSource(q))
+        player.prepare()
+        if (resumePos > 0L) player.seekTo(resumePos)
+        player.playWhenReady = resumePlay
+    }
+
+    fun reloadYouTubeAudioPref(pref: YouTubeAudioPreference) {
+        saveYouTubeAudioPref(appContext, pref)
+        if (released || !isYouTube) return
+        val current = youtubeQualities.firstOrNull { it.label == selectedQualityLabel } ?: return
+        val resumePos = currentAccuratePosition().coerceAtLeast(0L)
+        val resumePlay = player.playWhenReady
+        buffering = true
+        errorText = null
+        player.setMediaSource(buildYouTubeMediaSource(current))
         player.prepare()
         if (resumePos > 0L) player.seekTo(resumePos)
         player.playWhenReady = resumePlay
@@ -4806,6 +4885,10 @@ internal class SlotPlayerHolder(
         scrubEngine.release()
         player.removeListener(listener)
         player.removeAnalyticsListener(analyticsListener)
+        runCatching {
+            player.stop()
+            player.clearMediaItems()
+        }
         player.release()
     }
 }
@@ -5937,6 +6020,37 @@ private fun SingleOrFocusedPlayerContent(
                                 onMenuOpen(false)
                             }
                         )
+                        HorizontalDivider()
+                        val curAudioPref = youtubeAudioPrefState.value
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("Ses:", color = Color.Gray, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            listOf(
+                                YouTubeAudioPreference.AUTO to "Oto",
+                                YouTubeAudioPreference.OPUS to "Opus",
+                                YouTubeAudioPreference.M4A to "M4A"
+                            ).forEach { (pref, title) ->
+                                val active = curAudioPref == pref
+                                Text(
+                                    text = title,
+                                    color = if (active) Color.Black else Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (active) PlayerTurquoise else Color(0xFF2B2E38))
+                                        .clickable {
+                                            holder.reloadYouTubeAudioPref(pref)
+                                            qualityMenuOpen = false
+                                            onMenuOpen(false)
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
                         HorizontalDivider()
                         holder.youtubeQualities.forEach { q ->
                             val selected = q.label == holder.selectedQualityLabel

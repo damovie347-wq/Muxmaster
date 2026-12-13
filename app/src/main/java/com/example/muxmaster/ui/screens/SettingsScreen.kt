@@ -42,6 +42,8 @@ import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.example.muxmaster.R
+import com.example.muxmaster.data.YouTubeAudioPreference
+import com.example.muxmaster.data.YouTubeHdrPreference
 import com.example.muxmaster.ui.theme.*
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -56,7 +58,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     val currentLang = LocalConfiguration.current.locales[0].language
 
-    LaunchedEffect(Unit) { loadSkipSeconds(context); loadSwipeGesturesEnabled(context); loadClassicSliderEnabled(context) }
+    LaunchedEffect(Unit) { loadSkipSeconds(context); loadSwipeGesturesEnabled(context); loadClassicSliderEnabled(context); loadYouTubeAudioPref(context); loadYouTubeHdrPref(context) }
 
     fun isIgnoringBatteryOptimizations(): Boolean {
         val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as PowerManager
@@ -342,6 +344,98 @@ fun SettingsScreen(
                             uncheckedTrackColor = SurfaceHigh
                         )
                     )
+                }
+            }
+
+            Spacer(Modifier.height(24.dp))
+
+            // ── YouTube Ses Formatı (Opus / M4A) ─────────────────────────
+            Text(
+                "YouTube Ses Formatı",
+                color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Surface),
+                border = BorderStroke(1.dp, Outline),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text(
+                        "YouTube videolarında tercih edilen ses kodeğini seçin. Cihaz veya video seçili formatı desteklemiyorsa otomatik olarak uyumlu ses akışına geçilir.",
+                        color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(bottom = 10.dp)
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        listOf(
+                            YouTubeAudioPreference.AUTO to "Otomatik",
+                            YouTubeAudioPreference.OPUS to "Opus",
+                            YouTubeAudioPreference.M4A to "M4A (AAC)"
+                        ).forEach { (pref, label) ->
+                            val selected = youtubeAudioPrefState.value == pref
+                            FilterChip(
+                                selected = selected,
+                                onClick = { saveYouTubeAudioPref(context, pref) },
+                                label = { Text(label, fontSize = 11.sp) },
+                                modifier = Modifier.weight(1f),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = Purple,
+                                    selectedLabelColor = Color.White,
+                                    containerColor = SurfaceHigh,
+                                    labelColor = TextSec
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(24.dp))
+
+            // ── YouTube HDR / SDR Tercihi ────────────────────────────────
+            Text(
+                "YouTube HDR / SDR Tercihi",
+                color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Surface),
+                border = BorderStroke(1.dp, Outline),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text(
+                        "Açılışta varsayılan olarak SDR veya HDR akışından hangisinin seçileceğini belirleyin. Kalite menüsünden dilediğiniz zaman değiştirebilirsiniz.",
+                        color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(bottom = 10.dp)
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        listOf(
+                            YouTubeHdrPreference.AUTO to "Otomatik",
+                            YouTubeHdrPreference.SDR to "SDR",
+                            YouTubeHdrPreference.HDR to "HDR"
+                        ).forEach { (pref, label) ->
+                            val selected = youtubeHdrPrefState.value == pref
+                            FilterChip(
+                                selected = selected,
+                                onClick = { saveYouTubeHdrPref(context, pref) },
+                                label = { Text(label, fontSize = 11.sp) },
+                                modifier = Modifier.weight(1f),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = Purple,
+                                    selectedLabelColor = Color.White,
+                                    containerColor = SurfaceHigh,
+                                    labelColor = TextSec
+                                )
+                            )
+                        }
+                    }
                 }
             }
 
