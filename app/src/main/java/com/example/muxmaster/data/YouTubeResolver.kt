@@ -234,9 +234,24 @@ object YouTubeResolver {
             runCatching { StreamInfo.getInfo(ServiceList.YouTube, normalized) }.getOrNull()
         }
 
-        val vr = runCatching { vrFuture?.get(12, TimeUnit.SECONDS) }.getOrNull()
-        val ios = runCatching { iosFuture?.get(12, TimeUnit.SECONDS) }.getOrNull()
-        val info = runCatching { newPipeFuture.get(15, TimeUnit.SECONDS) }.getOrNull()
+        val vr = runCatching { vrFuture?.get(8, TimeUnit.SECONDS) }.getOrNull()
+        val ios = runCatching { iosFuture?.get(8, TimeUnit.SECONDS) }.getOrNull()
+
+        val innertubeHasLive = (vr?.isLive == true && !vr.hlsUrl.isNullOrBlank()) ||
+            (ios?.isLive == true && !ios.hlsUrl.isNullOrBlank())
+        val innertubeHasVod = (vr != null && vr.formats.any { it.isVideo } && vr.formats.any { it.isAudio }) ||
+            (ios != null && ios.formats.any { it.isVideo } && (ios.formats.any { it.isAudio } || !ios.hlsUrl.isNullOrBlank()))
+
+        // Innertube (ANDROID_VR / IOS) 0.3-0.6 sn içinde akışları verdiyse NewPipe'ı (3-6 sn) bekleme!
+        val info = if (innertubeHasLive || innertubeHasVod) {
+            val fast = runCatching {
+                if (newPipeFuture.isDone) newPipeFuture.getNow(null) else null
+            }.getOrNull()
+            if (fast == null) newPipeFuture.cancel(true)
+            fast
+        } else {
+            runCatching { newPipeFuture.get(12, TimeUnit.SECONDS) }.getOrNull()
+        }
 
         // İlk üç kaynak da akış döndüremezse ANDROID client ile yedek deneme yap
         val androidFallback = if (
@@ -344,9 +359,10 @@ object YouTubeResolver {
         val opusBps = innertubeOpus.firstOrNull()?.bitrateBps ?: bestOpusNewPipe?.averageBitrate?.coerceAtLeast(0) ?: 0
         val opusKey = opusUrl?.let { "yt:$videoId:a:opus_$opusBps" }
 
-        val allAudioFallbacks = (m4aCandidates + opusCandidates + listOfNotNull(bestFallbackAudio?.content)).distinct()
-
         val defaultAudioUrl = m4aUrl ?: opusUrl ?: bestFallbackAudio?.content
+        val allAudioFallbacks = (m4aCandidates + opusCandidates + listOfNotNull(bestFallbackAudio?.content))
+            .distinct()
+            .filter { it != defaultAudioUrl }
         val defaultAudioKey = m4aKey ?: opusKey ?: bestFallbackAudio?.let {
             "yt:$videoId:a:${it.format?.name.orEmpty()}_${it.averageBitrate.coerceAtLeast(0)}"
         }

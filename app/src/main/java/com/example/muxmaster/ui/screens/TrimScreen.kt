@@ -2892,10 +2892,10 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
             .build()
     } else {
         DefaultLoadControl.Builder()
-            .setBufferDurationsMs(3_000, 20_000, 300, 750)
-            .setTargetBufferBytes(64 * 1024 * 1024)
+            .setBufferDurationsMs(5_000, 35_000, 1_000, 1_500)
+            .setTargetBufferBytes(96 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(8_000, true)
+            .setBackBuffer(10_000, true)
             .build()
     }
 
@@ -4157,6 +4157,9 @@ internal class SlotPlayerHolder(
     private var youtubeVideoTryIndex: Int = 0
     private var youtubeAudioTryIndex: Int = 0
     private var youtubeTriedDirectHttp: Boolean = false
+    private var pendingResumePositionMs: Long = 0L
+    private var pendingResumeQualityHeight: Int = 0
+    private var pendingResumeQualityCodec: String? = null
 
     /**
      * Videonun GERÇEK kare zamanlaması (konteynerdeki Format.frameRate'ten okunur).
@@ -4584,11 +4587,29 @@ internal class SlotPlayerHolder(
                 isYouTubeLive = resolved.isLive
                 youtubeTitle = resolved.title
                 youtubeQualities = resolved.qualities
-                val initial = YouTubeResolver.pickDefaultQuality(resolved.qualities, youtubeHdrPrefState.value)
+                val resumeHeight = pendingResumeQualityHeight
+                val resumeCodec = pendingResumeQualityCodec
+                val resumePosMs = pendingResumePositionMs
+                pendingResumeQualityHeight = 0
+                pendingResumeQualityCodec = null
+                pendingResumePositionMs = 0L
+                val initial = if (resumeHeight > 0) {
+                    resolved.qualities.firstOrNull { it.height == resumeHeight && it.codec == resumeCodec }
+                        ?: resolved.qualities.firstOrNull { it.height == resumeHeight && it.hwSupported }
+                        ?: YouTubeResolver.pickDefaultQuality(resolved.qualities, youtubeHdrPrefState.value)
+                } else {
+                    YouTubeResolver.pickDefaultQuality(resolved.qualities, youtubeHdrPrefState.value)
+                }
                 selectedQualityLabel = initial.label
                 selectedQualityShort = initial.shortLabel
                 cloudStatus = null
-                player.setMediaSource(buildYouTubeMediaSource(initial))
+                val ms = buildYouTubeMediaSource(initial)
+                if (resumePosMs > 0L && !initial.isLive) {
+                    player.setMediaSource(ms, resumePosMs)
+                    positionMs = resumePosMs
+                } else {
+                    player.setMediaSource(ms)
+                }
                 player.prepare()
                 player.playWhenReady = true
                 return@launch
@@ -4695,7 +4716,7 @@ internal class SlotPlayerHolder(
             .setTransferListener(bandwidthMeter)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(10_000)
-            .setReadTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
         val headers = LinkedHashMap<String, String>()
         headers["Accept"] = "*/*"
         headers["Accept-Encoding"] = "identity"
@@ -4748,15 +4769,7 @@ internal class SlotPlayerHolder(
         val extractors = DefaultExtractorsFactory()
             .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
             .setConstantBitrateSeekingEnabled(true)
-        val videoDataSourceFactory: androidx.media3.datasource.DataSource.Factory =
-            if (forceDirectHttp) {
-                videoHttpFactory
-            } else {
-                YouTubeChunkedDataSource.Factory(
-                    videoHttpFactory,
-                    YouTubeChunkedDataSource.DEFAULT_VIDEO_CHUNK_SIZE
-                )
-            }
+        val videoDataSourceFactory: androidx.media3.datasource.DataSource.Factory = videoHttpFactory
         val videoFactory = DefaultMediaSourceFactory(videoDataSourceFactory, extractors)
             .setLoadErrorHandlingPolicy(loadErrorPolicy)
         val videoSource = videoFactory.createMediaSource(MediaItem.fromUri(activeVideoUrl))
@@ -4768,15 +4781,7 @@ internal class SlotPlayerHolder(
             videoSource
         } else {
             val audioHttpFactory = createYouTubeHttpFactory(resolvedAudio, bandwidthMeter)
-            val audioDataSourceFactory: androidx.media3.datasource.DataSource.Factory =
-                if (forceDirectHttp) {
-                    audioHttpFactory
-                } else {
-                    YouTubeChunkedDataSource.Factory(
-                        audioHttpFactory,
-                        YouTubeChunkedDataSource.DEFAULT_AUDIO_CHUNK_SIZE
-                    )
-                }
+            val audioDataSourceFactory: androidx.media3.datasource.DataSource.Factory = audioHttpFactory
             val audioFactory = DefaultMediaSourceFactory(audioDataSourceFactory, extractors)
                 .setLoadErrorHandlingPolicy(loadErrorPolicy)
             val audioSource = audioFactory.createMediaSource(MediaItem.fromUri(resolvedAudio))
@@ -4833,9 +4838,15 @@ internal class SlotPlayerHolder(
         buffering = true
         youtubeReResolvedOnError = false
         youtubeFallbackCount = 0
+        youtubeVideoTryIndex = 0
+        youtubeAudioTryIndex = 0
+        youtubeTriedDirectHttp = false
         retriedOnceOnError = false
         if ((isYouTube && hadError) || (player.mediaItemCount == 0 && player.playbackState == Player.STATE_IDLE)) {
-            // Hata sonrası veya oturum açılamadıysa bağlantıyı tazeleyerek baştan yükle
+            val curQuality = youtubeQualities.firstOrNull { it.label == selectedQualityLabel }
+            pendingResumePositionMs = positionMs.coerceAtLeast(0L)
+            pendingResumeQualityHeight = curQuality?.height ?: 0
+            pendingResumeQualityCodec = curQuality?.codec
             DriveStreamResolver.releaseSession(u)
             loadedUri = null
             retryScope?.let { loadIfNeeded(u, it) }
