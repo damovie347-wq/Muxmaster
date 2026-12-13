@@ -28,6 +28,9 @@ import kotlin.math.abs
 
 /** Parmağın "sürükleme" sayılması için gereken en küçük hareket (px). */
 private const val SCRUB_SLOP_PX = 3f
+private val CutMarkerRed = Color(0xFFE24B4A)
+private val CutMarkerAmberFill = Color(0x99FFC24B)
+private val CutMarkerAmber = Color(0xFFFFC24B)
 
 /**
  * Neden özel slider?
@@ -114,6 +117,8 @@ fun MuxSeekSlider(
     val sampleState = rememberUpdatedState(sampleMs)
     val previewState = rememberUpdatedState(onScrubPreview)
 
+    val activeHaloColor = remember(activeColor) { activeColor.copy(alpha = 0.28f) }
+
     val shownFraction = if (dragFraction >= 0f) {
         dragFraction
     } else {
@@ -159,7 +164,6 @@ fun MuxSeekSlider(
                     // parmağın nerede olduğu değil. Böylece tutamaç parmağın altına atlamaz.
                     val baseFraction = fractionOf(positionState.value)
                     val downX = down.position.x
-                    val thumbX = thumbPx + usable * baseFraction
                     var fraction = baseFraction
                     var moved = false
                     var reported = false
@@ -260,7 +264,7 @@ fun MuxSeekSlider(
                 val x2 = left + (right - left) * f2
                 if (x2 - x1 > 0.5f) {
                     drawRect(
-                        color = Color(0xFFE24B4A),
+                        color = CutMarkerRed,
                         topLeft = Offset(x1, markerTop),
                         size = Size(x2 - x1, markerHeight)
                     )
@@ -272,13 +276,13 @@ fun MuxSeekSlider(
             val xA = left + (right - left) * fA
             if (abs(xA - thumbX) > 0.5f) {
                 drawRect(
-                    color = Color(0x99FFC24B),
+                    color = CutMarkerAmberFill,
                     topLeft = Offset(minOf(xA, thumbX), markerTop),
                     size = Size(abs(thumbX - xA), markerHeight)
                 )
             }
             drawLine(
-                color = Color(0xFFFFC24B),
+                color = CutMarkerAmber,
                 start = Offset(xA, centerY - markerHeight),
                 end = Offset(xA, centerY + markerHeight),
                 strokeWidth = 2.5.dp.toPx(),
@@ -287,8 +291,8 @@ fun MuxSeekSlider(
         }
         // Oynatma tutamacı: kırmızı halka + beyaz gövde.
         // Halka, kare hassas sürüklemede tutamağın nerede olduğunu net gösterir.
-        drawCircle(color = activeColor.copy(alpha = 0.28f), radius = thumbPx * 1.9f, center = Offset(thumbX, centerY))
-        drawCircle(color = Color(0xFFE24B4A), radius = thumbPx * 1.18f, center = Offset(thumbX, centerY))
+        drawCircle(color = activeHaloColor, radius = thumbPx * 1.9f, center = Offset(thumbX, centerY))
+        drawCircle(color = CutMarkerRed, radius = thumbPx * 1.18f, center = Offset(thumbX, centerY))
         drawCircle(color = Color.White, radius = thumbPx * 0.82f, center = Offset(thumbX, centerY))
 
         // ── SÜRÜKLEME ZAMAN BALONCUĞU (kompakt) ─────────────────────────────
@@ -320,6 +324,7 @@ fun CutTimelineBar(
     height: Dp = 34.dp,
     onTapMs: ((Long) -> Unit)? = null
 ) {
+    val keepFillColor = remember(keepColor) { keepColor.copy(alpha = 0.85f) }
     Canvas(
         modifier = modifier
             .fillMaxWidth()
@@ -350,7 +355,7 @@ fun CutTimelineBar(
 
         // Tamamı "korunacak" kabul edilip mor çizilir.
         drawRoundRect(
-            color = keepColor.copy(alpha = 0.85f),
+            color = keepFillColor,
             topLeft = Offset(0f, top),
             size = Size(size.width, barHeight),
             cornerRadius = radius

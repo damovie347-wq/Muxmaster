@@ -34,6 +34,10 @@ import kotlin.math.max
 /** Kırpma zaman çizelgesinde izin verilen en yüksek yakınlaştırma. */
 const val FRAME_TIMELINE_MAX_ZOOM = 60f
 
+private val TrackBgColor = Color(0xFF23252E)
+private val TickColorFull = Color.White.copy(alpha = 0.16f)
+private val TickColorDim = Color.White.copy(alpha = 0.10f)
+
 /**
  * KARE HASSAS KIRPMA ZAMAN ÇİZELGESİ (zoom'lu).
  *
@@ -84,6 +88,8 @@ fun FrameTrimTimeline(
 
     val frameStep = frameClock.frameStepMs.coerceAtLeast(1L)
     val minWindowMs = max(frameStep * 4L, 160L)
+    val activeFillColor = remember(activeColor) { activeColor.copy(alpha = 0.34f) }
+    val cutFillColor = remember(cutColor) { cutColor.copy(alpha = 0.85f) }
 
     // Sürükleme baloncuğu: tutamaç çekilirken o karenin anı, tutamağın HEMEN ÜSTÜNDE
     // küçük bir çip olarak yazar (eski ekran ortası paneli kaldırıldı; video kapanmaz).
@@ -251,7 +257,7 @@ fun FrameTrimTimeline(
 
         // 1) Şerit zemini
         drawRoundRect(
-            color = Color(0xFF23252E),
+            color = TrackBgColor,
             topLeft = Offset(inset, bandTop),
             size = Size(usable, bandH),
             cornerRadius = radius
@@ -261,6 +267,7 @@ fun FrameTrimTimeline(
         val pxPerFrame = usable / winLen.toFloat() * frameStep.toFloat()
         if (pxPerFrame > 3.5f) {
             val stepFrames = if (pxPerFrame >= 7f) 1L else ceil(7f / pxPerFrame).toLong()
+            val tickColor = if (stepFrames == 1L) TickColorFull else TickColorDim
             val clock = frameClock
             var idx = clock.frameIndexAt(winStart)
             var guard = 0
@@ -270,7 +277,7 @@ fun FrameTrimTimeline(
                 if (t >= winStart) {
                     val x = xOf(t)
                     drawLine(
-                        color = Color.White.copy(alpha = if (stepFrames == 1L) 0.16f else 0.10f),
+                        color = tickColor,
                         start = Offset(x, bandTop + bandH * 0.62f),
                         end = Offset(x, bandTop + bandH),
                         strokeWidth = 1f
@@ -286,7 +293,7 @@ fun FrameTrimTimeline(
         val ex = xOf(endMs)
         if (ex > sx) {
             drawRoundRect(
-                color = activeColor.copy(alpha = 0.34f),
+                color = activeFillColor,
                 topLeft = Offset(sx, bandTop),
                 size = Size(ex - sx, bandH),
                 cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
@@ -304,7 +311,7 @@ fun FrameTrimTimeline(
             val c2 = xOf(r.endMs)
             if (c2 > c1) {
                 drawRect(
-                    color = cutColor.copy(alpha = 0.85f),
+                    color = cutFillColor,
                     topLeft = Offset(c1, bandTop),
                     size = Size(c2 - c1, bandH)
                 )

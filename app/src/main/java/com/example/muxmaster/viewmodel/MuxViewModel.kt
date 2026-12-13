@@ -3,6 +3,7 @@ package com.example.muxmaster.viewmodel
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -30,6 +31,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -44,6 +47,10 @@ private sealed class TrackPlan {
 }
 
 class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
+
+    companion object {
+        private val ENCODER_REGEX = Regex("^\\s*[VASDT.]{6}\\s+(\\S+)")
+    }
 
     private val prefs = AppPreferences(app)
 
@@ -904,7 +911,7 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
 
                 val wd = workDir()
-                val runTempFiles = mutableListOf<File>()
+                val runTempFiles = java.util.Collections.synchronizedList(mutableListOf<File>())
                 val enabledAudio = audioTracks.filter { it.isEnabled }
                 val enabledSubs  = subtitleTracks.filter { it.isEnabled }
 
@@ -966,12 +973,13 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
 
                 setProgress(10)
 
-                val audioPlans = mutableListOf<TrackPlan>()
-                for (track in preparedAudio) {
-                    val plan = resolveAudioPlan(track, wd, runTempFiles)
-                    if (plan is TrackPlan.Failed) { resultMessage = plan.reason; return@launch }
-                    audioPlans.add(plan)
+                val audioPlans = coroutineScope {
+                    preparedAudio.map { track ->
+                        async(Dispatchers.IO) { resolveAudioPlan(track, wd, runTempFiles) }
+                    }.awaitAll()
                 }
+                val failedAudio = audioPlans.firstOrNull { it is TrackPlan.Failed } as? TrackPlan.Failed
+                if (failedAudio != null) { resultMessage = failedAudio.reason; return@launch }
 
                 val subPlans = mutableListOf<TrackPlan>()
                 for (track in preparedSubs) {
@@ -993,8 +1001,16 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
 
                 val args = buildMkvmergeArgs(video, preparedAudio, audioPlans, preparedSubs, subPlans, tempOutput.absolutePath)
 
+                var lastMuxPct = -1
+                var lastMuxReportMs = 0L
                 val progressCb: (Int) -> Unit = { p ->
-                    viewModelScope.launch { setProgress((15 + (p * 70 / 100)).coerceIn(15, 85)) }
+                    val mapped = (15 + (p * 70 / 100)).coerceIn(15, 85)
+                    val now = SystemClock.elapsedRealtime()
+                    if (mapped != lastMuxPct && (now - lastMuxReportMs >= 120L || mapped >= 85)) {
+                        lastMuxPct = mapped
+                        lastMuxReportMs = now
+                        viewModelScope.launch { setProgress(mapped) }
+                    }
                 }
                 var execResult = NativeTools.run(app, NativeTools.mkvmergePath(app), args, progressCb)
                 // GÜVENLİK AĞI: çok eski bir mkvmerge "--disable-track-statistics-tags"
@@ -1214,7 +1230,7 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
             val session = FFmpegKit.executeWithArguments(arrayOf("-hide_banner", "-encoders"))
             val text = session.output ?: return emptySet()
             text.lineSequence()
-                .mapNotNull { line -> Regex("^\\s*[VASDT.]{6}\\s+(\\S+)").find(line)?.groupValues?.get(1) }
+                .mapNotNull { line -> ENCODER_REGEX.find(line)?.groupValues?.get(1) }
                 .toSet()
         } catch (_: Exception) { emptySet() }
     }
@@ -1247,7 +1263,7 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
         return try {
             val (encoder, bitrate) = gainEncoderFor(codecHint)
             val ext = gainContainerExtFor(encoder)
-            val out = File(wd, "gain_${System.currentTimeMillis()}_${(1000..9999).random()}.$ext")
+            val out = File(wd, "gain_${System.nanoTime()}_${(1000..9999).random()}.$ext")
             val gainStr = "%.1f".format(Locale.US, gainDb)
             val filter = "volume=${gainStr}dB,acompressor=threshold=-6dB:ratio=4:attack=5:release=80:makeup=1,alimiter=limit=0.999:attack=1:release=50:level=0"
             val args = mutableListOf("-y", "-i", inputPath, "-map", mapSelector, "-vn", "-filter:a", filter, "-c:a", encoder)

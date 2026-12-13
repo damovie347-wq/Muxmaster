@@ -541,12 +541,14 @@ class MainActivity : AppCompatActivity() {
                 // `background` önce yazılırsa siyah dikdörtgen katmanın DIŞINDA kalır ve
                 // alpha=0 olsa bile tam opak çizilir -> uygulama tamamen siyah görünür.
                 // Doğru sıra: önce `graphicsLayer`, sonra `background` (alpha artık zemine de uygulanır).
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { alpha = rotationScrim.value }
-                        .background(Color.Black)
-                )
+                if (rotationScrim.value > 0.001f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = rotationScrim.value }
+                            .background(Color.Black)
+                    )
+                }
                 }
             }
         }

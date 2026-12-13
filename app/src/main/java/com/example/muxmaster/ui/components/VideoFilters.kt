@@ -148,6 +148,7 @@ private val fallbackHueMatrix = ColorMatrix()
 private val fallbackBcMatrix = ColorMatrix()
 private val fallbackHueArray = FloatArray(20)
 private val fallbackBcArray = FloatArray(20)
+private val fallbackPaint = Paint()
 
 internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilters) {
     val previous = lastAppliedFilters[tv]
@@ -196,10 +197,8 @@ internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilte
         runCatching { tv.setRenderEffect(null) }
     }
     val cm = buildFallbackColorMatrix(filters)
-    val paint = Paint().apply {
-        colorFilter = ColorMatrixColorFilter(cm)
-    }
-    runCatching { tv.setLayerPaint(paint) }
+    fallbackPaint.colorFilter = ColorMatrixColorFilter(cm)
+    runCatching { tv.setLayerPaint(fallbackPaint) }
 }
 
 private fun buildFallbackColorMatrix(filters: VideoFilters): ColorMatrix {

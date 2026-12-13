@@ -3,6 +3,7 @@ package com.example.muxmaster.viewmodel
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -1318,6 +1319,8 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
 
     private suspend fun runFfmpegAsync(args: Array<String>, durationMs: Long, onProgress: (Int) -> Unit): Int? =
         suspendCancellableCoroutine { cont ->
+            var lastPct = -1
+            var lastReportMs = 0L
             val session = FFmpegKit.executeWithArgumentsAsync(
                 args,
                 { completedSession -> val rc = completedSession.returnCode?.value; if (cont.isActive) cont.resume(rc) },
@@ -1325,7 +1328,12 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
             ) { stats ->
                 if (durationMs > 0) {
                     val pct = ((stats.time.toFloat() / durationMs) * 100f).toInt().coerceIn(0, 100)
-                    viewModelScope.launch { onProgress(pct) }
+                    val now = SystemClock.elapsedRealtime()
+                    if (pct != lastPct && (now - lastReportMs >= 120L || pct >= 100)) {
+                        lastPct = pct
+                        lastReportMs = now
+                        viewModelScope.launch { onProgress(pct) }
+                    }
                 }
             }
             cont.invokeOnCancellation { runCatching { session.cancel() } }

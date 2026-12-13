@@ -6,6 +6,7 @@ import androidx.media3.common.Format
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -13,6 +14,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * SÜRÜKLEME (SCRUBBING) SARMA MOTORU — "en son istek kazanır".
@@ -55,16 +57,19 @@ class ScrubSeeker(
      * boyunca sahneler kesintisiz görünür.
      */
     private var frameRendered = false
-    private var readySinceSeek = false
+    @Volatile private var readySinceSeek = false
+    @Volatile private var frameWaiter: CompletableDeferred<Unit>? = null
     private val listener = object : Player.Listener {
         override fun onRenderedFirstFrame() {
             renderedFrames.incrementAndGet()
+            frameWaiter?.complete(Unit)
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             // Ses dosyası / görüntüsüz durum: hazır olunca da beklemeyi bitir.
             if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
                 readySinceSeek = true
+                frameWaiter?.complete(Unit)
             }
         }
     }
@@ -79,6 +84,7 @@ class ScrubSeeker(
     private val renderedFrames = AtomicLong(0L)
     private val frameListener = VideoFrameMetadataListener { _: Long, _: Long, _: Format, _: android.media.MediaFormat? ->
         renderedFrames.incrementAndGet()
+        frameWaiter?.complete(Unit)
     }
     init {
         runCatching { player.addListener(listener) }
@@ -124,6 +130,7 @@ class ScrubSeeker(
     fun end(finalTargetMs: Long) {
         isScrubbing = false
         request(finalTargetMs)
+        frameWaiter?.complete(Unit)
     }
 
     /** Bekleyen (henüz uygulanmamış) isteği iptal eder: düğme ile sarmada kullanılır. */
@@ -136,6 +143,8 @@ class ScrubSeeker(
         released = true
         isScrubbing = false
         pendingMs = -1L
+        frameWaiter?.cancel()
+        frameWaiter = null
         pumpJob?.cancel()
         pumpJob = null
         runCatching { player.removeListener(listener) }
@@ -176,16 +185,31 @@ class ScrubSeeker(
             return
         }
         val hasVideo = runCatching { player.videoSize.width > 0 }.getOrDefault(true)
-        // Bu sarmanın karesi ekrana gelene kadar bekle. Bekleme sırasında yeni istek gelse
-        // bile yarıda KESİLMEZ (kesilirse hiçbir kare görünmez); yeni istek kare çizilir
-        // çizilmez uygulanır. Sürükleme bittiyse son hedefe hemen geçilir.
-        val deadline = System.currentTimeMillis() + settleTimeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            if (released) return
-            if (renderedFrames.get() != framesBefore) { frameRendered = true; break }
-            if (!hasVideo && readySinceSeek) break
-            if (!isScrubbing && pendingMs >= 0L) break
-            delay(4L)
+        // Olay güdümlü (event-driven) bekleme: 4 ms yoklama döngüsü yerine
+        // VideoFrameMetadataListener sinyaliyle 0 ms gecikmeyle uyanır.
+        if (renderedFrames.get() != framesBefore) {
+            frameRendered = true
+            return
+        }
+        if (!hasVideo && readySinceSeek) return
+        if (!isScrubbing && pendingMs >= 0L) return
+        val waiter = CompletableDeferred<Unit>()
+        frameWaiter = waiter
+        try {
+            if (renderedFrames.get() != framesBefore) {
+                frameRendered = true
+                return
+            }
+            if (!hasVideo && readySinceSeek) return
+            if (!isScrubbing && pendingMs >= 0L) return
+            withTimeoutOrNull(settleTimeoutMs) {
+                waiter.await()
+            }
+            if (renderedFrames.get() != framesBefore) {
+                frameRendered = true
+            }
+        } finally {
+            if (frameWaiter === waiter) frameWaiter = null
         }
     }
 }

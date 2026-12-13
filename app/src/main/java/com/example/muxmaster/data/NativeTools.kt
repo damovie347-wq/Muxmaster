@@ -110,7 +110,7 @@ object NativeTools {
                 }
             }
 
-            val output = StringBuilder()
+            val output = StringBuilder(4096)
             var lastProgress = -1
 
             val reader = BufferedReader(InputStreamReader(p.inputStream))
@@ -120,7 +120,10 @@ object NativeTools {
                     line = r.readLine()
                     if (line == null) break
                     val l = line
-                    output.append(l).append("\n")
+                    output.append(l).append('\n')
+                    if (output.length > 8192) {
+                        output.delete(0, output.length - 4000)
+                    }
                     if (onProgress != null) {
                         val m = PROGRESS_REGEX.find(l)
                         val pct = m?.groupValues?.get(1)?.toIntOrNull()

@@ -236,7 +236,17 @@ private fun formatClock(ms: Long): String {
     val m = safe / 60000
     val s = (safe % 60000) / 1000
     val msec = safe % 1000
-    return String.format(Locale.US, "%02d:%02d.%03d", m, s, msec)
+    return buildString(10) {
+        if (m < 10) append('0')
+        append(m).append(':')
+        if (s < 10) append('0')
+        append(s).append('.')
+        when {
+            msec < 10 -> append("00")
+            msec < 100 -> append('0')
+        }
+        append(msec)
+    }
 }
 
 internal fun Context.findActivity(): Activity? {
@@ -3984,8 +3994,13 @@ private fun formatShortTime(ms: Long): String {
     val h = totalSec / 3600L
     val m = (totalSec % 3600L) / 60L
     val s = totalSec % 60L
-    return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
-    else String.format(Locale.US, "%02d:%02d", m, s)
+    return buildString(8) {
+        if (h > 0) append(h).append(':')
+        if (m < 10) append('0')
+        append(m).append(':')
+        if (s < 10) append('0')
+        append(s)
+    }
 }
 
 @Stable

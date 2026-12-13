@@ -54,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -603,12 +604,11 @@ fun HomeScreen(
 @Composable
 private fun HomeBackdrop(modifier: Modifier = Modifier) {
     val pal = homePalette()
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-
-        drawRect(
-            brush = Brush.verticalGradient(
+    Box(
+        modifier = modifier.drawWithCache {
+            val w = size.width
+            val h = size.height
+            val bgBrush = Brush.verticalGradient(
                 colorStops = arrayOf(
                     0f to pal.bgTop,
                     0.28f to pal.bgMid,
@@ -618,59 +618,63 @@ private fun HomeBackdrop(modifier: Modifier = Modifier) {
                 startY = 0f,
                 endY = h
             )
-        )
-
-        // Sağ üstteki parıltı (AMOLED'de hiç çizilmez: piksel kapanır).
-        if (pal.glow.alpha > 0f) {
-            drawCircle(
-                brush = Brush.radialGradient(
+            val glowCenter = Offset(w * 0.9f, -h * 0.02f)
+            val glowRadius = w * 1.15f
+            val glowBrush = if (pal.glow.alpha > 0f) {
+                Brush.radialGradient(
                     colors = listOf(pal.glow, pal.glow.copy(alpha = 0f)),
-                    center = Offset(w * 0.9f, -h * 0.02f),
-                    radius = w * 1.15f
-                ),
-                radius = w * 1.15f,
-                center = Offset(w * 0.9f, -h * 0.02f)
-            )
-        }
+                    center = glowCenter,
+                    radius = glowRadius
+                )
+            } else null
 
-        // Işıklı dalga bantları (görseldeki üst dalga efekti).
-        fun band(centerY: Float, amplitude: Float, thickness: Float, alpha: Float, color: Color) {
-            val path = Path().apply {
-                moveTo(-w * 0.1f, centerY)
-                cubicTo(
-                    w * 0.18f, centerY - amplitude,
-                    w * 0.42f, centerY + amplitude * 0.55f,
-                    w * 0.62f, centerY - amplitude * 0.45f
-                )
-                cubicTo(
-                    w * 0.78f, centerY - amplitude * 1.15f,
-                    w * 0.9f, centerY + amplitude * 0.35f,
-                    w * 1.1f, centerY - amplitude * 0.35f
-                )
-            }
-            drawPath(
-                path = path,
-                brush = Brush.horizontalGradient(
+            data class CachedBand(val path: Path, val brush: Brush, val stroke: Stroke)
+            fun makeBand(centerY: Float, amplitude: Float, thickness: Float, alpha: Float, color: Color): CachedBand {
+                val path = Path().apply {
+                    moveTo(-w * 0.1f, centerY)
+                    cubicTo(
+                        w * 0.18f, centerY - amplitude,
+                        w * 0.42f, centerY + amplitude * 0.55f,
+                        w * 0.62f, centerY - amplitude * 0.45f
+                    )
+                    cubicTo(
+                        w * 0.78f, centerY - amplitude * 1.15f,
+                        w * 0.9f, centerY + amplitude * 0.35f,
+                        w * 1.1f, centerY - amplitude * 0.35f
+                    )
+                }
+                val brush = Brush.horizontalGradient(
                     listOf(
                         Color.Transparent,
                         color.copy(alpha = alpha),
                         color.copy(alpha = alpha * 0.85f),
                         Color.Transparent
                     )
-                ),
-                style = Stroke(width = thickness, cap = StrokeCap.Round)
-            )
-        }
+                )
+                return CachedBand(path, brush, Stroke(width = thickness, cap = StrokeCap.Round))
+            }
 
-        if (pal.bandAlpha > 0f) {
-            // Işık bantları temaya göre ölçeklenir (KOYU'da eski parlaklık korunur).
-            val f = pal.bandAlpha / 0.30f
-            band(h * 0.105f, h * 0.035f, 96.dp.toPx(), 0.05f * f, Color(0xFFC084FC))
-            band(h * 0.105f, h * 0.035f, 26.dp.toPx(), 0.22f * f, Color(0xFFC084FC))
-            band(h * 0.150f, h * 0.028f, 10.dp.toPx(), 0.16f * f, Color(0xFF818CF8))
-            band(h * 0.048f, h * 0.020f, 6.dp.toPx(), 0.10f * f, Color(0xFFA78BFA))
+            val bands = if (pal.bandAlpha > 0f) {
+                val f = pal.bandAlpha / 0.30f
+                listOf(
+                    makeBand(h * 0.105f, h * 0.035f, 96.dp.toPx(), 0.05f * f, Color(0xFFC084FC)),
+                    makeBand(h * 0.105f, h * 0.035f, 26.dp.toPx(), 0.22f * f, Color(0xFFC084FC)),
+                    makeBand(h * 0.150f, h * 0.028f, 10.dp.toPx(), 0.16f * f, Color(0xFF818CF8)),
+                    makeBand(h * 0.048f, h * 0.020f, 6.dp.toPx(), 0.10f * f, Color(0xFFA78BFA))
+                )
+            } else emptyList()
+
+            onDrawBehind {
+                drawRect(brush = bgBrush)
+                if (glowBrush != null) {
+                    drawCircle(brush = glowBrush, radius = glowRadius, center = glowCenter)
+                }
+                for (b in bands) {
+                    drawPath(path = b.path, brush = b.brush, style = b.stroke)
+                }
+            }
         }
-    }
+    )
 }
 
 /**
@@ -700,19 +704,22 @@ private fun FeatureCard(
             .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(24.dp))
             .clickable(onClick = onClick)
     ) {
-        Canvas(modifier = Modifier.matchParentSize()) {
-            val center = Offset(size.width / 2f, size.height * 0.34f)
-            val radius = size.minDimension * 0.72f
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(glow.copy(alpha = 0.40f), Color.Transparent),
-                    center = center,
-                    radius = radius
-                ),
-                radius = radius,
-                center = center
-            )
-        }
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .drawWithCache {
+                    val center = Offset(size.width / 2f, size.height * 0.34f)
+                    val radius = size.minDimension * 0.72f
+                    val glowBrush = Brush.radialGradient(
+                        colors = listOf(glow.copy(alpha = 0.40f), Color.Transparent),
+                        center = center,
+                        radius = radius
+                    )
+                    onDrawBehind {
+                        drawCircle(brush = glowBrush, radius = radius, center = center)
+                    }
+                }
+        )
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
@@ -861,9 +868,14 @@ private fun formatRecentDuration(ms: Long): String {
     val hours = totalSeconds / 3600
     val minutes = (totalSeconds % 3600) / 60
     val seconds = totalSeconds % 60
-    return if (hours > 0) {
-        String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
-    } else {
-        String.format(Locale.US, "%02d:%02d", minutes, seconds)
+    return buildString(8) {
+        if (hours > 0) {
+            if (hours < 10) append('0')
+            append(hours).append(':')
+        }
+        if (minutes < 10) append('0')
+        append(minutes).append(':')
+        if (seconds < 10) append('0')
+        append(seconds)
     }
 }

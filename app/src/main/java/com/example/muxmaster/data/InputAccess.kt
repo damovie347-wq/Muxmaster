@@ -42,6 +42,7 @@ object InputAccess {
     private val open = ConcurrentHashMap<String, ParcelFileDescriptor>()
     /** Kullanıcının asıl dosyaları: release() bunları ASLA silmez. */
     private val realPaths: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
+    private val PATH_MARKERS = arrayOf("/storage/", "/sdcard/", "/mnt/")
 
     fun hasStorageAccess(context: Context): Boolean =
         if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
@@ -114,7 +115,7 @@ object InputAccess {
         if (uri.scheme == "content") {
             queryData(context, uri)?.let { candidates += it }
             val decoded = Uri.decode(uri.toString())
-            for (marker in listOf("/storage/", "/sdcard/", "/mnt/")) {
+            for (marker in PATH_MARKERS) {
                 val i = decoded.indexOf(marker)
                 if (i >= 0) candidates += decoded.substring(i).substringBefore('?')
             }
@@ -351,6 +352,8 @@ object DriveStreamResolver {
         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 
     private val sessions = ConcurrentHashMap<String, CloudStreamSession>()
+    private val DRIVE_ID_PATH_REGEX = Regex("""/(?:file/)?d/([a-zA-Z0-9_-]{18,64})""")
+    private val DRIVE_ID_QUERY_REGEX = Regex("""[?&]id=([a-zA-Z0-9_-]{18,64})""")
 
     fun isGoogleDriveSafUri(uri: Uri): Boolean {
         if (uri.scheme != "content") return false
@@ -375,10 +378,10 @@ object DriveStreamResolver {
 
     fun extractDriveFileId(input: String): String? {
         val s = Uri.decode(input).trim()
-        Regex("""/(?:file/)?d/([a-zA-Z0-9_-]{18,64})""").find(s)?.groupValues?.getOrNull(1)?.let { id ->
+        DRIVE_ID_PATH_REGEX.find(s)?.groupValues?.getOrNull(1)?.let { id ->
             if (id.length >= 18) return id
         }
-        Regex("""[?&]id=([a-zA-Z0-9_-]{18,64})""").find(s)?.groupValues?.getOrNull(1)?.let { id ->
+        DRIVE_ID_QUERY_REGEX.find(s)?.groupValues?.getOrNull(1)?.let { id ->
             if (id.length >= 18) return id
         }
         return null

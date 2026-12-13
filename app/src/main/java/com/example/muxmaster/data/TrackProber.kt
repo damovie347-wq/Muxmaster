@@ -204,9 +204,11 @@ object TrackProber {
             for (line in out.lineSequence()) {
                 val trimmed = line.trim()
                 if (trimmed.isEmpty()) continue
-                val parts = trimmed.split(',')
-                val pts = parts.getOrNull(0)?.toDoubleOrNull()
-                val dur = parts.getOrNull(1)?.toDoubleOrNull() ?: 0.0
+                val comma = trimmed.indexOf(',')
+                val pts = (if (comma >= 0) trimmed.substring(0, comma) else trimmed).toDoubleOrNull()
+                val dur = if (comma >= 0 && comma + 1 < trimmed.length) {
+                    trimmed.substring(comma + 1).toDoubleOrNull() ?: 0.0
+                } else 0.0
                 if (dur > 0.0) totalDurSec += dur
                 if (pts != null && pts >= 0.0) {
                     val end = pts + dur
@@ -239,29 +241,23 @@ object TrackProber {
             "-select_streams", videoStreamIndex.toString(),
             "-read_intervals", String.format(Locale.US, "%.3f%%+%.3f", searchStart, windowLen),
             "-show_entries", "packet=pts_time,flags",
-            "-print_format", "json",
+            "-of", "csv=p=0",
             videoPath
         )
 
         val session = FFprobeKit.executeWithArguments(args)
-        val jsonOutput = session.output ?: return@withContext null
-
-        val root = try {
-            JSONObject(jsonOutput)
-        } catch (e: Exception) {
-            return@withContext null
-        }
-        val packets = root.optJSONArray("packets") ?: return@withContext null
+        val csvOutput = session.output ?: return@withContext null
 
         var best: Double? = null
-        for (i in 0 until packets.length()) {
-            val pkt = packets.getJSONObject(i)
-            val flags = pkt.optString("flags", "")
-            if (!flags.contains('K')) continue
-            val pts = pkt.optString("pts_time", "N/A").toDoubleOrNull() ?: continue
+        for (line in csvOutput.lineSequence()) {
+            val comma = line.indexOf(',')
+            if (comma <= 0 || comma + 1 >= line.length) continue
+            // flags genelde "K__" veya "K_D" biçimindedir; 'K' yoksa hızlıca atla
+            if (line.indexOf('K', startIndex = comma + 1) < 0) continue
+            val pts = line.substring(0, comma).trim().toDoubleOrNull() ?: continue
             if (pts < fromSec - 0.001) continue
             if (pts > endSec) continue
-            if (best == null || pts < best!!) best = pts
+            if (best == null || pts < best) best = pts
         }
         best
     }

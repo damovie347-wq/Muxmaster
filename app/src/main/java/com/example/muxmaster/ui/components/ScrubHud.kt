@@ -5,8 +5,6 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import java.util.Locale
-
 /**
  * SÜRÜKLEME (SCRUB) ZAMAN BALONCUĞU — KOMPAKT.
  *
@@ -22,22 +20,36 @@ import java.util.Locale
 internal fun scrubClock(ms: Long): String {
     val safe = ms.coerceAtLeast(0L)
     val h = safe / 3_600_000L
-    val m = (safe % 3_600_000L) / 60_000L
-    val s = (safe % 60_000L) / 1000L
-    val cs = (safe % 1000L) / 10L
-    return if (h > 0L) String.format(Locale.US, "%d:%02d:%02d.%02d", h, m, s, cs)
-    else String.format(Locale.US, "%02d:%02d.%02d", m, s, cs)
+    val m = ((safe % 3_600_000L) / 60_000L).toInt()
+    val s = ((safe % 60_000L) / 1000L).toInt()
+    val cs = ((safe % 1000L) / 10L).toInt()
+    val sb = StringBuilder(12)
+    if (h > 0L) {
+        sb.append(h).append(':')
+    }
+    if (m < 10) sb.append('0')
+    sb.append(m).append(':')
+    if (s < 10) sb.append('0')
+    sb.append(s).append('.')
+    if (cs < 10) sb.append('0')
+    sb.append(cs)
+    return sb.toString()
 }
 
-/** Kaydırma baloncuğunun yazı tipi (tek yerde tanımlı; iki çubuk da bunu kullanır). */
-private fun scrubTextPaint(sizePx: Float): android.graphics.Paint =
-    android.graphics.Paint().apply {
-        isAntiAlias = true
-        color = android.graphics.Color.WHITE
-        textSize = sizePx
-        typeface = android.graphics.Typeface.MONOSPACE
-        isFakeBoldText = true
+private val cachedScrubPaint = android.graphics.Paint().apply {
+    isAntiAlias = true
+    color = android.graphics.Color.WHITE
+    typeface = android.graphics.Typeface.MONOSPACE
+    isFakeBoldText = true
+}
+
+/** Kaydırma baloncuğunun yazı tipi (tek yerde önbellekli; sıfır tahsisat). */
+private fun scrubTextPaint(sizePx: Float): android.graphics.Paint {
+    if (cachedScrubPaint.textSize != sizePx) {
+        cachedScrubPaint.textSize = sizePx
     }
+    return cachedScrubPaint
+}
 
 /**
  * [centerX] noktasının üstüne küçük zaman baloncuğu çizer.
