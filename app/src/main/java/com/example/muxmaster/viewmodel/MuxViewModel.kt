@@ -48,10 +48,6 @@ private sealed class TrackPlan {
 
 class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
 
-    companion object {
-        private val ENCODER_REGEX = Regex("^\\s*[VASDT.]{6}\\s+(\\S+)")
-    }
-
     private val prefs = AppPreferences(app)
 
     var videoFile by mutableStateOf<VideoFile?>(null)
@@ -1306,6 +1302,7 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        private val ENCODER_REGEX = Regex("^\\s*[VASDT.]{6}\\s+(\\S+)")
         private val VIDEO_EXTS = setOf(
             "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "mts", "flv",
             "wmv", "3gp", "mpg", "mpeg", "vob", "ogv", "divx", "asf", "rmvb"
