@@ -173,7 +173,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Yüklenme halkası (LoadingRing) ve oynatıcı slider'ı için turkuaz vurgu rengi. */
 internal val PlayerTurquoise = Color(0xFF66C2B4)
@@ -2996,7 +2998,57 @@ internal fun VideoSurface(
                 translationY = panYProvider().coerceIn(-maxPy, maxPy)
             }
 
-        if (allowSurfaceView) {
+        var activeIsSurface by remember(player) { mutableStateOf(allowSurfaceView) }
+        var handoffToTexture by remember(player) { mutableStateOf(false) }
+        var handoffToSurface by remember(player) { mutableStateOf(false) }
+        var textureReady by remember(player) { mutableStateOf(!allowSurfaceView) }
+        var frameSignal by remember(player) { mutableStateOf<CompletableDeferred<Unit>?>(null) }
+
+        DisposableEffect(player) {
+            val l = object : Player.Listener {
+                override fun onRenderedFirstFrame() {
+                    frameSignal?.complete(Unit)
+                }
+            }
+            player.addListener(l)
+            onDispose { player.removeListener(l) }
+        }
+
+        LaunchedEffect(allowSurfaceView, player) {
+            if (!allowSurfaceView && activeIsSurface) {
+                val sig = CompletableDeferred<Unit>()
+                frameSignal = sig
+                textureReady = false
+                handoffToSurface = false
+                handoffToTexture = true
+                activeIsSurface = false
+                withTimeoutOrNull(140L) { sig.await() }
+                textureReady = true
+                delay(16L)
+                handoffToTexture = false
+                if (frameSignal === sig) frameSignal = null
+            } else if (allowSurfaceView && !activeIsSurface) {
+                val sig = CompletableDeferred<Unit>()
+                frameSignal = sig
+                handoffToTexture = false
+                textureReady = true
+                handoffToSurface = true
+                activeIsSurface = true
+                withTimeoutOrNull(100L) { sig.await() }
+                handoffToSurface = false
+                if (frameSignal === sig) frameSignal = null
+            } else {
+                handoffToTexture = false
+                handoffToSurface = false
+                textureReady = !allowSurfaceView
+                activeIsSurface = allowSurfaceView
+            }
+        }
+
+        val showSurface = activeIsSurface || handoffToTexture
+        val showTexture = !activeIsSurface || handoffToSurface
+
+        if (showSurface) {
             // VPU -> Hardware Composer doğrudan yolu (SurfaceView):
             // HDR10, HLG ve Dolby Vision renk uzayları/meta verileri bozulmadan ekrana gider,
             // kareler GPU/CPU belleğine kopyalanmaz ve Xiaomi/OEM ForceDark müdahalesi kapatılır.
@@ -3024,13 +3076,15 @@ internal fun VideoSurface(
                     modifier = transformModifier
                 )
             }
-        } else {
+        }
+        if (showTexture) {
             key("gpu_video_texture") {
                 AndroidView(
                     factory = { ctx ->
                         TextureView(ctx).also { tv ->
                             if (Build.VERSION.SDK_INT >= 29) tv.isForceDarkAllowed = false
-                            tv.isOpaque = true
+                            tv.isOpaque = textureReady
+                            tv.alpha = if (textureReady) 1f else 0f
                             tv.tag = player
                             player.setVideoTextureView(tv)
                             applyVideoFiltersToTextureView(tv, filters)
@@ -3041,6 +3095,9 @@ internal fun VideoSurface(
                             tv.tag = player
                             player.setVideoTextureView(tv)
                         }
+                        if (tv.isOpaque != textureReady) tv.isOpaque = textureReady
+                        val targetAlpha = if (textureReady) 1f else 0f
+                        if (tv.alpha != targetAlpha) tv.alpha = targetAlpha
                         applyVideoFiltersToTextureView(tv, filters)
                     },
                     onRelease = { tv ->
@@ -4627,6 +4684,17 @@ fun StreamPlayerScreen(
         }
     }
 
+    val anyHdrActive = holders.values.any { it.isHdrContent }
+    LaunchedEffect(anyHdrActive) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            context.findActivity()?.window?.colorMode = if (anyHdrActive) {
+                ActivityInfo.COLOR_MODE_HDR
+            } else {
+                ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+            }
+        }
+    }
+
     val anyPlaying = holders.values.any { it.isPlaying }
     val allMuted = holders.values.isNotEmpty() && holders.values.all { it.muted }
 
@@ -5046,7 +5114,7 @@ private fun SingleOrFocusedPlayerContent(
                 zoomProvider = { holder.zoom },
                 panXProvider = { holder.panX },
                 panYProvider = { holder.panY },
-                allowSurfaceView = holder.filters.isDefault,
+                allowSurfaceView = holder.filters.isDefault && !showFiltersPanel,
                 filters = holder.filters,
                 onBaseMetrics = { bw, bh, cw, ch ->
                     holder.updateBaseMetrics(bw, bh, cw, ch)

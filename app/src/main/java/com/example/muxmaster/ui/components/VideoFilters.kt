@@ -110,7 +110,9 @@ private const val AGSL_FILTER_SHADER = """
 
     half4 main(float2 coord) {
         half4 c = contents.eval(coord);
-        float3 rgb = clamp(float3(c.rgb), 0.0, 1.0);
+        // HDR dinamik aralığı (>1.0 scRGB/extended-sRGB tepe parlaklıkları) kesilmez;
+        // yalnızca negatif değerler sıfırlanır.
+        float3 rgb = max(float3(c.rgb), float3(0.0));
 
         // 1) Gama (orta ton eğrisi)
         if (abs(uGammaInv - 1.0) > 0.001) {
@@ -132,7 +134,7 @@ private const val AGSL_FILTER_SHADER = """
             rgb = rgb * cosA + cross(k, rgb) * sinA + k * dot(k, rgb) * (1.0 - cosA);
         }
 
-        return half4(half3(clamp(rgb, 0.0, 1.0)), c.a);
+        return half4(half3(max(rgb, float3(0.0))), c.a);
     }
 """
 
@@ -170,7 +172,7 @@ internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilte
                 ?: RuntimeShader(AGSL_FILTER_SHADER).also { cachedRuntimeShader = it }
             val brightness = (filters.brightness / 100f) * 0.45f
             val contrast = (1f + filters.contrast / 100f * 0.8f).coerceIn(0.2f, 1.8f)
-            val saturation = (1f + filters.saturation / 100f).coerceIn(0f, 2f)
+            val saturation = if (filters.saturation >= 0) (1f + (filters.saturation / 100f) * 1.25f).coerceIn(1f, 2.25f) else (1f + filters.saturation / 100f).coerceIn(0f, 1f)
             val gammaInv = 2.0.pow(-filters.gamma / 100.0).toFloat().coerceIn(0.35f, 2.8f)
             val hueRad = Math.toRadians(filters.hue * 1.8).toFloat()
 
