@@ -4153,6 +4153,7 @@ internal class SlotPlayerHolder(
     private var retriedOnceOnError: Boolean = false
     private var youtubeReResolvedOnError: Boolean = false
     private var youtubeFallbackCount: Int = 0
+    private var youtubeTriedDirectHttp: Boolean = false
 
     /**
      * Videonun GERÇEK kare zamanlaması (konteynerdeki Format.frameRate'ten okunur).
@@ -4256,6 +4257,7 @@ internal class SlotPlayerHolder(
             retriedOnceOnError = false
             youtubeReResolvedOnError = false
             youtubeFallbackCount = 0
+        youtubeTriedDirectHttp = false
             if (loadStartedAt > 0L) {
                 PlayerPerf.log("İLK KARE " + (android.os.SystemClock.elapsedRealtime() - loadStartedAt) + " ms")
             }
@@ -4347,6 +4349,19 @@ internal class SlotPlayerHolder(
                         selectedQualityLabel = fallback.label
                         selectedQualityShort = fallback.shortLabel
                         val ms = buildYouTubeMediaSource(fallback)
+                        if (resumePos > 0L) player.setMediaSource(ms, resumePos) else player.setMediaSource(ms)
+                        player.prepare()
+                        player.play()
+                        return
+                    }
+                }
+                if (!isDecoderErr && !youtubeTriedDirectHttp) {
+                    val cur = youtubeQualities.firstOrNull { it.label == selectedQualityLabel }
+                    if (cur != null && !cur.isHls) {
+                        youtubeTriedDirectHttp = true
+                        errorText = null
+                        buffering = true
+                        val ms = buildYouTubeMediaSource(cur, forceDirectHttp = true)
                         if (resumePos > 0L) player.setMediaSource(ms, resumePos) else player.setMediaSource(ms)
                         player.prepare()
                         player.play()
@@ -4472,6 +4487,7 @@ internal class SlotPlayerHolder(
         retriedOnceOnError = false
         youtubeReResolvedOnError = false
         youtubeFallbackCount = 0
+        youtubeTriedDirectHttp = false
         loadStartedAt = android.os.SystemClock.elapsedRealtime()
 
         resetZoom()
@@ -4616,14 +4632,13 @@ internal class SlotPlayerHolder(
         streamUrl: String,
         bandwidthMeter: DefaultBandwidthMeter
     ): DefaultHttpDataSource.Factory {
-        val isVr = YouTubeResolver.isAndroidVrStreamUrl(streamUrl)
         val factory = DefaultHttpDataSource.Factory()
-            .setUserAgent(if (isVr) YouTubeResolver.ANDROID_VR_UA else YouTubeResolver.USER_AGENT)
+            .setUserAgent(YouTubeResolver.userAgentForStreamUrl(streamUrl))
             .setTransferListener(bandwidthMeter)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(10_000)
             .setReadTimeoutMs(15_000)
-        if (!isVr) {
+        if (YouTubeResolver.needsYoutubeReferer(streamUrl)) {
             factory.setDefaultRequestProperties(
                 mapOf(
                     "Referer" to "https://www.youtube.com/",
@@ -4634,7 +4649,10 @@ internal class SlotPlayerHolder(
         return factory
     }
 
-    private fun buildYouTubeMediaSource(q: YouTubeQuality): MediaSource {
+    private fun buildYouTubeMediaSource(
+        q: YouTubeQuality,
+        forceDirectHttp: Boolean = false
+    ): MediaSource {
         val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext)
         val videoHttpFactory = createYouTubeHttpFactory(q.videoUrl, bandwidthMeter)
         val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(4) {
@@ -4656,7 +4674,7 @@ internal class SlotPlayerHolder(
         val extractors = DefaultExtractorsFactory()
             .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
         val videoDataSourceFactory: androidx.media3.datasource.DataSource.Factory =
-            if (YouTubeResolver.isAndroidVrStreamUrl(q.videoUrl)) {
+            if (forceDirectHttp || YouTubeResolver.isMobileClientStreamUrl(q.videoUrl)) {
                 videoHttpFactory
             } else {
                 YouTubeChunkedDataSource.Factory(
@@ -4676,7 +4694,7 @@ internal class SlotPlayerHolder(
         } else {
             val audioHttpFactory = createYouTubeHttpFactory(audioUrl, bandwidthMeter)
             val audioDataSourceFactory: androidx.media3.datasource.DataSource.Factory =
-                if (YouTubeResolver.isAndroidVrStreamUrl(audioUrl)) {
+                if (forceDirectHttp || YouTubeResolver.isMobileClientStreamUrl(audioUrl)) {
                     audioHttpFactory
                 } else {
                     YouTubeChunkedDataSource.Factory(
@@ -4701,6 +4719,7 @@ internal class SlotPlayerHolder(
         errorText = null
         youtubeReResolvedOnError = false
         youtubeFallbackCount = 0
+        youtubeTriedDirectHttp = false
         retriedOnceOnError = false
         val ms = buildYouTubeMediaSource(q)
         if (resumePos > 0L) {
@@ -4737,6 +4756,7 @@ internal class SlotPlayerHolder(
         buffering = true
         youtubeReResolvedOnError = false
         youtubeFallbackCount = 0
+        youtubeTriedDirectHttp = false
         retriedOnceOnError = false
         if ((isYouTube && hadError) || (player.mediaItemCount == 0 && player.playbackState == Player.STATE_IDLE)) {
             // Hata sonrası veya oturum açılamadıysa bağlantıyı tazeleyerek baştan yükle

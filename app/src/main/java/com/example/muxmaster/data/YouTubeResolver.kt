@@ -102,8 +102,31 @@ object YouTubeResolver {
     const val ANDROID_VR_UA =
         "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
 
+    const val IOS_UA =
+        "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X)"
+
+    const val ANDROID_UA =
+        "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip"
+
     fun isAndroidVrStreamUrl(url: String?): Boolean =
         url != null && url.contains("c=ANDROID_VR", ignoreCase = true)
+
+    fun isMobileClientStreamUrl(url: String?): Boolean {
+        if (url == null) return false
+        return url.contains("c=ANDROID_VR", ignoreCase = true) ||
+            url.contains("c=IOS", ignoreCase = true) ||
+            url.contains("c=ANDROID", ignoreCase = true)
+    }
+
+    fun userAgentForStreamUrl(url: String?): String = when {
+        url == null -> USER_AGENT
+        url.contains("c=ANDROID_VR", ignoreCase = true) -> ANDROID_VR_UA
+        url.contains("c=IOS", ignoreCase = true) -> IOS_UA
+        url.contains("c=ANDROID", ignoreCase = true) -> ANDROID_UA
+        else -> USER_AGENT
+    }
+
+    fun needsYoutubeReferer(url: String?): Boolean = !isMobileClientStreamUrl(url)
 
     private val HOST_REGEX = Regex(
         """^(?:https?://)?(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/""",
