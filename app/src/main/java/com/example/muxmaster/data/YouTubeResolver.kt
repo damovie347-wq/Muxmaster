@@ -113,7 +113,14 @@ object YouTubeResolver {
 
     private val RES_HEIGHT_REGEX = Regex("""(\d{3,4})p""")
     private val CODEC_PARAM_REGEX = Regex("codecs=\"([^\"]+)\"")
+    private val VISITOR_DATA_REGEX = Regex("\"visitorData\"\\s*:\\s*\"([^\"]+)\"")
     private val hwSupportCache = ConcurrentHashMap<String, Boolean>()
+
+    @Volatile
+    private var cachedVisitorData: String? = null
+
+    @Volatile
+    private var cachedVisitorAtMs: Long = 0L
 
     fun isYouTubeUrl(raw: String): Boolean = HOST_REGEX.containsMatchIn(raw.trim())
 
@@ -171,7 +178,7 @@ object YouTubeResolver {
         }
 
         val info = runCatching { StreamInfo.getInfo(ServiceList.YouTube, normalized) }.getOrNull()
-        val vr = runCatching { vrFuture?.get(10, TimeUnit.SECONDS) }.getOrNull()
+        val vr = runCatching { vrFuture?.get(15, TimeUnit.SECONDS) }.getOrNull()
 
         if (info == null && (vr == null || vr.formats.isEmpty())) {
             throw IllegalStateException("YouTube akış bilgisi alınamadı.")
@@ -410,7 +417,71 @@ object YouTubeResolver {
         return YouTubeStreamResult(title = title, qualities = list, hlsUrl = hls)
     }
 
-    private fun fetchAndroidVrFormats(videoId: String): VrResult? {
+    private fun getOrFetchVisitorData(forceRefresh: Boolean = false): String? {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            val cached = cachedVisitorData
+            if (!cached.isNullOrBlank() && now - cachedVisitorAtMs < 3_600_000L) {
+                return cached
+            }
+        }
+        // 1) Innertube /visitor_id uç noktası
+        val fromEndpoint = runCatching {
+            val u = URL("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+            val c = (u.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 6_000
+                readTimeout = 8_000
+                useCaches = false
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("User-Agent", ANDROID_VR_UA)
+                setRequestProperty("X-YouTube-Client-Name", "28")
+                setRequestProperty("X-YouTube-Client-Version", "1.65.10")
+                setRequestProperty("Connection", "close")
+            }
+            try {
+                val payload = """{"context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.65.10","deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L","hl":"en","gl":"US"}}}"""
+                c.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                if (c.responseCode in 200..299) {
+                    val txt = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    JSONObject(txt).optJSONObject("responseContext")?.optString("visitorData")?.takeIf { it.isNotBlank() }
+                } else null
+            } finally {
+                c.disconnect()
+            }
+        }.getOrNull()
+
+        // 2) Yedek: sw.js_data üzerinden visitorData çıkar
+        val resolved = fromEndpoint ?: runCatching {
+            val u = URL("https://www.youtube.com/sw.js_data")
+            val c = (u.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6_000
+                readTimeout = 8_000
+                useCaches = false
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Connection", "close")
+            }
+            try {
+                if (c.responseCode in 200..299) {
+                    val txt = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    VISITOR_DATA_REGEX.find(txt)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+                } else null
+            } finally {
+                c.disconnect()
+            }
+        }.getOrNull()
+
+        if (!resolved.isNullOrBlank()) {
+            cachedVisitorData = resolved
+            cachedVisitorAtMs = now
+        }
+        return resolved
+    }
+
+    private fun fetchAndroidVrFormats(videoId: String, forceRefreshVisitor: Boolean = false): VrResult? {
+        val visitorData = getOrFetchVisitorData(forceRefreshVisitor)
         val url = URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -422,16 +493,24 @@ object YouTubeResolver {
             setRequestProperty("User-Agent", ANDROID_VR_UA)
             setRequestProperty("X-YouTube-Client-Name", "28")
             setRequestProperty("X-YouTube-Client-Version", "1.65.10")
+            if (!visitorData.isNullOrBlank()) {
+                setRequestProperty("X-Goog-Visitor-Id", visitorData)
+            }
             setRequestProperty("Connection", "close")
         }
-        val body = """{"context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.65.10","deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L","hl":"en","gl":"US"}},"videoId":"$videoId","contentCheckOk":true,"racyCheckOk":true}"""
+        val visitorField = if (!visitorData.isNullOrBlank()) ",\"visitorData\":" + JSONObject.quote(visitorData) else ""
+        val body = """{"context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.65.10","deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L","hl":"en","gl":"US"$visitorField}},"videoId":"$videoId","contentCheckOk":true,"racyCheckOk":true}"""
         return try {
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode !in 200..299) return null
             val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val json = JSONObject(raw)
             val title = json.optJSONObject("videoDetails")?.optString("title")
-            val streamingData = json.optJSONObject("streamingData") ?: return VrResult(title, emptyList())
+            val streamingData = json.optJSONObject("streamingData")
+            if (streamingData == null) {
+                if (!forceRefreshVisitor) return fetchAndroidVrFormats(videoId, forceRefreshVisitor = true)
+                return VrResult(title, emptyList())
+            }
             val adaptive = streamingData.optJSONArray("adaptiveFormats") ?: return VrResult(title, emptyList())
             val list = ArrayList<VrRawFormat>(adaptive.length())
             for (i in 0 until adaptive.length()) {
