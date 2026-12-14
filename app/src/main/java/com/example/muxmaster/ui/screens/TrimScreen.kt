@@ -2604,7 +2604,7 @@ private fun TrimPlayer(
             scrubSampleMs = SCRUB_SAMPLE_MS,
             trailing = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    TrackMenuButtons(player, tracks, TextPrimary, sourceUri = video.uri, sourceTitle = video.name)
+                    TrackMenuButtons(player, tracks, TextPrimary, sourceUri = video.uri, sourceTitle = video.displayName)
                     if (!video.isAudioOnly) {
                         CutMarkButton(
                             active = markStartMs >= 0L,
