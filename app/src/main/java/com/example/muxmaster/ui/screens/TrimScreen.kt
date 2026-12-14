@@ -1494,6 +1494,7 @@ internal data class TrackDownloadState(
     val title: String,
     val progressPct: Float? = null,
     val downloadedBytes: Long = 0L,
+    val networkBytes: Long = 0L,
     val speedBytesPerSec: Long = 0L,
     val etaSeconds: Long? = null,
     val isFinished: Boolean = false,
@@ -1604,7 +1605,7 @@ internal object TrackDownloadManager {
                             val dropFlag = if (isSubtitle) "-an" else "-sn"
                             val args = mutableListOf("-nostdin", "-y")
                             if (proxy != null) {
-                                args += listOf("-seekable", "1", "-reconnect", "1")
+                                args += listOf("-seekable", "1", "-multiple_requests", "1", "-rw_timeout", "15000000", "-reconnect", "1")
                             }
                             args += listOf(
                                 "-discard:v", "all",
@@ -1692,6 +1693,9 @@ internal object TrackDownloadManager {
                 val total = conn.contentLengthLong
                 var readTotal = 0L
                 var lastUi = 0L
+                var winStart = startedAt
+                var winBytes = 0L
+                var curSpeed = 0L
                 conn.inputStream.use { input ->
                     outFile.outputStream().use { output ->
                         val buf = ByteArray(128 * 1024)
@@ -1703,11 +1707,19 @@ internal object TrackDownloadManager {
                             val now = System.currentTimeMillis()
                             if (now - lastUi >= 250L) {
                                 lastUi = now
+                                val winMs = now - winStart
+                                if (winMs >= 1_500L || curSpeed == 0L) {
+                                    val delta = (readTotal - winBytes).coerceAtLeast(0L)
+                                    curSpeed = ((delta * 1000.0) / winMs.coerceAtLeast(250L)).toLong()
+                                    if (winMs >= 2_000L) {
+                                        winStart = now
+                                        winBytes = readTotal
+                                    }
+                                }
+                                val speed = curSpeed
                                 val pct = if (total > 0L) ((readTotal * 100f) / total.toFloat()).coerceIn(0f, 99.9f) else null
-                                val elapsedSec = ((now - startedAt) / 1000.0).coerceAtLeast(0.5)
-                                val speed = (readTotal / elapsedSec).toLong()
-                                val eta = if (pct != null && pct > 1f) {
-                                    ((elapsedSec * (100f - pct)) / pct).toLong().coerceAtLeast(1L)
+                                val eta = if (total > 0L && speed > 0L) {
+                                    ((total - readTotal).coerceAtLeast(0L) / speed).coerceAtLeast(1L)
                                 } else null
                                 updateItem(id) {
                                     it.copy(
@@ -1737,6 +1749,9 @@ internal object TrackDownloadManager {
         cancelFlag: java.util.concurrent.atomic.AtomicBoolean,
         proxy: LoopbackStreamProxy? = null
     ) = kotlinx.coroutines.suspendCancellableCoroutine<Unit> { cont ->
+        var winStart = startedAt
+        var winBytes = 0L
+        var curSpeed = 0L
         val session = FFmpegKit.executeWithArgumentsAsync(
             args,
             { s ->
@@ -1763,7 +1778,17 @@ internal object TrackDownloadManager {
                 } else null
                 val elapsedSec = ((now - startedAt) / 1000.0).coerceAtLeast(0.5)
                 val netBytes = proxy?.networkBytesDownloaded?.get() ?: 0L
-                val speed = ((if (netBytes > stats.size) netBytes else stats.size) / elapsedSec).toLong()
+                val totalTransferred = if (netBytes > stats.size) netBytes else stats.size
+                val winMs = now - winStart
+                if (winMs >= 1_500L || curSpeed == 0L) {
+                    val delta = (totalTransferred - winBytes).coerceAtLeast(0L)
+                    curSpeed = ((delta * 1000.0) / winMs.coerceAtLeast(250L)).toLong()
+                    if (winMs >= 2_000L) {
+                        winStart = now
+                        winBytes = totalTransferred
+                    }
+                }
+                val speed = curSpeed
                 val eta = if (pct != null && pct > 1f) {
                     ((elapsedSec * (100f - pct)) / pct).toLong().coerceAtLeast(1L)
                 } else null
@@ -1771,6 +1796,7 @@ internal object TrackDownloadManager {
                     it.copy(
                         progressPct = pct,
                         downloadedBytes = stats.size,
+                        networkBytes = netBytes,
                         speedBytesPerSec = speed,
                         etaSeconds = eta
                     )
@@ -1900,6 +1926,10 @@ internal fun TrackDownloadBanner(modifier: Modifier = Modifier) {
                                 if (st.downloadedBytes > 0L) {
                                     val mb = st.downloadedBytes / (1024f * 1024f)
                                     append(if (mb >= 1f) String.format(Locale.US, " • %.1f MB", mb) else " • ${st.downloadedBytes / 1024} KB")
+                                }
+                                if (st.networkBytes > st.downloadedBytes && st.networkBytes > 0L) {
+                                    val netMb = st.networkBytes / (1024f * 1024f)
+                                    append(String.format(Locale.US, " (%.0f MB ağ)", netMb))
                                 }
                                 if (st.speedBytesPerSec > 0L) {
                                     val spMb = st.speedBytesPerSec / (1024f * 1024f)

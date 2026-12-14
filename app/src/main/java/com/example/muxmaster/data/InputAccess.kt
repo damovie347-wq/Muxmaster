@@ -972,7 +972,7 @@ internal class LoopbackStreamProxy private constructor(
 
     init {
         System.setProperty("http.keepAlive", "true")
-        System.setProperty("http.maxConnections", "32")
+        System.setProperty("http.maxConnections", "16")
         Thread({
             while (!closed) {
                 val sock = try {
@@ -994,74 +994,81 @@ internal class LoopbackStreamProxy private constructor(
     private fun handleClient(sock: java.net.Socket) {
         try {
             sock.soTimeout = 30_000
+            sock.tcpNoDelay = true
             runCatching { sock.sendBufferSize = 1 shl 20 }
             val input = sock.getInputStream().bufferedReader(Charsets.US_ASCII)
-            val requestLine = input.readLine() ?: return
-            val parts = requestLine.split(' ')
-            val method = parts.getOrNull(0)?.uppercase() ?: "GET"
-            var rangeHeader: String? = null
-            while (true) {
-                val line = input.readLine() ?: break
-                if (line.isEmpty()) break
-                if (line.startsWith("Range:", ignoreCase = true)) {
-                    rangeHeader = line.substringAfter(':').trim()
-                }
-            }
+            val out = sock.getOutputStream()
+            val buf = ByteArray(512 * 1024)
 
-            val total = totalLength
-            var start = 0L
-            var end = if (total > 0L) total - 1L else -1L
-            var isPartial = false
-            if (rangeHeader != null && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
-                val spec = rangeHeader.substring(6).trim()
-                val dash = spec.indexOf('-')
-                if (dash >= 0) {
-                    val sPart = spec.substring(0, dash).trim()
-                    val ePart = spec.substring(dash + 1).trim()
-                    val parsedStart = sPart.toLongOrNull()
-                    if (parsedStart != null) {
-                        start = parsedStart
-                        if (ePart.isNotEmpty()) {
-                            ePart.toLongOrNull()?.let { end = if (total > 0L) min(it, total - 1L) else it }
-                        }
-                        isPartial = true
+            while (!closed) {
+                val requestLine = input.readLine() ?: break
+                if (requestLine.isBlank()) continue
+                val parts = requestLine.split(' ')
+                val method = parts.getOrNull(0)?.uppercase() ?: "GET"
+                var rangeHeader: String? = null
+                var clientWantsClose = false
+                while (true) {
+                    val line = input.readLine() ?: break
+                    if (line.isEmpty()) break
+                    if (line.startsWith("Range:", ignoreCase = true)) {
+                        rangeHeader = line.substringAfter(':').trim()
+                    } else if (line.startsWith("Connection:", ignoreCase = true)) {
+                        if (line.contains("close", ignoreCase = true)) clientWantsClose = true
                     }
                 }
-            }
 
-            val out = sock.getOutputStream()
-            val header = buildString {
-                if (isPartial && total > 0L) {
-                    val contentLen = (end - start + 1L).coerceAtLeast(0L)
-                    append("HTTP/1.1 206 Partial Content\r\n")
-                    append("Content-Range: bytes $start-$end/$total\r\n")
-                    append("Content-Length: $contentLen\r\n")
-                } else {
-                    append("HTTP/1.1 200 OK\r\n")
-                    if (total > 0L) append("Content-Length: $total\r\n")
+                val total = totalLength
+                var start = 0L
+                var end = if (total > 0L) total - 1L else -1L
+                var isPartial = false
+                if (rangeHeader != null && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+                    val spec = rangeHeader.substring(6).trim()
+                    val dash = spec.indexOf('-')
+                    if (dash >= 0) {
+                        val sPart = spec.substring(0, dash).trim()
+                        val ePart = spec.substring(dash + 1).trim()
+                        val parsedStart = sPart.toLongOrNull()
+                        if (parsedStart != null) {
+                            start = parsedStart
+                            if (ePart.isNotEmpty()) {
+                                ePart.toLongOrNull()?.let { end = if (total > 0L) min(it, total - 1L) else it }
+                            }
+                            isPartial = true
+                        }
+                    }
                 }
-                append("Accept-Ranges: bytes\r\n")
-                append("Content-Type: application/octet-stream\r\n")
-                append("Connection: close\r\n\r\n")
-            }
-            out.write(header.toByteArray(Charsets.US_ASCII))
-            if (method == "HEAD") {
-                out.flush()
-                return
-            }
 
-            val buf = ByteArray(1 shl 20)
-            var pos = start
-            var remaining = if (total > 0L) (end - start + 1L).coerceAtLeast(0L) else Long.MAX_VALUE
-            while (!closed && remaining > 0L) {
-                val want = min(buf.size.toLong(), remaining).toInt()
-                val n = readAtFn(pos, buf, 0, want)
-                if (n <= 0) break
-                out.write(buf, 0, n)
-                pos += n
-                if (remaining != Long.MAX_VALUE) remaining -= n
+                val contentLen = if (total > 0L) (end - start + 1L).coerceAtLeast(0L) else -1L
+                val canKeepAlive = !clientWantsClose && contentLen >= 0L
+                val header = buildString {
+                    if (isPartial && total > 0L) {
+                        append("HTTP/1.1 206 Partial Content\r\n")
+                        append("Content-Range: bytes $start-$end/$total\r\n")
+                        append("Content-Length: $contentLen\r\n")
+                    } else {
+                        append("HTTP/1.1 200 OK\r\n")
+                        if (total > 0L) append("Content-Length: $total\r\n")
+                    }
+                    append("Accept-Ranges: bytes\r\n")
+                    append("Content-Type: application/octet-stream\r\n")
+                    append(if (canKeepAlive) "Connection: keep-alive\r\n\r\n" else "Connection: close\r\n\r\n")
+                }
+                out.write(header.toByteArray(Charsets.US_ASCII))
+                if (method != "HEAD") {
+                    var pos = start
+                    var remaining = if (contentLen >= 0L) contentLen else Long.MAX_VALUE
+                    while (!closed && remaining > 0L) {
+                        val want = min(buf.size.toLong(), remaining).toInt()
+                        val n = readAtFn(pos, buf, 0, want)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        pos += n
+                        if (remaining != Long.MAX_VALUE) remaining -= n
+                    }
+                }
+                out.flush()
+                if (!canKeepAlive) break
             }
-            out.flush()
         } catch (_: Throwable) {
             // İstemci bağlantıyı kapattı veya seek yaptı
         } finally {
@@ -1090,6 +1097,7 @@ internal class LoopbackStreamProxy private constructor(
                     readTimeout = 20_000
                     instanceFollowRedirects = false
                     setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("Accept", "*/*")
                     setRequestProperty("Connection", "keep-alive")
                     if (rangeHeader != null) setRequestProperty("Range", rangeHeader)
                     if (sendYoutubeReferer) {
@@ -1112,10 +1120,15 @@ internal class LoopbackStreamProxy private constructor(
 
         fun forSafUri(context: Context, uri: Uri): LoopbackStreamProxy? {
             return runCatching {
-                val session = DriveStreamResolver.session(context, uri)
+                // Oynatıcı oturumundan BAĞIMSIZ yeni bir CloudStreamSession aç:
+                // oynatıcı seek yaptığında indirme önbelleği bozulmaz ve kendi read-ahead havuzunu kullanır.
+                val session = CloudStreamSession(context.applicationContext, uri)
                 session.ensureOpen()
                 val total = session.totalLength
-                if (total <= 0L) return null
+                if (total <= 0L) {
+                    session.release()
+                    return null
+                }
                 val netBytes = java.util.concurrent.atomic.AtomicLong(0L)
                 LoopbackStreamProxy(
                     totalLength = total,
@@ -1124,7 +1137,7 @@ internal class LoopbackStreamProxy private constructor(
                         if (n > 0) netBytes.addAndGet(n.toLong())
                         n
                     },
-                    onClose = { },
+                    onClose = { session.release() },
                     networkBytesDownloaded = netBytes
                 )
             }.getOrNull()
@@ -1133,7 +1146,7 @@ internal class LoopbackStreamProxy private constructor(
         fun forHttpUrl(urlStr: String, userAgent: String, sendYoutubeReferer: Boolean): LoopbackStreamProxy? {
             return runCatching {
                 System.setProperty("http.keepAlive", "true")
-                System.setProperty("http.maxConnections", "32")
+                System.setProperty("http.maxConnections", "16")
                 var total = -1L
                 var supportsRange = false
                 var resolvedUrl = urlStr
@@ -1157,10 +1170,10 @@ internal class LoopbackStreamProxy private constructor(
                 if (!supportsRange || total <= 0L) return null
 
                 val netBytes = java.util.concurrent.atomic.AtomicLong(0L)
-                val blockSize = 4 shl 20 // 4 MB
-                val maxCached = 40
-                val ahead = 10
-                val pool = Executors.newFixedThreadPool(12) { r ->
+                val blockSize = 2 shl 20 // 2 MB blok: hızlı ilk yanıt + düşük seek kaybı
+                val maxCached = 48       // 96 MB RAM önbellek
+                val ahead = 8            // 16 MB ileri ön-getirme
+                val pool = Executors.newFixedThreadPool(6) { r ->
                     Thread(r, "HttpLoopbackPrefetch").apply {
                         isDaemon = true
                         priority = Thread.NORM_PRIORITY + 1
@@ -1193,32 +1206,43 @@ internal class LoopbackStreamProxy private constructor(
                         if (start >= total) { s.len = 0; return }
                         val end = min(start + blockSize.toLong() - 1L, total - 1L)
                         val want = (end - start + 1L).toInt()
-                        val (conn, _) = openWithRedirects(
-                            urlStr = resolvedUrl,
-                            userAgent = userAgent,
-                            sendYoutubeReferer = sendYoutubeReferer,
-                            rangeHeader = "bytes=$start-$end"
-                        )
-                        try {
-                            val rc = conn.responseCode
-                            if (rc != 206 && rc != 200) throw IOException("HTTP $rc")
-                            val buf = ByteArray(want)
-                            var filled = 0
-                            conn.inputStream.use { inp ->
-                                while (filled < want && !proxyClosed.get()) {
-                                    val n = inp.read(buf, filled, want - filled)
-                                    if (n <= 0) break
-                                    filled += n
-                                    netBytes.addAndGet(n.toLong())
+                        var lastErr: Throwable? = null
+                        for (attempt in 0 until 2) {
+                            if (proxyClosed.get()) break
+                            try {
+                                val (conn, _) = openWithRedirects(
+                                    urlStr = resolvedUrl,
+                                    userAgent = userAgent,
+                                    sendYoutubeReferer = sendYoutubeReferer,
+                                    rangeHeader = "bytes=$start-$end"
+                                )
+                                try {
+                                    val rc = conn.responseCode
+                                    if (rc != 206 && rc != 200) throw IOException("HTTP $rc")
+                                    val buf = ByteArray(want)
+                                    var filled = 0
+                                    conn.inputStream.use { inp ->
+                                        while (filled < want && !proxyClosed.get()) {
+                                            val n = inp.read(buf, filled, want - filled)
+                                            if (n <= 0) break
+                                            filled += n
+                                            netBytes.addAndGet(n.toLong())
+                                        }
+                                    }
+                                    s.data = buf
+                                    s.len = filled
+                                    lastErr = null
+                                    break
+                                } finally {
+                                    conn.disconnect()
                                 }
+                            } catch (t: Throwable) {
+                                lastErr = t
                             }
-                            s.data = buf
-                            s.len = filled
-                        } finally {
-                            conn.disconnect()
                         }
-                    } catch (t: Throwable) {
-                        if (!proxyClosed.get()) s.err = if (t is IOException) t else IOException(t)
+                        if (lastErr != null && !proxyClosed.get()) {
+                            s.err = if (lastErr is IOException) lastErr else IOException(lastErr)
+                        }
                     } finally {
                         s.latch.countDown()
                     }
@@ -1244,7 +1268,10 @@ internal class LoopbackStreamProxy private constructor(
                         val (sl, isNew) = getOrStart(idx)
                         schedule(idx)
                         if (isNew) fetch(sl) else sl.latch.await()
-                        sl.err?.let { throw it }
+                        sl.err?.let { err ->
+                            synchronized(lock) { cache.remove(idx, sl) }
+                            throw err
+                        }
                         val d = sl.data ?: return@LoopbackStreamProxy -1
                         if (bOff >= sl.len) return@LoopbackStreamProxy -1
                         val avail = min(len, sl.len - bOff)
