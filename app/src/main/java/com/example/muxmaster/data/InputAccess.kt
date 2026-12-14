@@ -462,11 +462,11 @@ internal class CloudStreamSession(private val context: Context, val uri: Uri) {
         private const val TAIL_BYTES = 4L * 1024L * 1024L
         /** Açılışta önden okunacak dosya başı miktarı. */
         private const val HEAD_BYTES = 1L * 1024L * 1024L
-        /** Seekable bulut (Google Drive SAF) paralel ön-okuma bloğu: 4 MB x 6 blok (24 MB ileri, 96 MB RAM önbellek). */
+        /** Seekable bulut (Google Drive SAF) paralel ön-okuma bloğu: 4 MB x 8 blok (32 MB ileri, 128 MB RAM önbellek). */
         private const val READAHEAD_BLOCK_SIZE = 4 shl 20
-        private const val MAX_CACHED_BLOCKS = 24
-        private const val PREFETCH_AHEAD_BLOCKS = 6
-        private val prefetchPool = Executors.newFixedThreadPool(6) { r ->
+        private const val MAX_CACHED_BLOCKS = 32
+        private const val PREFETCH_AHEAD_BLOCKS = 8
+        private val prefetchPool = Executors.newFixedThreadPool(8) { r ->
             Thread(r, "CloudReadAhead").apply {
                 isDaemon = true
                 priority = Thread.NORM_PRIORITY + 1
@@ -1089,27 +1089,36 @@ internal class LoopbackStreamProxy private constructor(
 
         fun forHttpUrl(urlStr: String, userAgent: String, sendYoutubeReferer: Boolean): LoopbackStreamProxy? {
             return runCatching {
-                val headConn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
-                    requestMethod = "HEAD"
+                var total = -1L
+                var supportsRange = false
+                // 1) Range: bytes=0-0 ile kesin 206 + toplam boyut testi (HEAD Accept-Ranges göndermeyen sunucular dahil)
+                val probeConn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
                     connectTimeout = 10_000
                     readTimeout = 10_000
                     instanceFollowRedirects = true
                     setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("Range", "bytes=0-0")
                     if (sendYoutubeReferer) {
                         setRequestProperty("Referer", "https://www.youtube.com/")
                         setRequestProperty("Origin", "https://www.youtube.com")
                     }
                 }
-                val code = headConn.responseCode
-                val total = headConn.contentLengthLong
-                val acceptsRanges = headConn.getHeaderField("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
-                headConn.disconnect()
-                if (code !in 200..299 || total <= 0L || !acceptsRanges) return null
+                try {
+                    val rc = probeConn.responseCode
+                    if (rc == 206) {
+                        supportsRange = true
+                        val cr = probeConn.getHeaderField("Content-Range")
+                        total = cr?.substringAfterLast('/')?.trim()?.toLongOrNull() ?: -1L
+                    }
+                } finally {
+                    probeConn.disconnect()
+                }
+                if (!supportsRange || total <= 0L) return null
 
                 val blockSize = 4 shl 20 // 4 MB
-                val maxCached = 24
-                val ahead = 6
-                val pool = Executors.newFixedThreadPool(6) { r ->
+                val maxCached = 32
+                val ahead = 8
+                val pool = Executors.newFixedThreadPool(8) { r ->
                     Thread(r, "HttpLoopbackPrefetch").apply {
                         isDaemon = true
                         priority = Thread.NORM_PRIORITY + 1
@@ -1125,7 +1134,7 @@ internal class LoopbackStreamProxy private constructor(
                 val cache = object : LinkedHashMap<Long, Slot>(maxCached + 4, 0.75f, true) {
                     override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Slot>?): Boolean = size > maxCached
                 }
-                @Volatile var proxyClosed = false
+                val proxyClosed = java.util.concurrent.atomic.AtomicBoolean(false)
 
                 fun getOrStart(idx: Long): Pair<Slot, Boolean> {
                     synchronized(lock) {
@@ -1159,7 +1168,7 @@ internal class LoopbackStreamProxy private constructor(
                             val buf = ByteArray(want)
                             var filled = 0
                             conn.inputStream.use { inp ->
-                                while (filled < want && !proxyClosed) {
+                                while (filled < want && !proxyClosed.get()) {
                                     val n = inp.read(buf, filled, want - filled)
                                     if (n <= 0) break
                                     filled += n
@@ -1171,7 +1180,7 @@ internal class LoopbackStreamProxy private constructor(
                             conn.disconnect()
                         }
                     } catch (t: Throwable) {
-                        if (!proxyClosed) s.err = if (t is IOException) t else IOException(t)
+                        if (!proxyClosed.get()) s.err = if (t is IOException) t else IOException(t)
                     } finally {
                         s.latch.countDown()
                     }
@@ -1182,8 +1191,8 @@ internal class LoopbackStreamProxy private constructor(
                         val idx = curIdx + d
                         if (idx * blockSize.toLong() >= total) break
                         val (sl, isNew) = getOrStart(idx)
-                        if (isNew && !proxyClosed) {
-                            runCatching { pool.execute { if (!proxyClosed) fetch(sl) else sl.latch.countDown() } }
+                        if (isNew && !proxyClosed.get()) {
+                            runCatching { pool.execute { if (!proxyClosed.get()) fetch(sl) else sl.latch.countDown() } }
                                 .onFailure { sl.latch.countDown() }
                         }
                     }
@@ -1205,7 +1214,7 @@ internal class LoopbackStreamProxy private constructor(
                         avail
                     },
                     onClose = {
-                        proxyClosed = true
+                        proxyClosed.set(true)
                         synchronized(lock) { cache.clear() }
                         runCatching { pool.shutdownNow() }
                     }
