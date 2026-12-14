@@ -43,6 +43,13 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCut
 import android.content.ContentValues
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
@@ -1503,6 +1510,10 @@ internal data class TrackDownloadState(
 )
 
 internal object TrackDownloadManager {
+    private const val NOTIF_CHANNEL_ID = "track_downloads"
+    private const val ACTION_CANCEL_NOTIF = "com.example.muxmaster.ACTION_CANCEL_TRACK_DL"
+    private const val EXTRA_DL_ID = "dl_id"
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val downloads = mutableStateListOf<TrackDownloadState>()
     var minimized: Boolean by mutableStateOf(false)
@@ -1511,6 +1522,124 @@ internal object TrackDownloadManager {
     private val jobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val sessionIds = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val cancelledIds = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicBoolean>()
+    private val lastNotifAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile private var receiverRegistered = false
+    @Volatile private var appContextRef: Context? = null
+
+    private fun ensureNotifSetup(appCtx: Context) {
+        appContextRef = appCtx
+        runCatching {
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(NOTIF_CHANNEL_ID) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        NOTIF_CHANNEL_ID,
+                        "Ses ve Altyazı İndirmeleri",
+                        NotificationManager.IMPORTANCE_LOW
+                    ).apply { setShowBadge(false) }
+                )
+            }
+            if (!receiverRegistered) {
+                synchronized(this) {
+                    if (!receiverRegistered) {
+                        val receiver = object : BroadcastReceiver() {
+                            override fun onReceive(context: Context?, intent: Intent?) {
+                                if (intent?.action == ACTION_CANCEL_NOTIF) {
+                                    intent.getStringExtra(EXTRA_DL_ID)?.let { cancel(it) }
+                                }
+                            }
+                        }
+                        ContextCompat.registerReceiver(
+                            appCtx,
+                            receiver,
+                            IntentFilter(ACTION_CANCEL_NOTIF),
+                            ContextCompat.RECEIVER_NOT_EXPORTED
+                        )
+                        receiverRegistered = true
+                    }
+                }
+            }
+        }
+    }
+
+    private fun postProgressNotif(st: TrackDownloadState, force: Boolean = false) {
+        val appCtx = appContextRef ?: return
+        val now = System.currentTimeMillis()
+        if (!force && !st.isFinished) {
+            val prev = lastNotifAt[st.id] ?: 0L
+            if (now - prev < 500L) return
+        }
+        lastNotifAt[st.id] = now
+        runCatching {
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val notifId = (st.id.hashCode() and 0x0FFFFFFF) + 70000
+            val openIntent = appCtx.packageManager.getLaunchIntentForPackage(appCtx.packageName)?.let {
+                PendingIntent.getActivity(
+                    appCtx, notifId, it,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            }
+            val builder = NotificationCompat.Builder(appCtx, NOTIF_CHANNEL_ID)
+                .setSmallIcon(if (st.isFinished && st.errorText == null) android.R.drawable.stat_sys_download_done else android.R.drawable.stat_sys_download)
+                .setContentTitle(st.title)
+                .setOnlyAlertOnce(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setOngoing(!st.isFinished)
+                .setAutoCancel(st.isFinished)
+            if (openIntent != null) builder.setContentIntent(openIntent)
+
+            if (st.isFinished) {
+                lastNotifAt.remove(st.id)
+                builder.setProgress(0, 0, false)
+                builder.setContentText(
+                    when {
+                        st.errorText != null -> "Hata: ${st.errorText}"
+                        st.savedLocation != null -> "Kaydedildi: ${st.savedLocation}"
+                        else -> "Tamamlandı"
+                    }
+                )
+            } else {
+                val pct = st.progressPct?.toInt()?.coerceIn(0, 100) ?: 0
+                builder.setProgress(100, pct, st.progressPct == null)
+                val info = buildString {
+                    if (st.progressPct != null) {
+                        if (st.progressPct < 10f) append(String.format(Locale.US, "%%%.1f", st.progressPct))
+                        else append("%${st.progressPct.toInt()}")
+                    } else append("İşleniyor…")
+                    if (st.downloadedBytes > 0L) {
+                        val mb = st.downloadedBytes / (1024f * 1024f)
+                        append(if (mb >= 1f) String.format(Locale.US, " • %.1f MB", mb) else " • ${st.downloadedBytes / 1024} KB")
+                    }
+                    if (st.speedBytesPerSec > 0L) {
+                        val spMb = st.speedBytesPerSec / (1024f * 1024f)
+                        append(if (spMb >= 1f) String.format(Locale.US, " • %.1f MB/sn", spMb) else " • ${st.speedBytesPerSec / 1024} KB/sn")
+                    }
+                    if (st.etaSeconds != null) append(" • ~${st.etaSeconds} sn")
+                }
+                builder.setContentText(info)
+                val cancelIntent = Intent(ACTION_CANCEL_NOTIF).apply {
+                    setPackage(appCtx.packageName)
+                    putExtra(EXTRA_DL_ID, st.id)
+                }
+                val cancelPi = PendingIntent.getBroadcast(
+                    appCtx, notifId, cancelIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "İptal", cancelPi)
+            }
+            nm.notify(notifId, builder.build())
+        }
+    }
+
+    private fun cancelNotif(id: String) {
+        val appCtx = appContextRef ?: return
+        lastNotifAt.remove(id)
+        runCatching {
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val notifId = (id.hashCode() and 0x0FFFFFFF) + 70000
+            nm.cancel(notifId)
+        }
+    }
 
     fun toggleMinimized(hide: Boolean) {
         minimized = hide
@@ -1528,12 +1657,15 @@ internal object TrackDownloadManager {
         jobs.remove(id)?.cancel()
         cancelledIds.remove(id)
         downloads.removeAll { it.id == id }
+        cancelNotif(id)
     }
 
     private fun updateItem(id: String, transform: (TrackDownloadState) -> TrackDownloadState) {
         val idx = downloads.indexOfFirst { it.id == id }
         if (idx >= 0) {
-            downloads[idx] = transform(downloads[idx])
+            val updated = transform(downloads[idx])
+            downloads[idx] = updated
+            postProgressNotif(updated, force = updated.isFinished)
         }
     }
 
@@ -1542,24 +1674,35 @@ internal object TrackDownloadManager {
         sourceUri: Uri?,
         sourceTitle: String?,
         youtubeAudioUrl: String?,
-        format: Format,
+        format: Format?,
         streamIndex: Int,
         trackDisplayLabel: String,
         isSubtitle: Boolean,
-        totalDurationMs: Long
+        totalDurationMs: Long,
+        forcedExt: String? = null,
+        forcedMimeType: String? = null
     ) {
         val appCtx = ctx.applicationContext
+        ensureNotifSetup(appCtx)
         val kindLabel = if (isSubtitle) "Altyazı" else "Ses"
         val id = "${System.currentTimeMillis()}_${streamIndex}_${isSubtitle}"
         val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
         cancelledIds[id] = cancelFlag
 
-        downloads.add(TrackDownloadState(id = id, title = "$kindLabel: $trackDisplayLabel"))
+        val initState = TrackDownloadState(id = id, title = "$kindLabel: $trackDisplayLabel")
+        downloads.add(initState)
+        postProgressNotif(initState, force = true)
 
         val job = scope.launch {
             val startedAt = System.currentTimeMillis()
             val result = runCatching {
-                val (ext, mimeType) = originalTrackExtension(format, isSubtitle)
+                val (ext, mimeType) = if (forcedExt != null && forcedMimeType != null) {
+                    forcedExt to forcedMimeType
+                } else if (format != null) {
+                    originalTrackExtension(format, isSubtitle)
+                } else {
+                    "m4a" to "audio/mp4"
+                }
                 val invalidChars = Regex("[\\\\/:*?\"<>|]+")
                 val rawBase = (sourceTitle?.takeIf { it.isNotBlank() }
                     ?: sourceUri?.lastPathSegment?.substringAfterLast('/')
@@ -1575,13 +1718,36 @@ internal object TrackDownloadManager {
                 val tempOut = File(tempDir, "export_${id}.$ext")
                 try {
                     if (!isSubtitle && !youtubeAudioUrl.isNullOrBlank()) {
-                        downloadDirectHttpParallel(
-                            id = id,
-                            urlStr = youtubeAudioUrl,
-                            outFile = tempOut,
-                            startedAt = startedAt,
-                            cancelFlag = cancelFlag
-                        )
+                        if (ext == "opus") {
+                            val rawWebm = File(tempDir, "raw_${id}.webm")
+                            try {
+                                downloadDirectHttpParallel(
+                                    id = id,
+                                    urlStr = youtubeAudioUrl,
+                                    outFile = rawWebm,
+                                    startedAt = startedAt,
+                                    cancelFlag = cancelFlag
+                                )
+                                if (!cancelFlag.get() && rawWebm.exists() && rawWebm.length() > 0L) {
+                                    val remux = FFmpegKit.executeWithArguments(
+                                        arrayOf("-nostdin", "-y", "-i", rawWebm.absolutePath, "-vn", "-c:a", "copy", tempOut.absolutePath)
+                                    )
+                                    if (!ReturnCode.isSuccess(remux.returnCode) || !tempOut.exists() || tempOut.length() == 0L) {
+                                        rawWebm.copyTo(tempOut, overwrite = true)
+                                    }
+                                }
+                            } finally {
+                                runCatching { rawWebm.delete() }
+                            }
+                        } else {
+                            downloadDirectHttpParallel(
+                                id = id,
+                                urlStr = youtubeAudioUrl,
+                                outFile = tempOut,
+                                startedAt = startedAt,
+                                cancelFlag = cancelFlag
+                            )
+                        }
                     } else {
                         val uri = sourceUri ?: error("Kaynak URI bulunamadı")
                         val real = InputAccess.realPath(appCtx, uri)
@@ -1603,7 +1769,7 @@ internal object TrackDownloadManager {
                             val mapFlag = if (isSubtitle) "0:s:$streamIndex" else "0:a:$streamIndex"
                             val codecFlag = if (isSubtitle) "-c:s" else "-c:a"
                             val dropFlag = if (isSubtitle) "-an" else "-sn"
-                            val args = mutableListOf("-nostdin", "-y")
+                            val args = mutableListOf("-nostdin", "-y", "-threads", "1")
                             if (proxy != null) {
                                 args += listOf("-seekable", "1", "-multiple_requests", "1", "-rw_timeout", "15000000", "-reconnect", "1")
                             }
@@ -1984,6 +2150,8 @@ internal fun TrackMenuButtons(
     sourceUri: Uri? = null,
     sourceTitle: String? = null,
     youtubeAudioUrl: String? = null,
+    youtubeOpusUrl: String? = null,
+    youtubeM4aUrl: String? = null,
     onMenuState: (Boolean) -> Unit = {}
 ) {
     val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
@@ -1997,7 +2165,8 @@ internal fun TrackMenuButtons(
     fun recent(t: Long) = System.currentTimeMillis() - t < 400L
     val ctx = LocalContext.current
     val effectiveUri = sourceUri ?: player.currentMediaItem?.localConfiguration?.uri
-    val canDownload = effectiveUri != null || !youtubeAudioUrl.isNullOrBlank()
+    val hasYtSplitAudio = !youtubeOpusUrl.isNullOrBlank() || !youtubeM4aUrl.isNullOrBlank()
+    val canDownload = effectiveUri != null || !youtubeAudioUrl.isNullOrBlank() || hasYtSplitAudio
     LaunchedEffect(audioMenu, textMenu, sizePanel) { onMenuState(audioMenu || textMenu || sizePanel) }
 
     val params = player.trackSelectionParameters
@@ -2022,7 +2191,7 @@ internal fun TrackMenuButtons(
         else Spacer(Modifier.size(20.dp))
     }
 
-    if (audioGroups.sumOf { it.length } >= 1) {
+    if (audioGroups.sumOf { it.length } >= 1 || hasYtSplitAudio) {
         Box {
             IconButton(onClick = {
                 if (audioMenu) audioMenu = false
@@ -2086,6 +2255,50 @@ internal fun TrackMenuButtons(
                             }
                         }
                     }
+                }
+                if (!youtubeOpusUrl.isNullOrBlank()) {
+                    DropdownMenuItem(
+                        text = { Text("Opus İndir (.opus)") },
+                        leadingIcon = { Icon(Icons.Filled.Download, null, modifier = Modifier.size(18.dp)) },
+                        onClick = {
+                            audioMenu = false
+                            TrackDownloadManager.start(
+                                ctx = ctx,
+                                sourceUri = effectiveUri,
+                                sourceTitle = sourceTitle,
+                                youtubeAudioUrl = youtubeOpusUrl,
+                                format = null,
+                                streamIndex = 0,
+                                trackDisplayLabel = "Opus",
+                                isSubtitle = false,
+                                totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L,
+                                forcedExt = "opus",
+                                forcedMimeType = "audio/opus"
+                            )
+                        }
+                    )
+                }
+                if (!youtubeM4aUrl.isNullOrBlank()) {
+                    DropdownMenuItem(
+                        text = { Text("M4A İndir (.m4a)") },
+                        leadingIcon = { Icon(Icons.Filled.Download, null, modifier = Modifier.size(18.dp)) },
+                        onClick = {
+                            audioMenu = false
+                            TrackDownloadManager.start(
+                                ctx = ctx,
+                                sourceUri = effectiveUri,
+                                sourceTitle = sourceTitle,
+                                youtubeAudioUrl = youtubeM4aUrl,
+                                format = null,
+                                streamIndex = 0,
+                                trackDisplayLabel = "M4A",
+                                isSubtitle = false,
+                                totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L,
+                                forcedExt = "m4a",
+                                forcedMimeType = "audio/mp4"
+                            )
+                        }
+                    )
                 }
             }
         }
@@ -6919,13 +7132,21 @@ private fun SingleOrFocusedPlayerContent(
                             holder.youtubeQualities.firstOrNull { it.label == holder.selectedQualityLabel }
                                 ?.resolveAudio(youtubeAudioPrefState.value, YouTubeResolver.isOpusSupported())?.first
                         } else null
+                        val ytOpus = if (holder.isYouTube) {
+                            holder.youtubeQualities.firstNotNullOfOrNull { it.opusAudioUrl }
+                        } else null
+                        val ytM4a = if (holder.isYouTube) {
+                            holder.youtubeQualities.firstNotNullOfOrNull { it.m4aAudioUrl }
+                        } else null
                         TrackMenuButtons(
                             player = holder.player,
                             tracks = holder.tracks,
                             tint = Color.White,
                             sourceUri = holder.loadedUri,
                             sourceTitle = holder.youtubeTitle,
-                            youtubeAudioUrl = activeYtAudio
+                            youtubeAudioUrl = activeYtAudio,
+                            youtubeOpusUrl = ytOpus,
+                            youtubeM4aUrl = ytM4a
                         ) { onMenuOpen(it) }
                         IconButton(
                             onClick = {

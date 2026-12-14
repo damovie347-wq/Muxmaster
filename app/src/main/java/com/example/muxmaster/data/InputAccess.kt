@@ -1171,9 +1171,9 @@ internal class LoopbackStreamProxy private constructor(
 
                 val netBytes = java.util.concurrent.atomic.AtomicLong(0L)
                 val blockSize = 2 shl 20 // 2 MB blok: hızlı ilk yanıt + düşük seek kaybı
-                val maxCached = 48       // 96 MB RAM önbellek
-                val ahead = 8            // 16 MB ileri ön-getirme
-                val pool = Executors.newFixedThreadPool(6) { r ->
+                val maxCached = 16       // 32 MB RAM önbellek (düşük bellek & ısınma)
+                val ahead = 6            // 12 MB ileri ön-getirme
+                val pool = Executors.newFixedThreadPool(4) { r ->
                     Thread(r, "HttpLoopbackPrefetch").apply {
                         isDaemon = true
                         priority = Thread.NORM_PRIORITY + 1

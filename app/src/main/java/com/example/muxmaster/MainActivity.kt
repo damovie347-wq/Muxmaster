@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -42,6 +43,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -61,6 +63,7 @@ import com.example.muxmaster.ui.screens.PlayerHomeScreen
 import com.example.muxmaster.ui.screens.PlayerVideoSlot
 import com.example.muxmaster.ui.screens.SettingsScreen
 import com.example.muxmaster.ui.screens.StreamPlayerScreen
+import com.example.muxmaster.ui.screens.TrackDownloadBanner
 import com.example.muxmaster.ui.screens.TrimScreen
 import com.example.muxmaster.ui.screens.prewarmVideoDecoders
 import com.example.muxmaster.ui.theme.MuxMasterTheme
@@ -530,6 +533,15 @@ class MainActivity : AppCompatActivity() {
                             themeMode = mode
                             appPrefs.themeMode = mode.toPrefValue()
                         }
+                    )
+                }
+
+                if (screen != 2 && screen != 5) {
+                    TrackDownloadBanner(
+                        Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 8.dp, start = 12.dp, end = 12.dp)
                     )
                 }
 
