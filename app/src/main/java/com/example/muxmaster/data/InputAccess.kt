@@ -25,6 +25,8 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import kotlin.math.min
 
 /** SAF klasöründe tek sorguda okunan alt öğe (bkz. [InputAccess.listMediaChildren]). */
@@ -453,13 +455,36 @@ object DriveStreamResolver {
 internal class CloudStreamSession(private val context: Context, val uri: Uri) {
 
     companion object {
-        /** Pipe modunda oynatma konumunun ne kadar ilerisine kadar indirilsin (pil/IO dengesi). */
-        const val AHEAD_BYTES = 48L * 1024L * 1024L
-        private const val COPY_CHUNK = 256 * 1024
+        /** Pipe modunda oynatma konumunun ne kadar ilerisine kadar indirilsin (500 Mbps akışlar için 96 MB). */
+        const val AHEAD_BYTES = 96L * 1024L * 1024L
+        private const val COPY_CHUNK = 512 * 1024
         /** Açılışta önden okunacak dosya sonu (indeks) miktarı. */
         private const val TAIL_BYTES = 4L * 1024L * 1024L
         /** Açılışta önden okunacak dosya başı miktarı. */
         private const val HEAD_BYTES = 1L * 1024L * 1024L
+        /** Seekable bulut (Google Drive SAF) paralel ön-okuma bloğu: 4 MB x 4 blok (16 MB ileri, 64 MB RAM önbellek). */
+        private const val READAHEAD_BLOCK_SIZE = 4 shl 20
+        private const val MAX_CACHED_BLOCKS = 16
+        private const val PREFETCH_AHEAD_BLOCKS = 4
+        private val prefetchPool = Executors.newFixedThreadPool(3) { r ->
+            Thread(r, "CloudReadAhead").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY + 1
+            }
+        }
+    }
+
+    private class BlockSlot(val index: Long) {
+        val latch = CountDownLatch(1)
+        @Volatile var data: ByteArray? = null
+        @Volatile var length: Int = 0
+        @Volatile var error: IOException? = null
+    }
+
+    private val blockLock = Object()
+    private val blockCache = object : LinkedHashMap<Long, BlockSlot>(MAX_CACHED_BLOCKS + 4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, BlockSlot>?): Boolean =
+            size > MAX_CACHED_BLOCKS
     }
 
     private val lock = Object()
@@ -610,18 +635,89 @@ internal class CloudStreamSession(private val context: Context, val uri: Uri) {
         }
     }
 
-    /** Konumsal okuma. Veri henüz gelmediyse (pipe) bekler; kesinti (seek/release) olursa InterruptedIOException. */
+    private fun getOrStartBlock(blockIdx: Long): Pair<BlockSlot, Boolean> {
+        synchronized(blockLock) {
+            blockCache[blockIdx]?.let { return it to false }
+            val slot = BlockSlot(blockIdx)
+            blockCache[blockIdx] = slot
+            return slot to true
+        }
+    }
+
+    private fun fetchBlockSync(slot: BlockSlot) {
+        try {
+            val fd = pfd ?: throw IOException("fd kapalı")
+            val pos = slot.index * READAHEAD_BLOCK_SIZE.toLong()
+            val total = totalLength
+            if (total > 0L && pos >= total) {
+                slot.length = 0
+                return
+            }
+            val want = if (total > 0L) min(READAHEAD_BLOCK_SIZE.toLong(), total - pos).toInt() else READAHEAD_BLOCK_SIZE
+            val buf = ByteArray(want)
+            var filled = 0
+            while (filled < want && !released) {
+                val n = Os.pread(fd.fileDescriptor, buf, filled, want - filled, pos + filled)
+                if (n <= 0) break
+                filled += n
+            }
+            slot.data = buf
+            slot.length = filled
+        } catch (e: Throwable) {
+            if (!released) slot.error = if (e is IOException) e else IOException(e)
+        } finally {
+            slot.latch.countDown()
+        }
+    }
+
+    private fun scheduleAhead(currentBlockIdx: Long) {
+        if (released || !seekable) return
+        val total = totalLength
+        for (delta in 1..PREFETCH_AHEAD_BLOCKS) {
+            val idx = currentBlockIdx + delta
+            if (total > 0L && idx * READAHEAD_BLOCK_SIZE.toLong() >= total) break
+            val (slot, isNew) = getOrStartBlock(idx)
+            if (isNew) {
+                runCatching {
+                    prefetchPool.execute {
+                        if (!released) fetchBlockSync(slot) else slot.latch.countDown()
+                    }
+                }.onFailure {
+                    synchronized(blockLock) { blockCache.remove(idx, slot) }
+                    slot.latch.countDown()
+                }
+            }
+        }
+    }
+
+    /** Konumsal okuma. Seekable modda 3 iş parçacıklı paralel ön-okuma önbelleğinden RAM hızında okur. */
     @Throws(IOException::class)
     fun readAt(position: Long, buffer: ByteArray, offset: Int, length: Int): Int {
         if (released) throw IOException("Oturum kapatıldı")
         if (seekable) {
-            val fd = pfd ?: throw IOException("fd kapalı")
-            return try {
-                val n = Os.pread(fd.fileDescriptor, buffer, offset, length, position)
-                if (n <= 0) C.RESULT_END_OF_INPUT else n
-            } catch (e: Throwable) {
-                throw if (e is IOException) e else IOException(e)
+            val blockIdx = position / READAHEAD_BLOCK_SIZE.toLong()
+            val blockOff = (position % READAHEAD_BLOCK_SIZE.toLong()).toInt()
+            val (slot, isNew) = getOrStartBlock(blockIdx)
+            scheduleAhead(blockIdx)
+            if (isNew) {
+                fetchBlockSync(slot)
+            } else {
+                try {
+                    slot.latch.await()
+                } catch (ie: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw java.io.InterruptedIOException("Okuma iptal edildi")
+                }
             }
+            slot.error?.let { err ->
+                synchronized(blockLock) { blockCache.remove(blockIdx, slot) }
+                throw err
+            }
+            val data = slot.data
+            if (data == null || blockOff >= slot.length) return C.RESULT_END_OF_INPUT
+            val avail = min(length, slot.length - blockOff)
+            System.arraycopy(data, blockOff, buffer, offset, avail)
+            return avail
         }
         // Pipe modu: gerekirse indiriciyi ileriye çağır ve bekle.
         synchronized(lock) {
@@ -666,6 +762,7 @@ internal class CloudStreamSession(private val context: Context, val uri: Uri) {
 
     fun release() {
         released = true
+        synchronized(blockLock) { blockCache.clear() }
         synchronized(lock) { lock.notifyAll() }
         runCatching { pfd?.close() }
         pfd = null
@@ -800,7 +897,7 @@ private class SafNativeDataSource(
         val toRead = if (bytesRemaining == C.LENGTH_UNSET.toLong()) length
         else min(bytesRemaining, length.toLong()).toInt()
 
-        val n: Int = if (s.seekable) readBlocked(s, buffer, offset, toRead) else s.readAt(readPosition, buffer, offset, toRead)
+        val n: Int = s.readAt(readPosition, buffer, offset, toRead)
         if (n == C.RESULT_END_OF_INPUT) return C.RESULT_END_OF_INPUT
         readPosition += n
         if (bytesRemaining != C.LENGTH_UNSET.toLong()) bytesRemaining -= n

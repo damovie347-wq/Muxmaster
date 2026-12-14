@@ -42,7 +42,12 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCut
+import android.content.ContentValues
+import android.os.Environment
+import android.provider.MediaStore
+import android.widget.Toast
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
@@ -150,6 +155,9 @@ import com.example.muxmaster.data.YouTubeHdrPreference
 import com.example.muxmaster.data.YouTubeQuality
 import com.example.muxmaster.data.YouTubeChunkedDataSource
 import com.example.muxmaster.data.YouTubeResolver
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.FFmpegKitConfig
+import com.arthenica.ffmpegkit.ReturnCode
 import com.example.muxmaster.data.YouTubeStreamPair
 import com.example.muxmaster.model.TimeRange
 import com.example.muxmaster.model.VideoFile
@@ -1447,11 +1455,147 @@ internal fun trackLabel(f: Format, isAudio: Boolean, index: Int): String {
     return listOfNotNull(base, ch).joinToString(", ")
 }
 
+private fun originalTrackExtension(format: Format, isSubtitle: Boolean): Pair<String, String> {
+    val mime = format.sampleMimeType.orEmpty().lowercase(Locale.US)
+    val codecs = format.codecs.orEmpty().lowercase(Locale.US)
+    return if (isSubtitle) {
+        when {
+            mime.contains("subrip") || mime == "application/x-subrip" -> "srt" to "application/x-subrip"
+            mime.contains("ssa") || mime.contains("ass") -> "ass" to "text/x-ssa"
+            mime.contains("vtt") -> "vtt" to "text/vtt"
+            mime.contains("ttml") -> "ttml" to "application/ttml+xml"
+            mime.contains("pgs") -> "sup" to "application/octet-stream"
+            mime.contains("vobsub") || mime.contains("dvd") -> "mks" to "video/x-matroska"
+            else -> "srt" to "application/x-subrip"
+        }
+    } else {
+        when {
+            mime == "audio/ac3" -> "ac3" to "audio/ac3"
+            mime == "audio/eac3" || mime == "audio/eac3-joc" -> "eac3" to "audio/eac3"
+            mime.contains("dts") || codecs.contains("dts") -> "dts" to "audio/vnd.dts"
+            mime.contains("true-hd") || mime.contains("truehd") -> "thd" to "audio/true-hd"
+            mime == "audio/mp4a-latm" || codecs.startsWith("mp4a") -> "m4a" to "audio/mp4"
+            mime == "audio/opus" || codecs.contains("opus") -> "opus" to "audio/opus"
+            mime == "audio/vorbis" -> "ogg" to "audio/ogg"
+            mime == "audio/flac" -> "flac" to "audio/flac"
+            mime == "audio/mpeg" -> "mp3" to "audio/mpeg"
+            mime.contains("raw") || mime.contains("pcm") -> "wav" to "audio/wav"
+            else -> "mka" to "audio/x-matroska"
+        }
+    }
+}
+
+private suspend fun extractTrackToDownloads(
+    ctx: Context,
+    sourceUri: Uri?,
+    sourceTitle: String?,
+    youtubeAudioUrl: String?,
+    format: Format,
+    streamIndex: Int,
+    trackDisplayLabel: String,
+    isSubtitle: Boolean
+) {
+    val appCtx = ctx.applicationContext
+    withContext(Dispatchers.Main) {
+        Toast.makeText(
+            appCtx,
+            if (isSubtitle) "Altyazı orijinal formatında indiriliyor…" else "Ses parçası orijinal formatında indiriliyor…",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+    val result = withContext(Dispatchers.IO) {
+        runCatching {
+            val (ext, mimeType) = originalTrackExtension(format, isSubtitle)
+            val invalidChars = Regex("[\\\\/:*?\"<>|]+")
+            val rawBase = (sourceTitle?.takeIf { it.isNotBlank() }
+                ?: sourceUri?.let { InputAccess.displayName(appCtx, it) }
+                ?: "MuxMaster")
+                .substringBeforeLast('.')
+                .replace(invalidChars, "_")
+                .take(48)
+            val safeTrack = trackDisplayLabel
+                .replace(invalidChars, "_")
+                .take(32)
+            val fileName = "${rawBase}_${safeTrack}.$ext"
+            val tempDir = File(appCtx.cacheDir, "track_export").apply { mkdirs() }
+            val tempOut = File(tempDir, "export_${System.currentTimeMillis()}.$ext")
+            try {
+                val args: Array<String> = if (!isSubtitle && !youtubeAudioUrl.isNullOrBlank()) {
+                    arrayOf(
+                        "-y",
+                        "-user_agent", YouTubeResolver.userAgentForStreamUrl(youtubeAudioUrl),
+                        "-i", youtubeAudioUrl,
+                        "-vn", "-c:a", "copy",
+                        tempOut.absolutePath
+                    )
+                } else {
+                    val uri = sourceUri ?: error("Kaynak URI bulunamadı")
+                    val inputArg = InputAccess.realPath(appCtx, uri)
+                        ?: if (uri.scheme == "content") FFmpegKitConfig.getSafParameterForRead(appCtx, uri)
+                        else uri.toString()
+                    val mapFlag = if (isSubtitle) "0:s:$streamIndex" else "0:a:$streamIndex"
+                    val codecFlag = if (isSubtitle) "-c:s" else "-c:a"
+                    val dropFlag = if (isSubtitle) "-an" else "-sn"
+                    arrayOf(
+                        "-y",
+                        "-i", inputArg,
+                        "-map", mapFlag,
+                        "-vn", dropFlag,
+                        codecFlag, "copy",
+                        tempOut.absolutePath
+                    )
+                }
+                val session = FFmpegKit.executeWithArguments(args)
+                if (!ReturnCode.isSuccess(session.returnCode) || !tempOut.exists() || tempOut.length() == 0L) {
+                    error(session.failStackTrace ?: "Dışa aktarma başarısız")
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MuxMaster")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val resolver = appCtx.contentResolver
+                    val outUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: error("İndirilenler klasörüne yazılamadı")
+                    resolver.openOutputStream(outUri)?.use { os ->
+                        tempOut.inputStream().use { it.copyTo(os) }
+                    } ?: error("Çıkış akışı açılamadı")
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(outUri, values, null, null)
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dlDir = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                        "MuxMaster"
+                    ).apply { mkdirs() }
+                    tempOut.copyTo(File(dlDir, fileName), overwrite = true)
+                }
+                fileName
+            } finally {
+                runCatching { tempOut.delete() }
+            }
+        }
+    }
+    withContext(Dispatchers.Main) {
+        result.onSuccess { savedName ->
+            Toast.makeText(appCtx, "İndirilenler/MuxMaster klasörüne kaydedildi: $savedName", Toast.LENGTH_LONG).show()
+        }.onFailure { err ->
+            Toast.makeText(appCtx, "İndirme başarısız: ${err.localizedMessage ?: "Bilinmeyen hata"}", Toast.LENGTH_LONG).show()
+        }
+    }
+}
+
 @Composable
 internal fun TrackMenuButtons(
     player: ExoPlayer,
     tracks: Tracks,
     tint: Color,
+    sourceUri: Uri? = null,
+    sourceTitle: String? = null,
+    youtubeAudioUrl: String? = null,
     onMenuState: (Boolean) -> Unit = {}
 ) {
     val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
@@ -1464,6 +1608,8 @@ internal fun TrackMenuButtons(
     var sizeClosedAt by remember { mutableLongStateOf(0L) }
     fun recent(t: Long) = System.currentTimeMillis() - t < 400L
     val ctx = LocalContext.current
+    val extractScope = rememberCoroutineScope()
+    val canDownload = sourceUri != null || !youtubeAudioUrl.isNullOrBlank()
     LaunchedEffect(audioMenu, textMenu, sizePanel) { onMenuState(audioMenu || textMenu || sizePanel) }
 
     val params = player.trackSelectionParameters
@@ -1488,7 +1634,7 @@ internal fun TrackMenuButtons(
         else Spacer(Modifier.size(20.dp))
     }
 
-    if (audioGroups.sumOf { it.length } >= 2) {
+    if (audioGroups.sumOf { it.length } >= 1) {
         Box {
             IconButton(onClick = {
                 if (audioMenu) audioMenu = false
@@ -1506,13 +1652,52 @@ internal fun TrackMenuButtons(
                 var n = 0
                 audioGroups.forEach { g ->
                     for (i in 0 until g.length) {
-                        val label = trackLabel(g.getTrackFormat(i), true, n++)
+                        val streamIdx = n++
+                        val fmt = g.getTrackFormat(i)
+                        val label = trackLabel(fmt, true, streamIdx)
                         val sel = !audioAuto && g.isTrackSelected(i)
-                        DropdownMenuItem(
-                            text = { Text(label) },
-                            leadingIcon = { TickIcon(sel) },
-                            onClick = { select(g, i); audioMenu = false }
-                        )
+                        val triggerDownload = {
+                            audioMenu = false
+                            extractScope.launch {
+                                extractTrackToDownloads(
+                                    ctx = ctx,
+                                    sourceUri = sourceUri,
+                                    sourceTitle = sourceTitle,
+                                    youtubeAudioUrl = youtubeAudioUrl,
+                                    format = fmt,
+                                    streamIndex = streamIdx,
+                                    trackDisplayLabel = label,
+                                    isSubtitle = false
+                                )
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .combinedClickable(
+                                    onClick = { select(g, i); audioMenu = false },
+                                    onLongClick = { if (canDownload) triggerDownload() }
+                                )
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            TickIcon(sel)
+                            Spacer(Modifier.width(12.dp))
+                            Text(label, modifier = Modifier.weight(1f), fontSize = 14.sp)
+                            if (canDownload) {
+                                Spacer(Modifier.width(10.dp))
+                                IconButton(
+                                    onClick = { triggerDownload() },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Download,
+                                        "Orijinal formatta indir",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1600,13 +1785,52 @@ internal fun TrackMenuButtons(
                 var n = 0
                 textGroups.forEach { g ->
                     for (i in 0 until g.length) {
-                        val label = trackLabel(g.getTrackFormat(i), false, n++)
+                        val streamIdx = n++
+                        val fmt = g.getTrackFormat(i)
+                        val label = trackLabel(fmt, false, streamIdx)
                         val sel = !textOff && !textAuto && g.isTrackSelected(i)
-                        DropdownMenuItem(
-                            text = { Text(label) },
-                            leadingIcon = { TickIcon(sel) },
-                            onClick = { select(g, i); textMenu = false }
-                        )
+                        val triggerDownload = {
+                            textMenu = false
+                            extractScope.launch {
+                                extractTrackToDownloads(
+                                    ctx = ctx,
+                                    sourceUri = sourceUri,
+                                    sourceTitle = sourceTitle,
+                                    youtubeAudioUrl = null,
+                                    format = fmt,
+                                    streamIndex = streamIdx,
+                                    trackDisplayLabel = label,
+                                    isSubtitle = true
+                                )
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .combinedClickable(
+                                    onClick = { select(g, i); textMenu = false },
+                                    onLongClick = { if (sourceUri != null) triggerDownload() }
+                                )
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            TickIcon(sel)
+                            Spacer(Modifier.width(12.dp))
+                            Text(label, modifier = Modifier.weight(1f), fontSize = 14.sp)
+                            if (sourceUri != null) {
+                                Spacer(Modifier.width(10.dp))
+                                IconButton(
+                                    onClick = { triggerDownload() },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Download,
+                                        "Orijinal formatta indir",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2379,7 +2603,7 @@ private fun TrimPlayer(
             scrubSampleMs = SCRUB_SAMPLE_MS,
             trailing = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    TrackMenuButtons(player, tracks, TextPrimary)
+                    TrackMenuButtons(player, tracks, TextPrimary, sourceUri = video.uri, sourceTitle = video.name)
                     if (!video.isAudioOnly) {
                         CutMarkButton(
                             active = markStartMs >= 0L,
@@ -2893,10 +3117,10 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
             .build()
     } else {
         DefaultLoadControl.Builder()
-            .setBufferDurationsMs(3_000, 20_000, 300, 750)
-            .setTargetBufferBytes(64 * 1024 * 1024)
+            .setBufferDurationsMs(5_000, 45_000, 150, 250)
+            .setTargetBufferBytes(128 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(8_000, true)
+            .setBackBuffer(10_000, true)
             .build()
     }
 
@@ -3944,7 +4168,7 @@ private fun FullscreenPlayerDialog(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    TrackMenuButtons(player, tracks, Color.White) { menuOpen = it }
+                                    TrackMenuButtons(player, tracks, Color.White, sourceUri = video.uri, sourceTitle = video.name) { menuOpen = it }
                                     IconButton(onClick = {
                                         interaction++
                                         onExit()
@@ -6294,7 +6518,18 @@ private fun SingleOrFocusedPlayerContent(
                                 }
                             }
                         }
-                        TrackMenuButtons(holder.player, holder.tracks, Color.White) { onMenuOpen(it) }
+                        val activeYtAudio = if (holder.isYouTube) {
+                            holder.youtubeQualities.firstOrNull { it.label == holder.selectedQualityLabel }
+                                ?.resolveAudio(youtubeAudioPrefState.value, YouTubeResolver.isOpusSupported())?.first
+                        } else null
+                        TrackMenuButtons(
+                            player = holder.player,
+                            tracks = holder.tracks,
+                            tint = Color.White,
+                            sourceUri = holder.loadedUri,
+                            sourceTitle = holder.youtubeTitle,
+                            youtubeAudioUrl = activeYtAudio
+                        ) { onMenuOpen(it) }
                         IconButton(
                             onClick = {
                                 onInteraction()

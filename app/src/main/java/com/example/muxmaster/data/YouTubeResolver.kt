@@ -882,9 +882,9 @@ class YouTubeChunkedDataSource private constructor(
     }
 
     companion object {
-        const val DEFAULT_VIDEO_CHUNK_SIZE = 3L * 1024L * 1024L // 3 MB paralel parça (maks 6 MB ön-getirme)
+        const val DEFAULT_VIDEO_CHUNK_SIZE = 4L * 1024L * 1024L // 4 MB paralel parça (maks 16 MB ön-getirme)
         const val DEFAULT_AUDIO_CHUNK_SIZE = 512L * 1024L       // 512 KB
-        private const val MAX_PARALLEL_PREFETCH = 2             // 2 eşzamanlı bağlantı -> 110 Mbps+ tam doygunluk
+        private const val MAX_PARALLEL_PREFETCH = 4             // 4 eşzamanlı bağlantı -> 500 Mbps+ tam doygunluk
         private val CONTENT_RANGE_TOTAL = Regex("""/(\d+)$""")
         private val prefetchPool: ExecutorService = Executors.newCachedThreadPool { r ->
             Thread(r, "YtPrefetch").apply {
