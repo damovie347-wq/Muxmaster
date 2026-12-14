@@ -193,6 +193,8 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1485,105 +1487,331 @@ private fun originalTrackExtension(format: Format, isSubtitle: Boolean): Pair<St
     }
 }
 
-private suspend fun extractTrackToDownloads(
-    ctx: Context,
-    sourceUri: Uri?,
-    sourceTitle: String?,
-    youtubeAudioUrl: String?,
-    format: Format,
-    streamIndex: Int,
-    trackDisplayLabel: String,
-    isSubtitle: Boolean
-) {
-    val appCtx = ctx.applicationContext
-    withContext(Dispatchers.Main) {
-        Toast.makeText(
-            appCtx,
-            if (isSubtitle) "Altyazı orijinal formatında indiriliyor…" else "Ses parçası orijinal formatında indiriliyor…",
-            Toast.LENGTH_SHORT
-        ).show()
+internal data class TrackDownloadState(
+    val title: String,
+    val progressPct: Int? = null,
+    val downloadedBytes: Long = 0L,
+    val etaSeconds: Long? = null,
+    val isFinished: Boolean = false,
+    val savedLocation: String? = null,
+    val errorText: String? = null
+)
+
+internal object TrackDownloadManager {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    var state: TrackDownloadState? by mutableStateOf(null)
+        private set
+
+    @Volatile private var activeJob: Job? = null
+    @Volatile private var activeSessionId: Long? = null
+    @Volatile private var cancelled = false
+
+    fun dismiss() {
+        if (activeJob?.isActive != true) {
+            state = null
+        }
     }
-    val result = withContext(Dispatchers.IO) {
-        runCatching {
-            val (ext, mimeType) = originalTrackExtension(format, isSubtitle)
-            val invalidChars = Regex("[\\\\/:*?\"<>|]+")
-            val rawBase = (sourceTitle?.takeIf { it.isNotBlank() }
-                ?: sourceUri?.lastPathSegment?.substringAfterLast('/')
-                ?: "MuxMaster")
-                .substringBeforeLast('.')
-                .replace(invalidChars, "_")
-                .take(48)
-            val safeTrack = trackDisplayLabel
-                .replace(invalidChars, "_")
-                .take(32)
-            val fileName = "${rawBase}_${safeTrack}.$ext"
-            val tempDir = File(appCtx.cacheDir, "track_export").apply { mkdirs() }
-            val tempOut = File(tempDir, "export_${System.currentTimeMillis()}.$ext")
-            try {
-                val args: Array<String> = if (!isSubtitle && !youtubeAudioUrl.isNullOrBlank()) {
-                    arrayOf(
-                        "-y",
-                        "-user_agent", YouTubeResolver.userAgentForStreamUrl(youtubeAudioUrl),
-                        "-i", youtubeAudioUrl,
-                        "-vn", "-c:a", "copy",
-                        tempOut.absolutePath
-                    )
-                } else {
-                    val uri = sourceUri ?: error("Kaynak URI bulunamadı")
-                    val inputArg = InputAccess.realPath(appCtx, uri)
-                        ?: if (uri.scheme == "content") FFmpegKitConfig.getSafParameterForRead(appCtx, uri)
-                        else uri.toString()
-                    val mapFlag = if (isSubtitle) "0:s:$streamIndex" else "0:a:$streamIndex"
-                    val codecFlag = if (isSubtitle) "-c:s" else "-c:a"
-                    val dropFlag = if (isSubtitle) "-an" else "-sn"
-                    arrayOf(
-                        "-y",
-                        "-i", inputArg,
-                        "-map", mapFlag,
-                        "-vn", dropFlag,
-                        codecFlag, "copy",
-                        tempOut.absolutePath
-                    )
-                }
-                val session = FFmpegKit.executeWithArguments(args)
-                if (!ReturnCode.isSuccess(session.returnCode) || !tempOut.exists() || tempOut.length() == 0L) {
-                    error(session.failStackTrace ?: "Dışa aktarma başarısız")
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                        put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MuxMaster")
-                        put(MediaStore.Downloads.IS_PENDING, 1)
+
+    fun cancel() {
+        cancelled = true
+        activeSessionId?.let { runCatching { FFmpegKit.cancel(it) } }
+        activeJob?.cancel()
+        activeJob = null
+        activeSessionId = null
+        state = null
+    }
+
+    fun start(
+        ctx: Context,
+        sourceUri: Uri?,
+        sourceTitle: String?,
+        youtubeAudioUrl: String?,
+        format: Format,
+        streamIndex: Int,
+        trackDisplayLabel: String,
+        isSubtitle: Boolean,
+        totalDurationMs: Long
+    ) {
+        cancel()
+        cancelled = false
+        val appCtx = ctx.applicationContext
+        val kindLabel = if (isSubtitle) "Altyazı" else "Ses"
+        state = TrackDownloadState(title = "$kindLabel: $trackDisplayLabel")
+
+        activeJob = scope.launch {
+            val startedAt = System.currentTimeMillis()
+            val result = runCatching {
+                val (ext, mimeType) = originalTrackExtension(format, isSubtitle)
+                val invalidChars = Regex("[\\\\/:*?\"<>|]+")
+                val rawBase = (sourceTitle?.takeIf { it.isNotBlank() }
+                    ?: sourceUri?.lastPathSegment?.substringAfterLast('/')
+                    ?: "MuxMaster")
+                    .substringBeforeLast('.')
+                    .replace(invalidChars, "_")
+                    .take(48)
+                val safeTrack = trackDisplayLabel
+                    .replace(invalidChars, "_")
+                    .take(32)
+                val fileName = "${rawBase}_${safeTrack}.$ext"
+                val tempDir = File(appCtx.cacheDir, "track_export").apply { mkdirs() }
+                val tempOut = File(tempDir, "export_${System.currentTimeMillis()}.$ext")
+                try {
+                    if (!isSubtitle && !youtubeAudioUrl.isNullOrBlank()) {
+                        downloadDirectHttp(youtubeAudioUrl, tempOut, startedAt, "$kindLabel: $trackDisplayLabel")
+                    } else {
+                        val uri = sourceUri ?: error("Kaynak URI bulunamadı")
+                        val inputArg = InputAccess.realPath(appCtx, uri)
+                            ?: if (uri.scheme == "content") FFmpegKitConfig.getSafParameterForRead(appCtx, uri)
+                            else uri.toString()
+                        val mapFlag = if (isSubtitle) "0:s:$streamIndex" else "0:a:$streamIndex"
+                        val codecFlag = if (isSubtitle) "-c:s" else "-c:a"
+                        val dropFlag = if (isSubtitle) "-an" else "-sn"
+                        val args = arrayOf(
+                            "-nostdin", "-y",
+                            "-i", inputArg,
+                            "-map", mapFlag,
+                            "-vn", dropFlag, "-dn",
+                            codecFlag, "copy",
+                            tempOut.absolutePath
+                        )
+                        runFfmpegAsync(args, totalDurationMs, startedAt, "$kindLabel: $trackDisplayLabel")
                     }
-                    val resolver = appCtx.contentResolver
-                    val outUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                        ?: error("İndirilenler klasörüne yazılamadı")
-                    resolver.openOutputStream(outUri)?.use { os ->
-                        tempOut.inputStream().use { it.copyTo(os) }
-                    } ?: error("Çıkış akışı açılamadı")
-                    values.clear()
-                    values.put(MediaStore.Downloads.IS_PENDING, 0)
-                    resolver.update(outUri, values, null, null)
-                } else {
-                    @Suppress("DEPRECATION")
-                    val dlDir = File(
-                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                        "MuxMaster"
-                    ).apply { mkdirs() }
-                    tempOut.copyTo(File(dlDir, fileName), overwrite = true)
+                    if (cancelled) error("İptal edildi")
+                    if (!tempOut.exists() || tempOut.length() == 0L) {
+                        error("Çıktı dosyası oluşturulamadı (boş)")
+                    }
+                    saveToDownloads(appCtx, tempOut, fileName, mimeType)
+                    "İndirilenler/MuxMaster/$fileName"
+                } finally {
+                    runCatching { tempOut.delete() }
                 }
-                fileName
-            } finally {
-                runCatching { tempOut.delete() }
+            }
+
+            if (cancelled) return@launch
+            result.onSuccess { savedLoc ->
+                state = TrackDownloadState(
+                    title = "$kindLabel: $trackDisplayLabel",
+                    progressPct = 100,
+                    isFinished = true,
+                    savedLocation = savedLoc
+                )
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(appCtx, "Kaydedildi: $savedLoc", Toast.LENGTH_LONG).show()
+                }
+                delay(8_000L)
+                if (state?.savedLocation == savedLoc) {
+                    state = null
+                }
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Bilinmeyen hata"
+                state = TrackDownloadState(
+                    title = "$kindLabel: $trackDisplayLabel",
+                    isFinished = true,
+                    errorText = msg
+                )
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(appCtx, "İndirme hatası: $msg", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
-    withContext(Dispatchers.Main) {
-        result.onSuccess { savedName ->
-            Toast.makeText(appCtx, "İndirilenler/MuxMaster klasörüne kaydedildi: $savedName", Toast.LENGTH_LONG).show()
-        }.onFailure { err ->
-            Toast.makeText(appCtx, "İndirme başarısız: ${err.localizedMessage ?: "Bilinmeyen hata"}", Toast.LENGTH_LONG).show()
+
+    private fun downloadDirectHttp(urlStr: String, outFile: File, startedAt: Long, title: String) {
+        val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 20_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", YouTubeResolver.userAgentForStreamUrl(urlStr))
+            if (YouTubeResolver.needsYoutubeReferer(urlStr)) {
+                setRequestProperty("Referer", "https://www.youtube.com/")
+                setRequestProperty("Origin", "https://www.youtube.com")
+            }
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) error("HTTP $code")
+            val total = conn.contentLengthLong
+            var readTotal = 0L
+            var lastUi = 0L
+            conn.inputStream.use { input ->
+                outFile.outputStream().use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (!cancelled) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        readTotal += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastUi >= 250L) {
+                            lastUi = now
+                            val pct = if (total > 0L) ((readTotal * 100L) / total).toInt().coerceIn(0, 99) else null
+                            val elapsedSec = ((now - startedAt) / 1000.0).coerceAtLeast(0.5)
+                            val eta = if (pct != null && pct > 2) {
+                                ((elapsedSec * (100 - pct)) / pct).toLong().coerceAtLeast(1L)
+                            } else null
+                            state = TrackDownloadState(
+                                title = title,
+                                progressPct = pct,
+                                downloadedBytes = readTotal,
+                                etaSeconds = eta
+                            )
+                        }
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private suspend fun runFfmpegAsync(
+        args: Array<String>,
+        totalDurationMs: Long,
+        startedAt: Long,
+        title: String
+    ) = kotlinx.coroutines.suspendCancellableCoroutine<Unit> { cont ->
+        val session = FFmpegKit.executeWithArgumentsAsync(
+            args,
+            { s ->
+                activeSessionId = null
+                if (!cont.isActive) return@executeWithArgumentsAsync
+                if (ReturnCode.isSuccess(s.returnCode)) {
+                    cont.resumeWith(Result.success(Unit))
+                } else {
+                    val errLine = s.allLogsAsString
+                        ?.lineSequence()
+                        ?.lastOrNull { it.contains("Error", ignoreCase = true) || it.contains("Invalid", ignoreCase = true) || it.contains("No such", ignoreCase = true) }
+                        ?: s.failStackTrace
+                        ?: "FFmpeg çıkış kodu: ${s.returnCode}"
+                    cont.resumeWith(Result.failure(IllegalStateException(errLine.take(140))))
+                }
+            },
+            { _ -> },
+            { stats ->
+                if (cancelled) return@executeWithArgumentsAsync
+                val now = System.currentTimeMillis()
+                val timeMs = stats.time.toLong()
+                val pct = if (totalDurationMs > 0L && timeMs > 0L) {
+                    ((timeMs * 100L) / totalDurationMs).toInt().coerceIn(0, 99)
+                } else null
+                val elapsedSec = ((now - startedAt) / 1000.0).coerceAtLeast(0.5)
+                val eta = if (pct != null && pct > 2) {
+                    ((elapsedSec * (100 - pct)) / pct).toLong().coerceAtLeast(1L)
+                } else null
+                state = TrackDownloadState(
+                    title = title,
+                    progressPct = pct,
+                    downloadedBytes = stats.size,
+                    etaSeconds = eta
+                )
+            }
+        )
+        activeSessionId = session.sessionId
+        cont.invokeOnCancellation {
+            runCatching { FFmpegKit.cancel(session.sessionId) }
+        }
+    }
+
+    private fun saveToDownloads(appCtx: Context, tempOut: File, fileName: String, mimeType: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MuxMaster")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = appCtx.contentResolver
+            val outUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("İndirilenler klasörüne yazılamadı")
+            resolver.openOutputStream(outUri)?.use { os ->
+                tempOut.inputStream().use { it.copyTo(os) }
+            } ?: error("Çıkış akışı açılamadı")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(outUri, values, null, null)
+        } else {
+            @Suppress("DEPRECATION")
+            val dlDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "MuxMaster"
+            ).apply { mkdirs() }
+            tempOut.copyTo(File(dlDir, fileName), overwrite = true)
+        }
+    }
+}
+
+@Composable
+internal fun TrackDownloadBanner(modifier: Modifier = Modifier) {
+    val st = TrackDownloadManager.state ?: return
+    Column(
+        modifier = modifier
+            .widthIn(min = 240.dp, max = 380.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xEE141822))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = when {
+                        st.errorText != null -> "İndirme başarısız"
+                        st.savedLocation != null -> "Kaydedildi"
+                        else -> st.title
+                    },
+                    color = when {
+                        st.errorText != null -> Color(0xFFFF6B6B)
+                        st.savedLocation != null -> Color(0xFF4ADE80)
+                        else -> Color.White
+                    },
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp,
+                    maxLines = 1
+                )
+                val sub = when {
+                    st.errorText != null -> st.errorText
+                    st.savedLocation != null -> st.savedLocation
+                    else -> buildString {
+                        if (st.progressPct != null) append("%${st.progressPct}")
+                        else append("İşleniyor…")
+                        if (st.downloadedBytes > 0L) {
+                            val mb = st.downloadedBytes / (1024f * 1024f)
+                            append(if (mb >= 1f) String.format(Locale.US, " • %.1f MB", mb) else " • ${st.downloadedBytes / 1024} KB")
+                        }
+                        if (st.etaSeconds != null) {
+                            append(" • ~${st.etaSeconds} sn kaldı")
+                        }
+                    }
+                }
+                Text(
+                    text = sub,
+                    color = Color(0xFFCBD5E1),
+                    fontSize = 11.sp,
+                    maxLines = 2
+                )
+            }
+            IconButton(
+                onClick = { if (st.isFinished) TrackDownloadManager.dismiss() else TrackDownloadManager.cancel() },
+                modifier = Modifier.size(28.dp)
+            ) {
+                Icon(Icons.Filled.Close, "Kapat / İptal", tint = Color.White, modifier = Modifier.size(18.dp))
+            }
+        }
+        if (!st.isFinished) {
+            Spacer(Modifier.height(6.dp))
+            if (st.progressPct != null) {
+                LinearProgressIndicator(
+                    progress = { (st.progressPct / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                    color = PurpleLight,
+                    trackColor = Color(0xFF2B3245)
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                    color = PurpleLight,
+                    trackColor = Color(0xFF2B3245)
+                )
+            }
         }
     }
 }
@@ -1608,7 +1836,6 @@ internal fun TrackMenuButtons(
     var sizeClosedAt by remember { mutableLongStateOf(0L) }
     fun recent(t: Long) = System.currentTimeMillis() - t < 400L
     val ctx = LocalContext.current
-    val extractScope = rememberCoroutineScope()
     val effectiveUri = sourceUri ?: player.currentMediaItem?.localConfiguration?.uri
     val canDownload = effectiveUri != null || !youtubeAudioUrl.isNullOrBlank()
     LaunchedEffect(audioMenu, textMenu, sizePanel) { onMenuState(audioMenu || textMenu || sizePanel) }
@@ -1659,18 +1886,17 @@ internal fun TrackMenuButtons(
                         val sel = !audioAuto && g.isTrackSelected(i)
                         val triggerDownload = {
                             audioMenu = false
-                            extractScope.launch {
-                                extractTrackToDownloads(
-                                    ctx = ctx,
-                                    sourceUri = effectiveUri,
-                                    sourceTitle = sourceTitle,
-                                    youtubeAudioUrl = youtubeAudioUrl,
-                                    format = fmt,
-                                    streamIndex = streamIdx,
-                                    trackDisplayLabel = label,
-                                    isSubtitle = false
-                                )
-                            }
+                            TrackDownloadManager.start(
+                                ctx = ctx,
+                                sourceUri = effectiveUri,
+                                sourceTitle = sourceTitle,
+                                youtubeAudioUrl = youtubeAudioUrl,
+                                format = fmt,
+                                streamIndex = streamIdx,
+                                trackDisplayLabel = label,
+                                isSubtitle = false,
+                                totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L
+                            )
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1792,18 +2018,17 @@ internal fun TrackMenuButtons(
                         val sel = !textOff && !textAuto && g.isTrackSelected(i)
                         val triggerDownload = {
                             textMenu = false
-                            extractScope.launch {
-                                extractTrackToDownloads(
-                                    ctx = ctx,
-                                    sourceUri = effectiveUri,
-                                    sourceTitle = sourceTitle,
-                                    youtubeAudioUrl = null,
-                                    format = fmt,
-                                    streamIndex = streamIdx,
-                                    trackDisplayLabel = label,
-                                    isSubtitle = true
-                                )
-                            }
+                            TrackDownloadManager.start(
+                                ctx = ctx,
+                                sourceUri = effectiveUri,
+                                sourceTitle = sourceTitle,
+                                youtubeAudioUrl = null,
+                                format = fmt,
+                                streamIndex = streamIdx,
+                                trackDisplayLabel = label,
+                                isSubtitle = true,
+                                totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L
+                            )
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -2558,6 +2783,9 @@ private fun TrimPlayer(
                             markHint,
                             Modifier.align(Alignment.TopStart).padding(8.dp)
                         )
+                        TrackDownloadBanner(
+                            Modifier.align(Alignment.TopCenter).padding(top = 8.dp, start = 12.dp, end = 12.dp)
+                        )
                     }
                 } else {
                     BoxWithConstraints(modifier = Modifier.fillMaxWidth().clipToBounds()) {
@@ -2569,6 +2797,9 @@ private fun TrimPlayer(
                             MarkHintChip(
                                 markHint,
                                 Modifier.align(Alignment.TopStart).padding(8.dp)
+                            )
+                            TrackDownloadBanner(
+                                Modifier.align(Alignment.TopCenter).padding(top = 8.dp, start = 12.dp, end = 12.dp)
                             )
                         }
                     }
@@ -6239,6 +6470,11 @@ private fun SingleOrFocusedPlayerContent(
                 .padding(bottom = if (controlsVisible) 110.dp else 24.dp)
         )
 
+        TrackDownloadBanner(
+            Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 56.dp, start = 16.dp, end = 16.dp)
+        )
         if (showRing && holder.buffering && !holder.isScrubbing && !holder.player.isPlaying && holder.errorText == null) {
             LoadingRing(Modifier.align(Alignment.Center))
             val status = holder.cloudStatus
@@ -6872,6 +7108,11 @@ private fun MultiGridVideoCell(
             fontScale = 0.72f
         )
 
+        TrackDownloadBanner(
+            Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 56.dp, start = 16.dp, end = 16.dp)
+        )
         if (showRing && holder.buffering && !holder.isScrubbing && !holder.player.isPlaying && holder.errorText == null) {
             LoadingRing(Modifier.align(Alignment.Center))
         }
