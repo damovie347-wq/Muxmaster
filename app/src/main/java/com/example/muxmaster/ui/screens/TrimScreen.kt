@@ -1607,13 +1607,14 @@ internal object TrackDownloadManager {
                                 args += listOf("-seekable", "1", "-reconnect", "1")
                             }
                             args += listOf(
+                                "-discard:v", "all",
                                 "-i", inputArg,
                                 "-map", mapFlag,
                                 "-vn", dropFlag, "-dn",
                                 codecFlag, "copy",
                                 tempOut.absolutePath
                             )
-                            runFfmpegAsync(id, args.toTypedArray(), totalDurationMs, startedAt, cancelFlag)
+                            runFfmpegAsync(id, args.toTypedArray(), totalDurationMs, startedAt, cancelFlag, proxy)
                         } finally {
                             proxy?.close()
                         }
@@ -1733,7 +1734,8 @@ internal object TrackDownloadManager {
         args: Array<String>,
         totalDurationMs: Long,
         startedAt: Long,
-        cancelFlag: java.util.concurrent.atomic.AtomicBoolean
+        cancelFlag: java.util.concurrent.atomic.AtomicBoolean,
+        proxy: LoopbackStreamProxy? = null
     ) = kotlinx.coroutines.suspendCancellableCoroutine<Unit> { cont ->
         val session = FFmpegKit.executeWithArgumentsAsync(
             args,
@@ -1760,7 +1762,8 @@ internal object TrackDownloadManager {
                     ((timeMs * 100f) / totalDurationMs.toFloat()).coerceIn(0f, 99.9f)
                 } else null
                 val elapsedSec = ((now - startedAt) / 1000.0).coerceAtLeast(0.5)
-                val speed = (stats.size / elapsedSec).toLong()
+                val netBytes = proxy?.networkBytesDownloaded?.get() ?: 0L
+                val speed = ((if (netBytes > stats.size) netBytes else stats.size) / elapsedSec).toLong()
                 val eta = if (pct != null && pct > 1f) {
                     ((elapsedSec * (100f - pct)) / pct).toLong().coerceAtLeast(1L)
                 } else null

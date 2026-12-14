@@ -462,11 +462,11 @@ internal class CloudStreamSession(private val context: Context, val uri: Uri) {
         private const val TAIL_BYTES = 4L * 1024L * 1024L
         /** Açılışta önden okunacak dosya başı miktarı. */
         private const val HEAD_BYTES = 1L * 1024L * 1024L
-        /** Seekable bulut (Google Drive SAF) paralel ön-okuma bloğu: 4 MB x 8 blok (32 MB ileri, 128 MB RAM önbellek). */
+        /** Seekable bulut (Google Drive SAF) paralel ön-okuma bloğu: 4 MB x 10 blok (40 MB ileri, 160 MB RAM önbellek). */
         private const val READAHEAD_BLOCK_SIZE = 4 shl 20
-        private const val MAX_CACHED_BLOCKS = 32
-        private const val PREFETCH_AHEAD_BLOCKS = 8
-        private val prefetchPool = Executors.newFixedThreadPool(8) { r ->
+        private const val MAX_CACHED_BLOCKS = 40
+        private const val PREFETCH_AHEAD_BLOCKS = 10
+        private val prefetchPool = Executors.newFixedThreadPool(12) { r ->
             Thread(r, "CloudReadAhead").apply {
                 isDaemon = true
                 priority = Thread.NORM_PRIORITY + 1
@@ -958,18 +958,21 @@ private class SafNativeDataSource(
 internal class LoopbackStreamProxy private constructor(
     private val totalLength: Long,
     private val readAtFn: (pos: Long, buf: ByteArray, off: Int, len: Int) -> Int,
-    private val onClose: () -> Unit
+    private val onClose: () -> Unit,
+    val networkBytesDownloaded: java.util.concurrent.atomic.AtomicLong = java.util.concurrent.atomic.AtomicLong(0L)
 ) : java.io.Closeable {
 
     private val serverSocket = java.net.ServerSocket(
         0,
-        8,
+        16,
         java.net.InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
     )
     @Volatile private var closed = false
     val localUrl: String = "http://127.0.0.1:${serverSocket.localPort}/media"
 
     init {
+        System.setProperty("http.keepAlive", "true")
+        System.setProperty("http.maxConnections", "32")
         Thread({
             while (!closed) {
                 val sock = try {
@@ -991,6 +994,7 @@ internal class LoopbackStreamProxy private constructor(
     private fun handleClient(sock: java.net.Socket) {
         try {
             sock.soTimeout = 30_000
+            runCatching { sock.sendBufferSize = 1 shl 20 }
             val input = sock.getInputStream().bufferedReader(Charsets.US_ASCII)
             val requestLine = input.readLine() ?: return
             val parts = requestLine.split(' ')
@@ -1046,7 +1050,7 @@ internal class LoopbackStreamProxy private constructor(
                 return
             }
 
-            val buf = ByteArray(512 * 1024)
+            val buf = ByteArray(1 shl 20)
             var pos = start
             var remaining = if (total > 0L) (end - start + 1L).coerceAtLeast(0L) else Long.MAX_VALUE
             while (!closed && remaining > 0L) {
@@ -1073,36 +1077,73 @@ internal class LoopbackStreamProxy private constructor(
     }
 
     companion object {
+        private fun openWithRedirects(
+            urlStr: String,
+            userAgent: String,
+            sendYoutubeReferer: Boolean,
+            rangeHeader: String?
+        ): Pair<java.net.HttpURLConnection, String> {
+            var current = urlStr
+            for (hop in 0 until 6) {
+                val conn = (java.net.URL(current).openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 12_000
+                    readTimeout = 20_000
+                    instanceFollowRedirects = false
+                    setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("Connection", "keep-alive")
+                    if (rangeHeader != null) setRequestProperty("Range", rangeHeader)
+                    if (sendYoutubeReferer) {
+                        setRequestProperty("Referer", "https://www.youtube.com/")
+                        setRequestProperty("Origin", "https://www.youtube.com")
+                    }
+                }
+                val rc = conn.responseCode
+                if (rc in setOf(301, 302, 303, 307, 308)) {
+                    val loc = conn.getHeaderField("Location")
+                    conn.disconnect()
+                    if (loc.isNullOrBlank()) throw IOException("Yönlendirme konumu boş ($rc)")
+                    current = java.net.URL(java.net.URL(current), loc).toString()
+                    continue
+                }
+                return conn to current
+            }
+            throw IOException("Çok fazla yönlendirme")
+        }
+
         fun forSafUri(context: Context, uri: Uri): LoopbackStreamProxy? {
             return runCatching {
                 val session = DriveStreamResolver.session(context, uri)
                 session.ensureOpen()
                 val total = session.totalLength
                 if (total <= 0L) return null
+                val netBytes = java.util.concurrent.atomic.AtomicLong(0L)
                 LoopbackStreamProxy(
                     totalLength = total,
-                    readAtFn = { pos, buf, off, len -> session.readAt(pos, buf, off, len) },
-                    onClose = { }
+                    readAtFn = { pos, buf, off, len ->
+                        val n = session.readAt(pos, buf, off, len)
+                        if (n > 0) netBytes.addAndGet(n.toLong())
+                        n
+                    },
+                    onClose = { },
+                    networkBytesDownloaded = netBytes
                 )
             }.getOrNull()
         }
 
         fun forHttpUrl(urlStr: String, userAgent: String, sendYoutubeReferer: Boolean): LoopbackStreamProxy? {
             return runCatching {
+                System.setProperty("http.keepAlive", "true")
+                System.setProperty("http.maxConnections", "32")
                 var total = -1L
                 var supportsRange = false
-                // 1) Range: bytes=0-0 ile kesin 206 + toplam boyut testi (HEAD Accept-Ranges göndermeyen sunucular dahil)
-                val probeConn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
-                    connectTimeout = 10_000
-                    readTimeout = 10_000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", userAgent)
-                    setRequestProperty("Range", "bytes=0-0")
-                    if (sendYoutubeReferer) {
-                        setRequestProperty("Referer", "https://www.youtube.com/")
-                        setRequestProperty("Origin", "https://www.youtube.com")
-                    }
-                }
+                var resolvedUrl = urlStr
+                val (probeConn, finalUrl) = openWithRedirects(
+                    urlStr = urlStr,
+                    userAgent = userAgent,
+                    sendYoutubeReferer = sendYoutubeReferer,
+                    rangeHeader = "bytes=0-0"
+                )
+                resolvedUrl = finalUrl
                 try {
                     val rc = probeConn.responseCode
                     if (rc == 206) {
@@ -1115,10 +1156,11 @@ internal class LoopbackStreamProxy private constructor(
                 }
                 if (!supportsRange || total <= 0L) return null
 
+                val netBytes = java.util.concurrent.atomic.AtomicLong(0L)
                 val blockSize = 4 shl 20 // 4 MB
-                val maxCached = 32
-                val ahead = 8
-                val pool = Executors.newFixedThreadPool(8) { r ->
+                val maxCached = 40
+                val ahead = 10
+                val pool = Executors.newFixedThreadPool(12) { r ->
                     Thread(r, "HttpLoopbackPrefetch").apply {
                         isDaemon = true
                         priority = Thread.NORM_PRIORITY + 1
@@ -1151,17 +1193,12 @@ internal class LoopbackStreamProxy private constructor(
                         if (start >= total) { s.len = 0; return }
                         val end = min(start + blockSize.toLong() - 1L, total - 1L)
                         val want = (end - start + 1L).toInt()
-                        val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
-                            connectTimeout = 12_000
-                            readTimeout = 20_000
-                            instanceFollowRedirects = true
-                            setRequestProperty("User-Agent", userAgent)
-                            setRequestProperty("Range", "bytes=$start-$end")
-                            if (sendYoutubeReferer) {
-                                setRequestProperty("Referer", "https://www.youtube.com/")
-                                setRequestProperty("Origin", "https://www.youtube.com")
-                            }
-                        }
+                        val (conn, _) = openWithRedirects(
+                            urlStr = resolvedUrl,
+                            userAgent = userAgent,
+                            sendYoutubeReferer = sendYoutubeReferer,
+                            rangeHeader = "bytes=$start-$end"
+                        )
                         try {
                             val rc = conn.responseCode
                             if (rc != 206 && rc != 200) throw IOException("HTTP $rc")
@@ -1172,6 +1209,7 @@ internal class LoopbackStreamProxy private constructor(
                                     val n = inp.read(buf, filled, want - filled)
                                     if (n <= 0) break
                                     filled += n
+                                    netBytes.addAndGet(n.toLong())
                                 }
                             }
                             s.data = buf
@@ -1217,7 +1255,8 @@ internal class LoopbackStreamProxy private constructor(
                         proxyClosed.set(true)
                         synchronized(lock) { cache.clear() }
                         runCatching { pool.shutdownNow() }
-                    }
+                    },
+                    networkBytesDownloaded = netBytes
                 )
             }.getOrNull()
         }
