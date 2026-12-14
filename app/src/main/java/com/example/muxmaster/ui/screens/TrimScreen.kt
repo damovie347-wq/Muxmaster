@@ -146,6 +146,7 @@ import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.mp4.Mp4Extractor
 import com.example.muxmaster.data.DriveStreamResolver
 import com.example.muxmaster.data.InputAccess
+import com.example.muxmaster.data.LoopbackStreamProxy
 import com.example.muxmaster.data.FrameClock
 import com.example.muxmaster.data.MediaCache
 import com.example.muxmaster.data.PlayerPerf
@@ -1489,8 +1490,9 @@ private fun originalTrackExtension(format: Format, isSubtitle: Boolean): Pair<St
 
 internal data class TrackDownloadState(
     val title: String,
-    val progressPct: Int? = null,
+    val progressPct: Float? = null,
     val downloadedBytes: Long = 0L,
+    val speedBytesPerSec: Long = 0L,
     val etaSeconds: Long? = null,
     val isFinished: Boolean = false,
     val savedLocation: String? = null,
@@ -1560,21 +1562,40 @@ internal object TrackDownloadManager {
                         downloadDirectHttp(youtubeAudioUrl, tempOut, startedAt, "$kindLabel: $trackDisplayLabel")
                     } else {
                         val uri = sourceUri ?: error("Kaynak URI bulunamadı")
-                        val inputArg = InputAccess.realPath(appCtx, uri)
-                            ?: if (uri.scheme == "content") FFmpegKitConfig.getSafParameterForRead(appCtx, uri)
-                            else uri.toString()
-                        val mapFlag = if (isSubtitle) "0:s:$streamIndex" else "0:a:$streamIndex"
-                        val codecFlag = if (isSubtitle) "-c:s" else "-c:a"
-                        val dropFlag = if (isSubtitle) "-an" else "-sn"
-                        val args = arrayOf(
-                            "-nostdin", "-y",
-                            "-i", inputArg,
-                            "-map", mapFlag,
-                            "-vn", dropFlag, "-dn",
-                            codecFlag, "copy",
-                            tempOut.absolutePath
-                        )
-                        runFfmpegAsync(args, totalDurationMs, startedAt, "$kindLabel: $trackDisplayLabel")
+                        val real = InputAccess.realPath(appCtx, uri)
+                        val proxy: LoopbackStreamProxy? = when {
+                            real != null -> null
+                            uri.scheme == "content" -> LoopbackStreamProxy.forSafUri(appCtx, uri)
+                            uri.scheme == "http" || uri.scheme == "https" -> LoopbackStreamProxy.forHttpUrl(
+                                urlStr = uri.toString(),
+                                userAgent = YouTubeResolver.USER_AGENT,
+                                sendYoutubeReferer = false
+                            )
+                            else -> null
+                        }
+                        try {
+                            val inputArg = real
+                                ?: proxy?.localUrl
+                                ?: if (uri.scheme == "content") FFmpegKitConfig.getSafParameterForRead(appCtx, uri)
+                                else uri.toString()
+                            val mapFlag = if (isSubtitle) "0:s:$streamIndex" else "0:a:$streamIndex"
+                            val codecFlag = if (isSubtitle) "-c:s" else "-c:a"
+                            val dropFlag = if (isSubtitle) "-an" else "-sn"
+                            val args = mutableListOf("-nostdin", "-y")
+                            if (proxy != null) {
+                                args += listOf("-seekable", "1", "-reconnect", "1")
+                            }
+                            args += listOf(
+                                "-i", inputArg,
+                                "-map", mapFlag,
+                                "-vn", dropFlag, "-dn",
+                                codecFlag, "copy",
+                                tempOut.absolutePath
+                            )
+                            runFfmpegAsync(args.toTypedArray(), totalDurationMs, startedAt, "$kindLabel: $trackDisplayLabel")
+                        } finally {
+                            proxy?.close()
+                        }
                     }
                     if (cancelled) error("İptal edildi")
                     if (!tempOut.exists() || tempOut.length() == 0L) {
@@ -1591,7 +1612,7 @@ internal object TrackDownloadManager {
             result.onSuccess { savedLoc ->
                 state = TrackDownloadState(
                     title = "$kindLabel: $trackDisplayLabel",
-                    progressPct = 100,
+                    progressPct = 100f,
                     isFinished = true,
                     savedLocation = savedLoc
                 )
@@ -1644,15 +1665,17 @@ internal object TrackDownloadManager {
                         val now = System.currentTimeMillis()
                         if (now - lastUi >= 250L) {
                             lastUi = now
-                            val pct = if (total > 0L) ((readTotal * 100L) / total).toInt().coerceIn(0, 99) else null
+                            val pct = if (total > 0L) ((readTotal * 100f) / total.toFloat()).coerceIn(0f, 99.9f) else null
                             val elapsedSec = ((now - startedAt) / 1000.0).coerceAtLeast(0.5)
-                            val eta = if (pct != null && pct > 2) {
-                                ((elapsedSec * (100 - pct)) / pct).toLong().coerceAtLeast(1L)
+                            val speed = (readTotal / elapsedSec).toLong()
+                            val eta = if (pct != null && pct > 1f) {
+                                ((elapsedSec * (100f - pct)) / pct).toLong().coerceAtLeast(1L)
                             } else null
                             state = TrackDownloadState(
                                 title = title,
                                 progressPct = pct,
                                 downloadedBytes = readTotal,
+                                speedBytesPerSec = speed,
                                 etaSeconds = eta
                             )
                         }
@@ -1692,16 +1715,18 @@ internal object TrackDownloadManager {
                 val now = System.currentTimeMillis()
                 val timeMs = stats.time.toLong()
                 val pct = if (totalDurationMs > 0L && timeMs > 0L) {
-                    ((timeMs * 100L) / totalDurationMs).toInt().coerceIn(0, 99)
+                    ((timeMs * 100f) / totalDurationMs.toFloat()).coerceIn(0f, 99.9f)
                 } else null
                 val elapsedSec = ((now - startedAt) / 1000.0).coerceAtLeast(0.5)
-                val eta = if (pct != null && pct > 2) {
-                    ((elapsedSec * (100 - pct)) / pct).toLong().coerceAtLeast(1L)
+                val speed = (stats.size / elapsedSec).toLong()
+                val eta = if (pct != null && pct > 1f) {
+                    ((elapsedSec * (100f - pct)) / pct).toLong().coerceAtLeast(1L)
                 } else null
                 state = TrackDownloadState(
                     title = title,
                     progressPct = pct,
                     downloadedBytes = stats.size,
+                    speedBytesPerSec = speed,
                     etaSeconds = eta
                 )
             }
@@ -1771,14 +1796,22 @@ internal fun TrackDownloadBanner(modifier: Modifier = Modifier) {
                     st.errorText != null -> st.errorText
                     st.savedLocation != null -> st.savedLocation
                     else -> buildString {
-                        if (st.progressPct != null) append("%${st.progressPct}")
-                        else append("İşleniyor…")
+                        if (st.progressPct != null) {
+                            if (st.progressPct < 10f) append(String.format(Locale.US, "%%%.1f", st.progressPct))
+                            else append("%${st.progressPct.toInt()}")
+                        } else {
+                            append("İşleniyor…")
+                        }
                         if (st.downloadedBytes > 0L) {
                             val mb = st.downloadedBytes / (1024f * 1024f)
                             append(if (mb >= 1f) String.format(Locale.US, " • %.1f MB", mb) else " • ${st.downloadedBytes / 1024} KB")
                         }
+                        if (st.speedBytesPerSec > 0L) {
+                            val spMb = st.speedBytesPerSec / (1024f * 1024f)
+                            append(if (spMb >= 1f) String.format(Locale.US, " • %.1f MB/sn", spMb) else " • ${st.speedBytesPerSec / 1024} KB/sn")
+                        }
                         if (st.etaSeconds != null) {
-                            append(" • ~${st.etaSeconds} sn kaldı")
+                            append(" • ~${st.etaSeconds} sn")
                         }
                     }
                 }

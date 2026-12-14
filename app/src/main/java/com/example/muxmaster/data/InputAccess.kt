@@ -462,11 +462,11 @@ internal class CloudStreamSession(private val context: Context, val uri: Uri) {
         private const val TAIL_BYTES = 4L * 1024L * 1024L
         /** Açılışta önden okunacak dosya başı miktarı. */
         private const val HEAD_BYTES = 1L * 1024L * 1024L
-        /** Seekable bulut (Google Drive SAF) paralel ön-okuma bloğu: 4 MB x 4 blok (16 MB ileri, 64 MB RAM önbellek). */
+        /** Seekable bulut (Google Drive SAF) paralel ön-okuma bloğu: 4 MB x 6 blok (24 MB ileri, 96 MB RAM önbellek). */
         private const val READAHEAD_BLOCK_SIZE = 4 shl 20
-        private const val MAX_CACHED_BLOCKS = 16
-        private const val PREFETCH_AHEAD_BLOCKS = 4
-        private val prefetchPool = Executors.newFixedThreadPool(3) { r ->
+        private const val MAX_CACHED_BLOCKS = 24
+        private const val PREFETCH_AHEAD_BLOCKS = 6
+        private val prefetchPool = Executors.newFixedThreadPool(6) { r ->
             Thread(r, "CloudReadAhead").apply {
                 isDaemon = true
                 priority = Thread.NORM_PRIORITY + 1
@@ -946,5 +946,271 @@ private class SafNativeDataSource(
         }
         // Oturum paylaşımlıdır; burada kapatılmaz (bağlantı/indirme baştan başlamasın).
         session = null
+    }
+}
+
+
+/**
+ * FFmpegKit'in yavaş tek-iş-parçacıklı `saf:` / tek-bağlantılı `http:` protokollerini
+ * atlayıp 6 paralel 4 MB ön-okuma hattını (110–500 Mbps tam doygunluk) kullanması için
+ * yerel 127.0.0.1 HTTP Range köprüsü.
+ */
+internal class LoopbackStreamProxy private constructor(
+    private val totalLength: Long,
+    private val readAtFn: (pos: Long, buf: ByteArray, off: Int, len: Int) -> Int,
+    private val onClose: () -> Unit
+) : java.io.Closeable {
+
+    private val serverSocket = java.net.ServerSocket(
+        0,
+        8,
+        java.net.InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+    )
+    @Volatile private var closed = false
+    val localUrl: String = "http://127.0.0.1:${serverSocket.localPort}/media"
+
+    init {
+        Thread({
+            while (!closed) {
+                val sock = try {
+                    serverSocket.accept()
+                } catch (_: Throwable) {
+                    break
+                }
+                Thread({ handleClient(sock) }, "LoopbackClient").apply {
+                    isDaemon = true
+                    priority = Thread.NORM_PRIORITY + 1
+                }.start()
+            }
+        }, "LoopbackAccept").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY + 1
+        }.start()
+    }
+
+    private fun handleClient(sock: java.net.Socket) {
+        try {
+            sock.soTimeout = 30_000
+            val input = sock.getInputStream().bufferedReader(Charsets.US_ASCII)
+            val requestLine = input.readLine() ?: return
+            val parts = requestLine.split(' ')
+            val method = parts.getOrNull(0)?.uppercase() ?: "GET"
+            var rangeHeader: String? = null
+            while (true) {
+                val line = input.readLine() ?: break
+                if (line.isEmpty()) break
+                if (line.startsWith("Range:", ignoreCase = true)) {
+                    rangeHeader = line.substringAfter(':').trim()
+                }
+            }
+
+            val total = totalLength
+            var start = 0L
+            var end = if (total > 0L) total - 1L else -1L
+            var isPartial = false
+            if (rangeHeader != null && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+                val spec = rangeHeader.substring(6).trim()
+                val dash = spec.indexOf('-')
+                if (dash >= 0) {
+                    val sPart = spec.substring(0, dash).trim()
+                    val ePart = spec.substring(dash + 1).trim()
+                    val parsedStart = sPart.toLongOrNull()
+                    if (parsedStart != null) {
+                        start = parsedStart
+                        if (ePart.isNotEmpty()) {
+                            ePart.toLongOrNull()?.let { end = if (total > 0L) min(it, total - 1L) else it }
+                        }
+                        isPartial = true
+                    }
+                }
+            }
+
+            val out = sock.getOutputStream()
+            val header = buildString {
+                if (isPartial && total > 0L) {
+                    val contentLen = (end - start + 1L).coerceAtLeast(0L)
+                    append("HTTP/1.1 206 Partial Content\r\n")
+                    append("Content-Range: bytes $start-$end/$total\r\n")
+                    append("Content-Length: $contentLen\r\n")
+                } else {
+                    append("HTTP/1.1 200 OK\r\n")
+                    if (total > 0L) append("Content-Length: $total\r\n")
+                }
+                append("Accept-Ranges: bytes\r\n")
+                append("Content-Type: application/octet-stream\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            out.write(header.toByteArray(Charsets.US_ASCII))
+            if (method == "HEAD") {
+                out.flush()
+                return
+            }
+
+            val buf = ByteArray(512 * 1024)
+            var pos = start
+            var remaining = if (total > 0L) (end - start + 1L).coerceAtLeast(0L) else Long.MAX_VALUE
+            while (!closed && remaining > 0L) {
+                val want = min(buf.size.toLong(), remaining).toInt()
+                val n = readAtFn(pos, buf, 0, want)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                pos += n
+                if (remaining != Long.MAX_VALUE) remaining -= n
+            }
+            out.flush()
+        } catch (_: Throwable) {
+            // İstemci bağlantıyı kapattı veya seek yaptı
+        } finally {
+            runCatching { sock.close() }
+        }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        runCatching { serverSocket.close() }
+        runCatching { onClose() }
+    }
+
+    companion object {
+        fun forSafUri(context: Context, uri: Uri): LoopbackStreamProxy? {
+            return runCatching {
+                val session = DriveStreamResolver.session(context, uri)
+                session.ensureOpen()
+                val total = session.totalLength
+                if (total <= 0L) return null
+                LoopbackStreamProxy(
+                    totalLength = total,
+                    readAtFn = { pos, buf, off, len -> session.readAt(pos, buf, off, len) },
+                    onClose = { }
+                )
+            }.getOrNull()
+        }
+
+        fun forHttpUrl(urlStr: String, userAgent: String, sendYoutubeReferer: Boolean): LoopbackStreamProxy? {
+            return runCatching {
+                val headConn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "HEAD"
+                    connectTimeout = 10_000
+                    readTimeout = 10_000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", userAgent)
+                    if (sendYoutubeReferer) {
+                        setRequestProperty("Referer", "https://www.youtube.com/")
+                        setRequestProperty("Origin", "https://www.youtube.com")
+                    }
+                }
+                val code = headConn.responseCode
+                val total = headConn.contentLengthLong
+                val acceptsRanges = headConn.getHeaderField("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
+                headConn.disconnect()
+                if (code !in 200..299 || total <= 0L || !acceptsRanges) return null
+
+                val blockSize = 4 shl 20 // 4 MB
+                val maxCached = 24
+                val ahead = 6
+                val pool = Executors.newFixedThreadPool(6) { r ->
+                    Thread(r, "HttpLoopbackPrefetch").apply {
+                        isDaemon = true
+                        priority = Thread.NORM_PRIORITY + 1
+                    }
+                }
+                val lock = Object()
+                class Slot(val idx: Long) {
+                    val latch = CountDownLatch(1)
+                    @Volatile var data: ByteArray? = null
+                    @Volatile var len: Int = 0
+                    @Volatile var err: IOException? = null
+                }
+                val cache = object : LinkedHashMap<Long, Slot>(maxCached + 4, 0.75f, true) {
+                    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Slot>?): Boolean = size > maxCached
+                }
+                @Volatile var proxyClosed = false
+
+                fun getOrStart(idx: Long): Pair<Slot, Boolean> {
+                    synchronized(lock) {
+                        cache[idx]?.let { return it to false }
+                        val s = Slot(idx)
+                        cache[idx] = s
+                        return s to true
+                    }
+                }
+
+                fun fetch(s: Slot) {
+                    try {
+                        val start = s.idx * blockSize.toLong()
+                        if (start >= total) { s.len = 0; return }
+                        val end = min(start + blockSize.toLong() - 1L, total - 1L)
+                        val want = (end - start + 1L).toInt()
+                        val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+                            connectTimeout = 12_000
+                            readTimeout = 20_000
+                            instanceFollowRedirects = true
+                            setRequestProperty("User-Agent", userAgent)
+                            setRequestProperty("Range", "bytes=$start-$end")
+                            if (sendYoutubeReferer) {
+                                setRequestProperty("Referer", "https://www.youtube.com/")
+                                setRequestProperty("Origin", "https://www.youtube.com")
+                            }
+                        }
+                        try {
+                            val rc = conn.responseCode
+                            if (rc != 206 && rc != 200) throw IOException("HTTP $rc")
+                            val buf = ByteArray(want)
+                            var filled = 0
+                            conn.inputStream.use { inp ->
+                                while (filled < want && !proxyClosed) {
+                                    val n = inp.read(buf, filled, want - filled)
+                                    if (n <= 0) break
+                                    filled += n
+                                }
+                            }
+                            s.data = buf
+                            s.len = filled
+                        } finally {
+                            conn.disconnect()
+                        }
+                    } catch (t: Throwable) {
+                        if (!proxyClosed) s.err = if (t is IOException) t else IOException(t)
+                    } finally {
+                        s.latch.countDown()
+                    }
+                }
+
+                fun schedule(curIdx: Long) {
+                    for (d in 1..ahead) {
+                        val idx = curIdx + d
+                        if (idx * blockSize.toLong() >= total) break
+                        val (sl, isNew) = getOrStart(idx)
+                        if (isNew && !proxyClosed) {
+                            runCatching { pool.execute { if (!proxyClosed) fetch(sl) else sl.latch.countDown() } }
+                                .onFailure { sl.latch.countDown() }
+                        }
+                    }
+                }
+
+                LoopbackStreamProxy(
+                    totalLength = total,
+                    readAtFn = { pos, buf, off, len ->
+                        val idx = pos / blockSize.toLong()
+                        val bOff = (pos % blockSize.toLong()).toInt()
+                        val (sl, isNew) = getOrStart(idx)
+                        schedule(idx)
+                        if (isNew) fetch(sl) else sl.latch.await()
+                        sl.err?.let { throw it }
+                        val d = sl.data ?: return@LoopbackStreamProxy -1
+                        if (bOff >= sl.len) return@LoopbackStreamProxy -1
+                        val avail = min(len, sl.len - bOff)
+                        System.arraycopy(d, bOff, buf, off, avail)
+                        avail
+                    },
+                    onClose = {
+                        proxyClosed = true
+                        synchronized(lock) { cache.clear() }
+                        runCatching { pool.shutdownNow() }
+                    }
+                )
+            }.getOrNull()
+        }
     }
 }
