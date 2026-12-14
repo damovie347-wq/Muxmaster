@@ -33,6 +33,13 @@ import java.util.concurrent.TimeUnit
 enum class YouTubeAudioPreference { AUTO, OPUS, M4A }
 enum class YouTubeHdrPreference { AUTO, SDR, HDR }
 
+data class YouTubeStreamPair(
+    val videoUrl: String,
+    val audioUrl: String?,
+    val isMuxed: Boolean = false,
+    val isHls: Boolean = false
+)
+
 data class YouTubeQuality(
     val label: String,
     val shortLabel: String,
@@ -53,8 +60,7 @@ data class YouTubeQuality(
     val opusAudioCacheKey: String? = null,
     val m4aAudioUrl: String? = null,
     val m4aAudioCacheKey: String? = null,
-    val fallbackVideoUrls: List<String> = emptyList(),
-    val fallbackAudioUrls: List<String> = emptyList()
+    val fallbackPairs: List<YouTubeStreamPair> = emptyList()
 ) {
     fun resolveAudio(
         pref: YouTubeAudioPreference,
@@ -208,10 +214,9 @@ object YouTubeResolver {
         val normalized = rawUrl.trim().let { if (it.contains("://")) it else "https://$it" }
         val parsedId = extractVideoId(normalized)
 
-        // Çoklu kaynak paralel çalışır:
-        // 1) ANDROID_VR (8K 4320p, AV1, HDR, PoToken gerektirmeyen temiz URL'ler)
-        // 2) IOS (yeni videolarda 403 vermeyen kararlı MP4/M4A/Opus akışları)
-        // 3) NewPipeExtractor (ek yedek ve metadata)
+        // NewPipeExtractor + ANDROID_VR + IOS paralel çalışır.
+        // Birincil kaynak NewPipeExtractor (kararlı); her kalite için ANDROID_VR, IOS ve HLS
+        // eşleştirilmiş video+ses çiftleri (fallbackPairs) olarak eklenir.
         val vrFuture: CompletableFuture<VrResult?>? = parsedId?.let { id ->
             CompletableFuture.supplyAsync {
                 runCatching { fetchInnertubeFormats(id, InnertubeClient.ANDROID_VR, forceRefreshVisitor) }.getOrNull()
@@ -226,21 +231,15 @@ object YouTubeResolver {
             runCatching { StreamInfo.getInfo(ServiceList.YouTube, normalized) }.getOrNull()
         }
 
-        val vr = runCatching { vrFuture?.get(10, TimeUnit.SECONDS) }.getOrNull()
-        val ios = runCatching { iosFuture?.get(10, TimeUnit.SECONDS) }.getOrNull()
-        val innertubeHasVod = (vr != null && vr.formats.any { it.isVideo } && vr.formats.any { it.isAudio }) ||
-            (ios != null && ios.formats.any { it.isVideo } && ios.formats.any { it.isAudio })
-
-        // Innertube zaten akış verdiyse NewPipe'ı en fazla 2 sn bekle (yedek URL'leri toplamak için), yoksa tam bekle
-        val info = runCatching {
-            newPipeFuture.get(if (innertubeHasVod) 2L else 12L, TimeUnit.SECONDS)
-        }.getOrNull()
+        val info = runCatching { newPipeFuture.get(12, TimeUnit.SECONDS) }.getOrNull()
+        val vr = runCatching { vrFuture?.get(8, TimeUnit.SECONDS) }.getOrNull()
+        val ios = runCatching { iosFuture?.get(8, TimeUnit.SECONDS) }.getOrNull()
 
         val androidFallback = if (
             parsedId != null &&
+            info == null &&
             (vr == null || vr.formats.isEmpty()) &&
-            (ios == null || ios.formats.isEmpty()) &&
-            info == null
+            (ios == null || ios.formats.isEmpty())
         ) {
             runCatching { fetchInnertubeFormats(parsedId, InnertubeClient.ANDROID, forceRefreshVisitor) }.getOrNull()
         } else null
@@ -263,15 +262,19 @@ object YouTubeResolver {
             ?: parsedId
             ?: normalized.hashCode().toString()
 
-        val validAudio = info?.audioStreams.orEmpty()
-            .filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
-
-        val allInnertubeAudios = buildList {
-            vr?.formats?.filter { it.isAudio && !it.isMuxed }?.let(::addAll)
-            ios?.formats?.filter { it.isAudio && !it.isMuxed }?.let(::addAll)
-            androidFallback?.formats?.filter { it.isAudio && !it.isMuxed }?.let(::addAll)
+        fun pickClientAudios(formats: List<VrRawFormat>): Pair<String?, String?> {
+            val audios = formats.filter { it.isAudio && !it.isMuxed }
+            val m4a = audios
+                .filter { it.mimeType.contains("mp4", ignoreCase = true) || it.codecString.contains("mp4a", ignoreCase = true) }
+                .maxByOrNull { it.bitrateBps }?.url
+            val opus = audios
+                .filter { it.mimeType.contains("webm", ignoreCase = true) || it.codecString.contains("opus", ignoreCase = true) }
+                .maxByOrNull { it.bitrateBps }?.url
+            return m4a to opus
         }
 
+        val validAudio = info?.audioStreams.orEmpty()
+            .filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
         val bestM4aNewPipe = validAudio
             .filter { it.format?.name.orEmpty().uppercase(Locale.US) in setOf("M4A", "MP4A") }
             .maxByOrNull { it.averageBitrate }
@@ -284,45 +287,44 @@ object YouTubeResolver {
             .maxByOrNull { it.averageBitrate }
         val bestFallbackAudio = pickBestAudio(validAudio)
 
-        val innertubeM4as = allInnertubeAudios
-            .filter { it.mimeType.contains("mp4", ignoreCase = true) || it.codecString.contains("mp4a", ignoreCase = true) }
-            .sortedByDescending { it.bitrateBps }
-        val innertubeOpus = allInnertubeAudios
-            .filter { it.mimeType.contains("webm", ignoreCase = true) || it.codecString.contains("opus", ignoreCase = true) }
-            .sortedByDescending { it.bitrateBps }
+        val (vrM4aUrl, vrOpusUrl) = pickClientAudios(vr?.formats.orEmpty())
+        val (iosM4aUrl, iosOpusUrl) = pickClientAudios(ios?.formats.orEmpty())
+        val (andM4aUrl, andOpusUrl) = pickClientAudios(androidFallback?.formats.orEmpty())
 
-        // Innertube (ANDROID_VR / IOS) birincil, NewPipe yedek olarak tutulur
-        val m4aCandidates = (innertubeM4as.map { it.url } + listOfNotNull(bestM4aNewPipe?.content)).distinct()
-        val opusCandidates = (innertubeOpus.map { it.url } + listOfNotNull(bestOpusNewPipe?.content)).distinct()
-
-        val m4aUrl = m4aCandidates.firstOrNull()
-        val m4aBps = innertubeM4as.firstOrNull()?.bitrateBps ?: bestM4aNewPipe?.averageBitrate?.coerceAtLeast(0) ?: 0
+        val m4aUrl = bestM4aNewPipe?.content ?: vrM4aUrl ?: iosM4aUrl ?: andM4aUrl
+        val m4aBps = bestM4aNewPipe?.averageBitrate?.coerceAtLeast(0) ?: 0
         val m4aKey = m4aUrl?.let { "yt:$videoId:a:m4a_$m4aBps" }
 
-        val opusUrl = opusCandidates.firstOrNull()
-        val opusBps = innertubeOpus.firstOrNull()?.bitrateBps ?: bestOpusNewPipe?.averageBitrate?.coerceAtLeast(0) ?: 0
+        val opusUrl = bestOpusNewPipe?.content ?: vrOpusUrl ?: iosOpusUrl ?: andOpusUrl
+        val opusBps = bestOpusNewPipe?.averageBitrate?.coerceAtLeast(0) ?: 0
         val opusKey = opusUrl?.let { "yt:$videoId:a:opus_$opusBps" }
 
-        val defaultAudioUrl = m4aUrl ?: opusUrl ?: bestFallbackAudio?.content ?: allInnertubeAudios.firstOrNull()?.url
-        val allAudioFallbacks = (m4aCandidates + opusCandidates + listOfNotNull(bestFallbackAudio?.content))
-            .distinct()
-            .filter { it != defaultAudioUrl }
+        val npDefaultAudio = bestM4aNewPipe?.content ?: bestOpusNewPipe?.content ?: bestFallbackAudio?.content
+        val defaultAudioUrl = npDefaultAudio ?: vrM4aUrl ?: vrOpusUrl ?: iosM4aUrl ?: iosOpusUrl ?: andM4aUrl ?: andOpusUrl
         val defaultAudioKey = m4aKey ?: opusKey ?: bestFallbackAudio?.let {
             "yt:$videoId:a:${it.format?.name.orEmpty()}_${it.averageBitrate.coerceAtLeast(0)}"
         }
 
+        val hls = info?.hlsUrl?.takeIf { it.isNotBlank() }
+            ?: ios?.hlsUrl?.takeIf { it.isNotBlank() }
+            ?: vr?.hlsUrl?.takeIf { it.isNotBlank() }
+            ?: androidFallback?.hlsUrl?.takeIf { it.isNotBlank() }
+
         val byKey = LinkedHashMap<String, YouTubeQuality>()
 
-        fun addAdaptiveQuality(
+        fun addQualityWithPair(
             h: Int,
             w: Int,
             fps: Int,
             codecName: String,
             hdrType: String,
             bps: Int,
-            videoUrl: String
+            videoUrl: String,
+            pairAudioUrl: String?,
+            isMuxed: Boolean = false
         ) {
-            if (defaultAudioUrl == null || h <= 0) return
+            if (h <= 0) return
+            if (!isMuxed && pairAudioUrl == null) return
             val isDv = hdrType == "DV"
             val isHdr = hdrType == "HDR" || isDv
             val key = "${h}_${fps}_${codecName}_$hdrType"
@@ -343,28 +345,54 @@ object YouTubeResolver {
                     codec = codecName,
                     bitrateBps = bps,
                     videoUrl = videoUrl,
-                    audioUrl = defaultAudioUrl,
-                    isMuxed = false,
+                    audioUrl = if (isMuxed) null else pairAudioUrl,
+                    isMuxed = isMuxed,
                     hwSupported = hwOk,
                     isHdr = isHdr,
                     isDolbyVision = isDv,
                     videoCacheKey = "yt:$videoId:v:${h}_${fps}_${codecName}_${hdrType}_$bps",
-                    audioCacheKey = defaultAudioKey,
-                    opusAudioUrl = opusUrl,
-                    opusAudioCacheKey = opusKey,
-                    m4aAudioUrl = m4aUrl,
-                    m4aAudioCacheKey = m4aKey,
-                    fallbackAudioUrls = allAudioFallbacks
+                    audioCacheKey = if (isMuxed) null else defaultAudioKey,
+                    opusAudioUrl = if (isMuxed) null else opusUrl,
+                    opusAudioCacheKey = if (isMuxed) null else opusKey,
+                    m4aAudioUrl = if (isMuxed) null else m4aUrl,
+                    m4aAudioCacheKey = if (isMuxed) null else m4aKey
                 )
-            } else if (videoUrl != existing.videoUrl && videoUrl !in existing.fallbackVideoUrls) {
-                byKey[key] = existing.copy(fallbackVideoUrls = existing.fallbackVideoUrls + videoUrl)
+            } else {
+                val pair = YouTubeStreamPair(videoUrl = videoUrl, audioUrl = if (isMuxed) null else pairAudioUrl, isMuxed = isMuxed)
+                if (videoUrl != existing.videoUrl && pair !in existing.fallbackPairs) {
+                    byKey[key] = existing.copy(fallbackPairs = existing.fallbackPairs + pair)
+                }
             }
         }
 
-        // 1) Innertube adaptif akışlar (ANDROID_VR -> IOS -> ANDROID)
-        val innertubeSources = listOfNotNull(vr, ios, androidFallback)
-        for (srcItem in innertubeSources) {
-            val videos = srcItem.formats
+        // 1) NewPipeExtractor adaptif video-only akışlar (Birincil)
+        if (npDefaultAudio != null && info != null) {
+            val sortedVideoOnly = info.videoOnlyStreams
+                .filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
+                .sortedWith(
+                    compareByDescending<VideoStream> { parseHeight(it.resolution) }
+                        .thenByDescending { it.fps }
+                        .thenBy { codecSortOrder(readableCodec(it.codec, it.format?.name)) }
+                        .thenByDescending { it.bitrate }
+                )
+            for (vs in sortedVideoOnly) {
+                val h = parseHeight(vs.resolution)
+                val fps = vs.fps.coerceAtLeast(24)
+                val codecName = readableCodec(vs.codec, vs.format?.name)
+                val hdrType = detectHdrType(vs.codec, explicitHdr = false)
+                addQualityWithPair(h, (h * 16) / 9, fps, codecName, hdrType, vs.bitrate.coerceAtLeast(0), vs.content, npDefaultAudio)
+            }
+        }
+
+        // 2) ANDROID_VR + IOS + ANDROID adaptif akışlar (8K + HDR + eşleştirilmiş yedek çiftler)
+        val innertubeClients = listOf(
+            vr to (vrM4aUrl ?: vrOpusUrl ?: defaultAudioUrl),
+            ios to (iosM4aUrl ?: iosOpusUrl ?: defaultAudioUrl),
+            androidFallback to (andM4aUrl ?: andOpusUrl ?: defaultAudioUrl)
+        )
+        for ((res, clientAudio) in innertubeClients) {
+            if (res == null || clientAudio == null) continue
+            val videos = res.formats
                 .filter { it.isVideo && !it.isMuxed && (it.height > 0 || it.width >= 3840) }
                 .sortedWith(
                     compareByDescending<VrRawFormat> { if (it.height > 0) it.height else (it.width * 9) / 16 }
@@ -378,31 +406,11 @@ object YouTubeResolver {
                 val fps = vf.fps.coerceAtLeast(24)
                 val codecName = readableCodec(vf.codecString, null)
                 val hdrType = detectHdrType(vf.codecString, explicitHdr = vf.explicitHdr)
-                addAdaptiveQuality(h, w, fps, codecName, hdrType, vf.bitrateBps.coerceAtLeast(0), vf.url)
+                addQualityWithPair(h, w, fps, codecName, hdrType, vf.bitrateBps.coerceAtLeast(0), vf.url, clientAudio)
             }
         }
 
-        // 2) NewPipeExtractor adaptif video-only akışlar (yedek URL + eksik çözünürlükler)
-        if (defaultAudioUrl != null && info != null) {
-            val sortedVideoOnly = info.videoOnlyStreams
-                .filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
-                .sortedWith(
-                    compareByDescending<VideoStream> { parseHeight(it.resolution) }
-                        .thenByDescending { it.fps }
-                        .thenBy { codecSortOrder(readableCodec(it.codec, it.format?.name)) }
-                        .thenByDescending { it.bitrate }
-                )
-            for (vs in sortedVideoOnly) {
-                val h = parseHeight(vs.resolution)
-                if (h <= 0) continue
-                val fps = vs.fps.coerceAtLeast(24)
-                val codecName = readableCodec(vs.codec, vs.format?.name)
-                val hdrType = detectHdrType(vs.codec, explicitHdr = false)
-                addAdaptiveQuality(h, (h * 16) / 9, fps, codecName, hdrType, vs.bitrate.coerceAtLeast(0), vs.content)
-            }
-        }
-
-        // 3) Muxed akışlar (360p/720p): yedek olarak eklenir
+        // 3) Muxed akışlar (360p/720p) + HLS son yedek
         if (info != null) {
             val sortedMuxed = info.videoStreams
                 .filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
@@ -414,44 +422,19 @@ object YouTubeResolver {
                 )
             for (vs in sortedMuxed) {
                 val h = parseHeight(vs.resolution)
-                if (h <= 0) continue
                 val fps = vs.fps.coerceAtLeast(24)
                 val codecName = readableCodec(vs.codec, vs.format?.name)
                 val hdrType = detectHdrType(vs.codec, explicitHdr = false)
-                val isDv = hdrType == "DV"
-                val isHdr = hdrType == "HDR" || isDv
-                val key = "${h}_${fps}_${codecName}_$hdrType"
-                val existing = byKey[key]
-                if (existing == null) {
-                    val bps = vs.bitrate.coerceAtLeast(0)
-                    val hwOk = isHardwareSupportedFor(codecName, isDv, (h * 16) / 9, h, fps.coerceAtLeast(30))
-                    byKey[key] = YouTubeQuality(
-                        label = formatQualityLabel(h, fps, codecName, bps, hwOk, hdrType),
-                        shortLabel = formatShortLabel(h, fps, codecName, hdrType),
-                        height = h,
-                        fps = fps,
-                        codec = codecName,
-                        bitrateBps = bps,
-                        videoUrl = vs.content,
-                        audioUrl = null,
-                        isMuxed = true,
-                        hwSupported = hwOk,
-                        isHdr = isHdr,
-                        isDolbyVision = isDv,
-                        videoCacheKey = "yt:$videoId:m:${h}_${fps}_${codecName}_${hdrType}_$bps",
-                        audioCacheKey = null
-                    )
-                } else if (existing.isMuxed && vs.content != existing.videoUrl && vs.content !in existing.fallbackVideoUrls) {
-                    byKey[key] = existing.copy(fallbackVideoUrls = existing.fallbackVideoUrls + vs.content)
-                }
+                addQualityWithPair(h, (h * 16) / 9, fps, codecName, hdrType, vs.bitrate.coerceAtLeast(0), vs.content, null, isMuxed = true)
             }
         }
 
-        val hls = ios?.hlsUrl?.takeIf { it.isNotBlank() }
-            ?: vr?.hlsUrl?.takeIf { it.isNotBlank() }
-            ?: info?.hlsUrl?.takeIf { it.isNotBlank() }
-            ?: androidFallback?.hlsUrl?.takeIf { it.isNotBlank() }
         val list = byKey.values
+            .map { q ->
+                if (!hls.isNullOrBlank() && !q.isHls) {
+                    q.copy(fallbackPairs = q.fallbackPairs + YouTubeStreamPair(hls, null, isMuxed = true, isHls = true))
+                } else q
+            }
             .sortedWith(
                 compareByDescending<YouTubeQuality> { it.height }
                     .thenByDescending { it.fps }
