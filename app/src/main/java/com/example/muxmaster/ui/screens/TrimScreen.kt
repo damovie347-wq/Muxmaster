@@ -1508,7 +1508,7 @@ private suspend fun extractTrackToDownloads(
             val (ext, mimeType) = originalTrackExtension(format, isSubtitle)
             val invalidChars = Regex("[\\\\/:*?\"<>|]+")
             val rawBase = (sourceTitle?.takeIf { it.isNotBlank() }
-                ?: sourceUri?.let { InputAccess.displayName(appCtx, it) }
+                ?: sourceUri?.lastPathSegment?.substringAfterLast('/')
                 ?: "MuxMaster")
                 .substringBeforeLast('.')
                 .replace(invalidChars, "_")
@@ -1609,7 +1609,8 @@ internal fun TrackMenuButtons(
     fun recent(t: Long) = System.currentTimeMillis() - t < 400L
     val ctx = LocalContext.current
     val extractScope = rememberCoroutineScope()
-    val canDownload = sourceUri != null || !youtubeAudioUrl.isNullOrBlank()
+    val effectiveUri = sourceUri ?: player.currentMediaItem?.localConfiguration?.uri
+    val canDownload = effectiveUri != null || !youtubeAudioUrl.isNullOrBlank()
     LaunchedEffect(audioMenu, textMenu, sizePanel) { onMenuState(audioMenu || textMenu || sizePanel) }
 
     val params = player.trackSelectionParameters
@@ -1661,7 +1662,7 @@ internal fun TrackMenuButtons(
                             extractScope.launch {
                                 extractTrackToDownloads(
                                     ctx = ctx,
-                                    sourceUri = sourceUri,
+                                    sourceUri = effectiveUri,
                                     sourceTitle = sourceTitle,
                                     youtubeAudioUrl = youtubeAudioUrl,
                                     format = fmt,
@@ -1794,7 +1795,7 @@ internal fun TrackMenuButtons(
                             extractScope.launch {
                                 extractTrackToDownloads(
                                     ctx = ctx,
-                                    sourceUri = sourceUri,
+                                    sourceUri = effectiveUri,
                                     sourceTitle = sourceTitle,
                                     youtubeAudioUrl = null,
                                     format = fmt,
@@ -1810,14 +1811,14 @@ internal fun TrackMenuButtons(
                                 .fillMaxWidth()
                                 .combinedClickable(
                                     onClick = { select(g, i); textMenu = false },
-                                    onLongClick = { if (sourceUri != null) triggerDownload() }
+                                    onLongClick = { if (effectiveUri != null) triggerDownload() }
                                 )
                                 .padding(horizontal = 12.dp, vertical = 10.dp)
                         ) {
                             TickIcon(sel)
                             Spacer(Modifier.width(12.dp))
                             Text(label, modifier = Modifier.weight(1f), fontSize = 14.sp)
-                            if (sourceUri != null) {
+                            if (effectiveUri != null) {
                                 Spacer(Modifier.width(10.dp))
                                 IconButton(
                                     onClick = { triggerDownload() },
@@ -4168,7 +4169,7 @@ private fun FullscreenPlayerDialog(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    TrackMenuButtons(player, tracks, Color.White, sourceUri = video.uri, sourceTitle = video.name) { menuOpen = it }
+                                    TrackMenuButtons(player, tracks, Color.White) { menuOpen = it }
                                     IconButton(onClick = {
                                         interaction++
                                         onExit()
