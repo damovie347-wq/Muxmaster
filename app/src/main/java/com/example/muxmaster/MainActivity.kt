@@ -564,16 +564,16 @@ class MainActivity : AppCompatActivity() {
         if (intent == null) return
         val uri = when (intent.action) {
             Intent.ACTION_VIEW -> intent.data
-            Intent.ACTION_SEND -> intent.getStreamUriCompat()
+            Intent.ACTION_SEND -> intent.getStreamUriCompat() ?: extractSharedUrl(intent.getStringExtra(Intent.EXTRA_TEXT))
             else -> null
         } ?: return
 
         val scheme = uri.scheme?.lowercase()
         if (scheme == "http" || scheme == "https") {
-            if (playSlots.isNotEmpty()) {
-                pendingOpen.value = uri to (uri.lastPathSegment ?: uri.toString())
-            } else {
+            if (com.example.muxmaster.data.YouTubeResolver.isYouTubeUrl(uri.toString()) || playSlots.isEmpty()) {
                 openSingleInPlayer(uri, fromExternal = true)
+            } else {
+                pendingOpen.value = uri to (uri.lastPathSegment ?: uri.toString())
             }
             intent.action = null
             return
@@ -621,6 +621,12 @@ class MainActivity : AppCompatActivity() {
     private fun Intent.getStreamUriCompat(): Uri? =
         if (Build.VERSION.SDK_INT >= 33) getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
         else getParcelableExtra(Intent.EXTRA_STREAM)
+
+    private fun extractSharedUrl(raw: String?): Uri? {
+        if (raw.isNullOrBlank()) return null
+        val match = Regex("https?://\\S+", RegexOption.IGNORE_CASE).find(raw) ?: return null
+        return runCatching { Uri.parse(match.value.trimEnd(',', '.', ';', ')')) }.getOrNull()
+    }
 
     private fun queryDisplayName(uri: Uri): String? = try {
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)

@@ -4154,6 +4154,8 @@ internal class SlotPlayerHolder(
     private var youtubeReResolvedOnError: Boolean = false
     private var youtubeFallbackCount: Int = 0
     private var youtubeTriedDirectHttp: Boolean = false
+    private var youtubeVideoTryIndex: Int = 0
+    private var youtubeAudioTryIndex: Int = 0
 
     /**
      * Videonun GERÇEK kare zamanlaması (konteynerdeki Format.frameRate'ten okunur).
@@ -4258,6 +4260,8 @@ internal class SlotPlayerHolder(
             youtubeReResolvedOnError = false
             youtubeFallbackCount = 0
         youtubeTriedDirectHttp = false
+        youtubeVideoTryIndex = 0
+        youtubeAudioTryIndex = 0
             if (loadStartedAt > 0L) {
                 PlayerPerf.log("İLK KARE " + (android.os.SystemClock.elapsedRealtime() - loadStartedAt) + " ms")
             }
@@ -4355,13 +4359,43 @@ internal class SlotPlayerHolder(
                         return
                     }
                 }
-                if (!isDecoderErr && !youtubeTriedDirectHttp) {
-                    val cur = youtubeQualities.firstOrNull { it.label == selectedQualityLabel }
-                    if (cur != null && !cur.isHls) {
+                val curQuality = youtubeQualities.firstOrNull { it.label == selectedQualityLabel }
+                if (!isDecoderErr && curQuality != null) {
+                    if (youtubeVideoTryIndex < curQuality.fallbackVideoUrls.size) {
+                        val altVideoUrl = curQuality.fallbackVideoUrls[youtubeVideoTryIndex++]
+                        errorText = null
+                        buffering = true
+                        cloudStatus = "${curQuality.shortLabel} yedek kaynağa geçiliyor…"
+                        val ms = buildYouTubeMediaSource(
+                            curQuality,
+                            forceDirectHttp = youtubeTriedDirectHttp,
+                            videoUrlOverride = altVideoUrl
+                        )
+                        if (resumePos > 0L) player.setMediaSource(ms, resumePos) else player.setMediaSource(ms)
+                        player.prepare()
+                        player.play()
+                        return
+                    }
+                    if (!curQuality.isMuxed && youtubeAudioTryIndex < curQuality.fallbackAudioUrls.size) {
+                        val altAudioUrl = curQuality.fallbackAudioUrls[youtubeAudioTryIndex++]
+                        errorText = null
+                        buffering = true
+                        cloudStatus = "${curQuality.shortLabel} yedek ses akışına geçiliyor…"
+                        val ms = buildYouTubeMediaSource(
+                            curQuality,
+                            forceDirectHttp = youtubeTriedDirectHttp,
+                            audioUrlOverride = altAudioUrl
+                        )
+                        if (resumePos > 0L) player.setMediaSource(ms, resumePos) else player.setMediaSource(ms)
+                        player.prepare()
+                        player.play()
+                        return
+                    }
+                    if (!youtubeTriedDirectHttp && !curQuality.isHls) {
                         youtubeTriedDirectHttp = true
                         errorText = null
                         buffering = true
-                        val ms = buildYouTubeMediaSource(cur, forceDirectHttp = true)
+                        val ms = buildYouTubeMediaSource(curQuality, forceDirectHttp = true)
                         if (resumePos > 0L) player.setMediaSource(ms, resumePos) else player.setMediaSource(ms)
                         player.prepare()
                         player.play()
@@ -4433,7 +4467,15 @@ internal class SlotPlayerHolder(
                 retriedOnceOnError = true
                 errorText = null
                 buffering = true
-                player.seekTo(resumePos)
+                val u = loadedUri
+                if (!isYouTube && u != null && (u.scheme == "http" || u.scheme == "https")) {
+                    // Paralel Range isteğini desteklemeyen sunucular için tekil HTTP bağlantısına düş
+                    val itemBuilder = MediaItem.Builder().setUri(u)
+                    MediaCache.cacheKeyFor(u)?.let { itemBuilder.setCustomCacheKey(it) }
+                    player.setMediaItem(itemBuilder.build(), resumePos)
+                } else {
+                    player.seekTo(resumePos)
+                }
                 player.prepare()
                 player.play()
                 return
@@ -4488,6 +4530,8 @@ internal class SlotPlayerHolder(
         youtubeReResolvedOnError = false
         youtubeFallbackCount = 0
         youtubeTriedDirectHttp = false
+        youtubeVideoTryIndex = 0
+        youtubeAudioTryIndex = 0
         loadStartedAt = android.os.SystemClock.elapsedRealtime()
 
         resetZoom()
@@ -4620,9 +4664,32 @@ internal class SlotPlayerHolder(
             // taşıyabildiği için varsayılan anahtar (tam URI) yüzünden aynı video hep
             // "önbellekte yok" sayılıyordu. Dosya kimliğine göre sabit anahtar kullanılır:
             // aynı video ikinci kez açıldığında ve ileri/geri sarıldığında diskten gelir.
-            val itemBuilder = MediaItem.Builder().setUri(finalUri)
-            MediaCache.cacheKeyFor(finalUri)?.let { itemBuilder.setCustomCacheKey(it) }
-            player.setMediaItem(itemBuilder.build())
+            val isDirectHttpVideo = (finalUri.scheme == "http" || finalUri.scheme == "https") &&
+                !finalUri.toString().contains(".m3u8", ignoreCase = true) &&
+                !finalUri.toString().contains(".mpd", ignoreCase = true)
+            if (isDirectHttpVideo) {
+                val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext)
+                val httpFactory = DefaultHttpDataSource.Factory()
+                    .setUserAgent(YouTubeResolver.USER_AGENT)
+                    .setTransferListener(bandwidthMeter)
+                    .setAllowCrossProtocolRedirects(true)
+                    .setConnectTimeoutMs(10_000)
+                    .setReadTimeoutMs(15_000)
+                val chunked = YouTubeChunkedDataSource.Factory(
+                    httpFactory,
+                    YouTubeChunkedDataSource.DEFAULT_VIDEO_CHUNK_SIZE
+                )
+                val extractors = DefaultExtractorsFactory()
+                    .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
+                    .setConstantBitrateSeekingEnabled(true)
+                val ms = DefaultMediaSourceFactory(chunked, extractors)
+                    .createMediaSource(MediaItem.fromUri(finalUri))
+                player.setMediaSource(ms)
+            } else {
+                val itemBuilder = MediaItem.Builder().setUri(finalUri)
+                MediaCache.cacheKeyFor(finalUri)?.let { itemBuilder.setCustomCacheKey(it) }
+                player.setMediaItem(itemBuilder.build())
+            }
             player.prepare()
             player.playWhenReady = true
         }
@@ -4651,10 +4718,13 @@ internal class SlotPlayerHolder(
 
     private fun buildYouTubeMediaSource(
         q: YouTubeQuality,
-        forceDirectHttp: Boolean = false
+        forceDirectHttp: Boolean = false,
+        videoUrlOverride: String? = null,
+        audioUrlOverride: String? = null
     ): MediaSource {
+        val activeVideoUrl = videoUrlOverride ?: q.videoUrl
         val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext)
-        val videoHttpFactory = createYouTubeHttpFactory(q.videoUrl, bandwidthMeter)
+        val videoHttpFactory = createYouTubeHttpFactory(activeVideoUrl, bandwidthMeter)
         val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(4) {
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
                 val err = loadErrorInfo.exception
@@ -4669,12 +4739,12 @@ internal class SlotPlayerHolder(
         if (q.isHls) {
             return HlsMediaSource.Factory(videoHttpFactory)
                 .setLoadErrorHandlingPolicy(loadErrorPolicy)
-                .createMediaSource(MediaItem.fromUri(q.videoUrl))
+                .createMediaSource(MediaItem.fromUri(activeVideoUrl))
         }
         val extractors = DefaultExtractorsFactory()
             .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
         val videoDataSourceFactory: androidx.media3.datasource.DataSource.Factory =
-            if (forceDirectHttp || YouTubeResolver.isMobileClientStreamUrl(q.videoUrl)) {
+            if (forceDirectHttp || YouTubeResolver.isMobileClientStreamUrl(activeVideoUrl)) {
                 videoHttpFactory
             } else {
                 YouTubeChunkedDataSource.Factory(
@@ -4684,11 +4754,11 @@ internal class SlotPlayerHolder(
             }
         val videoFactory = DefaultMediaSourceFactory(videoDataSourceFactory, extractors)
             .setLoadErrorHandlingPolicy(loadErrorPolicy)
-        val videoSource = videoFactory.createMediaSource(MediaItem.fromUri(q.videoUrl))
-        val (audioUrl, _, _) = q.resolveAudio(
+        val videoSource = videoFactory.createMediaSource(MediaItem.fromUri(activeVideoUrl))
+        val audioUrl = audioUrlOverride ?: q.resolveAudio(
             youtubeAudioPrefState.value,
             YouTubeResolver.isOpusSupported()
-        )
+        ).first
         return if (q.isMuxed || audioUrl.isNullOrBlank()) {
             videoSource
         } else {
@@ -4720,6 +4790,8 @@ internal class SlotPlayerHolder(
         youtubeReResolvedOnError = false
         youtubeFallbackCount = 0
         youtubeTriedDirectHttp = false
+        youtubeVideoTryIndex = 0
+        youtubeAudioTryIndex = 0
         retriedOnceOnError = false
         val ms = buildYouTubeMediaSource(q)
         if (resumePos > 0L) {
@@ -4757,6 +4829,8 @@ internal class SlotPlayerHolder(
         youtubeReResolvedOnError = false
         youtubeFallbackCount = 0
         youtubeTriedDirectHttp = false
+        youtubeVideoTryIndex = 0
+        youtubeAudioTryIndex = 0
         retriedOnceOnError = false
         if ((isYouTube && hadError) || (player.mediaItemCount == 0 && player.playbackState == Player.STATE_IDLE)) {
             // Hata sonrası veya oturum açılamadıysa bağlantıyı tazeleyerek baştan yükle
@@ -5740,7 +5814,12 @@ private fun SingleOrFocusedPlayerContent(
                                                 gestureHudState.cachedMaxVol = maxV
                                                 gestureHudState.lastAppliedVol = curV
                                                 gestureHudState.lastPct = -1
-                                                startVolumeRatio = curV.toFloat() / maxV.toFloat()
+                                                val pVol = if (holder.muted) 0f else holder.player.volume.coerceIn(0f, 1f)
+                                                startVolumeRatio = if (curV <= 1 && pVol < 0.99f) {
+                                                    (curV.toFloat() / maxV.toFloat()) * pVol
+                                                } else {
+                                                    curV.toFloat() / maxV.toFloat()
+                                                }
                                             }
                                         }
                                         if (isVerticalGesturing) {
@@ -5770,15 +5849,24 @@ private fun SingleOrFocusedPlayerContent(
                                                 if (am != null) {
                                                     val maxV = gestureHudState.cachedMaxVol
                                                     val targetRatio = (startVolumeRatio + deltaRatio).coerceIn(0f, 1f)
-                                                    val newVol = (targetRatio * maxV).roundToInt().coerceIn(0, maxV)
+                                                    val pct = (targetRatio * 100f).roundToInt().coerceIn(0, 100)
+                                                    val newVol = if (pct == 0) 0 else (targetRatio * maxV).roundToInt().coerceIn(1, maxV)
                                                     if (newVol != gestureHudState.lastAppliedVol) {
                                                         gestureHudState.lastAppliedVol = newVol
                                                         am.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0)
                                                     }
-                                                    val pct = (targetRatio * 100f).roundToInt()
+                                                    if (!holder.muted) {
+                                                        val stepRatio = 1f / maxV.toFloat()
+                                                        val subGain = when {
+                                                            pct == 0 -> 0f
+                                                            targetRatio < stepRatio -> (targetRatio / stepRatio).coerceIn(0.08f, 1f)
+                                                            else -> 1f
+                                                        }
+                                                        holder.player.volume = subGain
+                                                    }
                                                     if (pct != gestureHudState.lastPct) {
                                                         gestureHudState.lastPct = pct
-                                                        gestureHudState.mode = if (newVol == 0) 2 else 1
+                                                        gestureHudState.mode = if (pct == 0) 2 else 1
                                                         gestureHudState.text = "%$pct"
                                                     }
                                                 }
