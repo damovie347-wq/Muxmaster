@@ -1876,11 +1876,10 @@ internal object TrackDownloadManager {
                     .take(48)
                 val safeQual = shortInfo.replace(invalidChars, "_").replace(" ", "_").take(28)
 
-                val (audioUrl, audioCodecName) = if (quality.isMuxed) {
-                    null to ""
-                } else {
-                    quality.resolveAudio(audioPref, YouTubeResolver.isOpusSupported())
-                }
+                val (audioUrl, _, audioCodecName) = quality.resolveAudio(
+                    audioPref,
+                    YouTubeResolver.isOpusSupported()
+                )
                 val isOpus = audioCodecName.contains("opus", ignoreCase = true) ||
                     (audioUrl != null && audioUrl.contains("mime=audio%2Fwebm", ignoreCase = true))
                 val outExt = when {
