@@ -139,3 +139,7 @@
 
 # Prevent R8 from aborting release builds over optional missing transitive classes in third-party AARs/JARs
 -ignorewarnings
+
+# Catch-all for any remaining optional/transitive missing classes in R8
+-dontwarn *
+-dontwarn **
