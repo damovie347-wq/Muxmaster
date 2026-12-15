@@ -1965,7 +1965,7 @@ internal object TrackDownloadManager {
             cancelledIds.remove(id)
             result.fold(
                 onSuccess = { saved ->
-                    update(id) {
+                    updateItem(id) {
                         it.copy(
                             progress = 1f,
                             speedBytesPerSec = 0L,
@@ -1977,7 +1977,7 @@ internal object TrackDownloadManager {
                     }
                 },
                 onFailure = { err ->
-                    update(id) {
+                    updateItem(id) {
                         it.copy(
                             speedBytesPerSec = 0L,
                             etaSeconds = null,
@@ -2026,7 +2026,7 @@ internal object TrackDownloadManager {
         val exp = cc.totalExpected.get()
         val frac = if (exp > 0L) (totalDone.toFloat() / exp.toFloat()).coerceIn(0f, 0.99f) else 0f
         val eta = if (exp > totalDone && speed > 1024L) (exp - totalDone) / speed else null
-        update(id) {
+        updateItem(id) {
             it.copy(
                 progress = frac,
                 downloadedBytes = totalDone,
