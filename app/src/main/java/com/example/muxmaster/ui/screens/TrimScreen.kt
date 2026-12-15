@@ -73,7 +73,26 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.ui.graphics.SolidColor
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.metadata.MetadataOutput
+import androidx.media3.exoplayer.source.SingleSampleMediaSource
+import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.video.VideoRendererEventListener
+import android.os.Handler
+import android.provider.OpenableColumns
+import java.util.WeakHashMap
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Subtitles
@@ -1830,6 +1849,252 @@ internal object TrackDownloadManager {
         jobs[id] = job
     }
 
+    fun startYouTubeVideoDownload(
+        ctx: Context,
+        sourceTitle: String?,
+        quality: YouTubeQuality,
+        audioPref: YouTubeAudioPreference
+    ) {
+        val appCtx = ctx.applicationContext
+        ensureNotifSetup(appCtx)
+        val id = "ytvid_${System.currentTimeMillis()}_${quality.height}_${quality.codec}"
+        val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        cancelledIds[id] = cancelFlag
+
+        val shortInfo = quality.shortLabel.ifBlank { "${quality.height}p ${quality.codec}" }
+        val initState = TrackDownloadState(id = id, title = "Video: $shortInfo")
+        downloads.add(initState)
+        postProgressNotif(initState, force = true)
+
+        val job = scope.launch {
+            val startedAt = System.currentTimeMillis()
+            val result = runCatching {
+                val invalidChars = Regex("[\\/:*?\"<>|]+")
+                val rawBase = (sourceTitle?.takeIf { it.isNotBlank() } ?: "YouTube_Video")
+                    .substringBeforeLast('.')
+                    .replace(invalidChars, "_")
+                    .take(48)
+                val safeQual = shortInfo.replace(invalidChars, "_").replace(" ", "_").take(28)
+
+                val (audioUrl, audioCodecName) = if (quality.isMuxed) {
+                    null to ""
+                } else {
+                    quality.resolveAudio(audioPref, YouTubeResolver.isOpusSupported())
+                }
+                val isOpus = audioCodecName.contains("opus", ignoreCase = true) ||
+                    (audioUrl != null && audioUrl.contains("mime=audio%2Fwebm", ignoreCase = true))
+                val outExt = when {
+                    quality.isMuxed -> "mp4"
+                    isOpus -> "mkv"
+                    else -> "mp4"
+                }
+                val outMime = if (outExt == "mkv") "video/x-matroska" else "video/mp4"
+                val fileName = "${rawBase}_${safeQual}.$outExt"
+
+                val tempDir = File(appCtx.cacheDir, "track_export").apply { mkdirs() }
+                val tempOut = File(tempDir, "export_${id}.$outExt")
+                val rawVideo = File(tempDir, "rawv_${id}.bin")
+                val rawAudio = File(tempDir, "rawa_${id}.bin")
+
+                try {
+                    if (quality.isHls) {
+                        val args = arrayOf(
+                            "-nostdin", "-y", "-threads", "1",
+                            "-i", quality.videoUrl,
+                            "-c:v", "copy", "-c:a", "copy",
+                            tempOut.absolutePath
+                        )
+                        runFfmpegAsync(id, args, 0L, startedAt, cancelFlag, null)
+                    } else if (quality.isMuxed || audioUrl.isNullOrBlank()) {
+                        downloadDirectHttpParallel(
+                            id = id,
+                            urlStr = quality.videoUrl,
+                            outFile = tempOut,
+                            startedAt = startedAt,
+                            cancelFlag = cancelFlag
+                        )
+                    } else {
+                        coroutineScope {
+                            val vJob = async(Dispatchers.IO) {
+                                downloadDirectHttpRaw(quality.videoUrl, rawVideo, cancelFlag) { delta, sourceExpected ->
+                                    reportCombinedBytes(id, startedAt, delta, sourceExpected)
+                                }
+                            }
+                            val aJob = async(Dispatchers.IO) {
+                                downloadDirectHttpRaw(audioUrl, rawAudio, cancelFlag) { delta, sourceExpected ->
+                                    reportCombinedBytes(id, startedAt, delta, sourceExpected)
+                                }
+                            }
+                            vJob.await()
+                            aJob.await()
+                        }
+                        if (cancelFlag.get()) error("İptal edildi")
+                        if (!rawVideo.exists() || rawVideo.length() == 0L) error("Video akışı indirilemedi")
+                        if (!rawAudio.exists() || rawAudio.length() == 0L) error("Ses akışı indirilemedi")
+
+                        val muxArgs = arrayOf(
+                            "-nostdin", "-y",
+                            "-i", rawVideo.absolutePath,
+                            "-i", rawAudio.absolutePath,
+                            "-map", "0:v:0", "-map", "1:a:0",
+                            "-c:v", "copy", "-c:a", "copy",
+                            tempOut.absolutePath
+                        )
+                        val rc = FFmpegKit.executeWithArguments(muxArgs)
+                        if (!ReturnCode.isSuccess(rc.returnCode) || !tempOut.exists() || tempOut.length() == 0L) {
+                            error("Birleştirme hatası: ${rc.returnCode}")
+                        }
+                    }
+
+                    if (cancelFlag.get()) error("İptal edildi")
+                    if (!tempOut.exists() || tempOut.length() == 0L) error("Video dosyası oluşturulamadı")
+                    saveToDownloads(appCtx, tempOut, fileName, outMime)
+                    "İndirilenler/MuxMaster/$fileName"
+                } finally {
+                    runCatching { rawVideo.delete() }
+                    runCatching { rawAudio.delete() }
+                    runCatching { tempOut.delete() }
+                }
+            }
+
+            jobs.remove(id)
+            combinedCounters.remove(id)
+            if (cancelFlag.get()) {
+                cancelledIds.remove(id)
+                return@launch
+            }
+            cancelledIds.remove(id)
+            result.fold(
+                onSuccess = { saved ->
+                    update(id) {
+                        it.copy(
+                            progress = 1f,
+                            speedBytesPerSec = 0L,
+                            etaSeconds = 0L,
+                            isFinished = true,
+                            isSuccess = true,
+                            savedPath = saved
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    update(id) {
+                        it.copy(
+                            speedBytesPerSec = 0L,
+                            etaSeconds = null,
+                            isFinished = true,
+                            isSuccess = false,
+                            errorMsg = err.localizedMessage ?: "Video indirilemedi"
+                        )
+                    }
+                }
+            )
+        }
+        jobs[id] = job
+    }
+
+    private class CombinedCounter {
+        val bytes = java.util.concurrent.atomic.AtomicLong(0L)
+        val totalExpected = java.util.concurrent.atomic.AtomicLong(0L)
+        val knownSources = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+        val windowSamples = java.util.ArrayDeque<Pair<Long, Long>>()
+    }
+
+    private val combinedCounters = java.util.concurrent.ConcurrentHashMap<String, CombinedCounter>()
+
+    private fun reportCombinedBytes(id: String, startedAt: Long, delta: Long, sourceExpected: Pair<Int, Long>) {
+        val cc = combinedCounters.getOrPut(id) { CombinedCounter() }
+        if (sourceExpected.second > 0L) {
+            cc.knownSources[sourceExpected.first] = sourceExpected.second
+            cc.totalExpected.set(cc.knownSources.values.sum())
+        }
+        val totalDone = cc.bytes.addAndGet(delta)
+        val now = System.currentTimeMillis()
+        val speed: Long
+        synchronized(cc.windowSamples) {
+            cc.windowSamples.addLast(now to totalDone)
+            while (cc.windowSamples.size > 2 && now - cc.windowSamples.first().first > 2000L) {
+                cc.windowSamples.removeFirst()
+            }
+            val oldest = cc.windowSamples.firstOrNull()
+            speed = if (oldest != null && now - oldest.first >= 250L) {
+                ((totalDone - oldest.second).coerceAtLeast(0L) * 1000L) / (now - oldest.first)
+            } else {
+                val elapsed = (now - startedAt).coerceAtLeast(500L)
+                (totalDone * 1000L) / elapsed
+            }
+        }
+        val exp = cc.totalExpected.get()
+        val frac = if (exp > 0L) (totalDone.toFloat() / exp.toFloat()).coerceIn(0f, 0.99f) else 0f
+        val eta = if (exp > totalDone && speed > 1024L) (exp - totalDone) / speed else null
+        update(id) {
+            it.copy(
+                progress = frac,
+                downloadedBytes = totalDone,
+                networkBytes = totalDone,
+                totalBytes = exp,
+                speedBytesPerSec = speed,
+                etaSeconds = eta
+            )
+        }
+    }
+
+    private fun downloadDirectHttpRaw(
+        urlStr: String,
+        outFile: File,
+        cancelFlag: java.util.concurrent.atomic.AtomicBoolean,
+        onDelta: (Long, Pair<Int, Long>) -> Unit
+    ) {
+        val ua = YouTubeResolver.userAgentForStreamUrl(urlStr)
+        val needRef = YouTubeResolver.needsYoutubeReferer(urlStr)
+        val streamId = urlStr.hashCode()
+        val proxy = LoopbackStreamProxy.forHttpUrl(urlStr, ua, needRef)
+        val targetUrl = proxy?.localUrl ?: urlStr
+        try {
+            val conn = (java.net.URL(targetUrl).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                instanceFollowRedirects = true
+                if (proxy == null) {
+                    setRequestProperty("User-Agent", ua)
+                    if (needRef) {
+                        setRequestProperty("Referer", "https://www.youtube.com/")
+                        setRequestProperty("Origin", "https://www.youtube.com")
+                    }
+                }
+            }
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) error("HTTP $code")
+                val total = conn.contentLengthLong
+                val buf = ByteArray(128 * 1024)
+                conn.inputStream.use { inp ->
+                    outFile.outputStream().use { out ->
+                        var lastUi = 0L
+                        var acc = 0L
+                        while (!cancelFlag.get()) {
+                            val n = inp.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            acc += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastUi >= 150L) {
+                                lastUi = now
+                                onDelta(acc, streamId to total)
+                                acc = 0L
+                            }
+                        }
+                        if (acc > 0L) onDelta(acc, streamId to total)
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+        } finally {
+            proxy?.close()
+        }
+    }
+
     private fun downloadDirectHttpParallel(
         id: String,
         urlStr: String,
@@ -2160,24 +2425,67 @@ internal fun TrackMenuButtons(
     var audioMenu by remember { mutableStateOf(false) }
     var textMenu by remember { mutableStateOf(false) }
     var sizePanel by remember { mutableStateOf(false) }
+    var audioDelayPanel by remember { mutableStateOf(false) }
+    var subtitleDelayPanel by remember { mutableStateOf(false) }
     var audioClosedAt by remember { mutableLongStateOf(0L) }
     var textClosedAt by remember { mutableLongStateOf(0L) }
     var sizeClosedAt by remember { mutableLongStateOf(0L) }
     fun recent(t: Long) = System.currentTimeMillis() - t < 400L
     val ctx = LocalContext.current
+    val syncState = remember(player) { PlayerSyncRegistry.get(player, ctx) }
     val effectiveUri = sourceUri ?: player.currentMediaItem?.localConfiguration?.uri
     val hasYtSplitAudio = !youtubeOpusUrl.isNullOrBlank() || !youtubeM4aUrl.isNullOrBlank()
     val canDownload = effectiveUri != null || !youtubeAudioUrl.isNullOrBlank() || hasYtSplitAudio
-    LaunchedEffect(audioMenu, textMenu, sizePanel) { onMenuState(audioMenu || textMenu || sizePanel) }
+    LaunchedEffect(audioMenu, textMenu, sizePanel, audioDelayPanel, subtitleDelayPanel) {
+        onMenuState(audioMenu || textMenu || sizePanel || audioDelayPanel || subtitleDelayPanel)
+    }
+
+    val extAudioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { pickedUri ->
+        if (pickedUri != null) {
+            runCatching {
+                ctx.contentResolver.takePersistableUriPermission(pickedUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val label = resolveDisplayName(ctx, pickedUri)
+            syncState.externalAudios.add(ExternalTrackItem(uri = pickedUri, label = label))
+            val pos = player.currentPosition.coerceAtLeast(0L)
+            val wasPlaying = player.playWhenReady
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .build()
+            applyMergedMediaSource(ctx, player, pos, wasPlaying)
+            Toast.makeText(ctx, "Harici ses eklendi: $label", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val extSubPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { pickedUri ->
+        if (pickedUri != null) {
+            runCatching {
+                ctx.contentResolver.takePersistableUriPermission(pickedUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val label = resolveDisplayName(ctx, pickedUri)
+            val mime = detectSubtitleMimeType(label, ctx, pickedUri)
+            syncState.externalSubtitles.add(ExternalTrackItem(uri = pickedUri, label = label, mimeType = mime))
+            val pos = player.currentPosition.coerceAtLeast(0L)
+            val wasPlaying = player.playWhenReady
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .build()
+            applyMergedMediaSource(ctx, player, pos, wasPlaying)
+            Toast.makeText(ctx, "Harici altyazı eklendi: $label", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val params = player.trackSelectionParameters
+    val audioOff = params.disabledTrackTypes.contains(C.TRACK_TYPE_AUDIO)
     val textOff = params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
-    val audioAuto = params.overrides.values.none { it.type == C.TRACK_TYPE_AUDIO }
+    val audioAuto = !audioOff && params.overrides.values.none { it.type == C.TRACK_TYPE_AUDIO }
     val textAuto = !textOff && params.overrides.values.none { it.type == C.TRACK_TYPE_TEXT }
 
     val select: (Tracks.Group, Int) -> Unit = { group, idx ->
         val b = player.trackSelectionParameters.buildUpon()
         if (group.type == C.TRACK_TYPE_TEXT) b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+        if (group.type == C.TRACK_TYPE_AUDIO) b.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
         b.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, idx))
         player.trackSelectionParameters = b.build()
     }
@@ -2192,246 +2500,683 @@ internal fun TrackMenuButtons(
         else Spacer(Modifier.size(20.dp))
     }
 
-    if (audioGroups.sumOf { it.length } >= 1 || hasYtSplitAudio) {
-        Box {
-            IconButton(onClick = {
-                if (audioMenu) audioMenu = false
-                else if (!recent(audioClosedAt)) audioMenu = true
-            }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Filled.MusicNote, "Ses", tint = tint, modifier = Modifier.size(20.dp))
-            }
-            DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false; audioClosedAt = System.currentTimeMillis() }, properties = NonFocusPopup) {
-                KeepSystemBarsHidden()
-                DropdownMenuItem(
-                    text = { Text("Otomatik") },
-                    leadingIcon = { TickIcon(audioAuto) },
-                    onClick = { auto(C.TRACK_TYPE_AUDIO); audioMenu = false }
-                )
-                var n = 0
-                audioGroups.forEach { g ->
-                    for (i in 0 until g.length) {
-                        val streamIdx = n++
-                        val fmt = g.getTrackFormat(i)
-                        val label = trackLabel(fmt, true, streamIdx)
-                        val sel = !audioAuto && g.isTrackSelected(i)
-                        val triggerDownload = {
-                            audioMenu = false
-                            TrackDownloadManager.start(
-                                ctx = ctx,
-                                sourceUri = effectiveUri,
-                                sourceTitle = sourceTitle,
-                                youtubeAudioUrl = youtubeAudioUrl,
-                                format = fmt,
-                                streamIndex = streamIdx,
-                                trackDisplayLabel = label,
-                                isSubtitle = false,
-                                totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L
+    // Ses menüsü (her zaman görünür: harici ses ekleme & gecikme ayarı için)
+    Box {
+        IconButton(onClick = {
+            if (audioMenu) audioMenu = false
+            else if (!recent(audioClosedAt)) audioMenu = true
+        }, modifier = Modifier.size(34.dp)) {
+            Icon(Icons.Filled.MusicNote, "Ses", tint = tint, modifier = Modifier.size(20.dp))
+        }
+        DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false; audioClosedAt = System.currentTimeMillis() }, properties = NonFocusPopup) {
+            KeepSystemBarsHidden()
+            DropdownMenuItem(
+                text = { Text("Harici ses dosyası ekle") },
+                leadingIcon = { Icon(Icons.Filled.Add, null, modifier = Modifier.size(20.dp)) },
+                onClick = {
+                    audioMenu = false
+                    extAudioPicker.launch(arrayOf("audio/*", "video/x-matroska", "*/*"))
+                }
+            )
+            DropdownMenuItem(
+                text = {
+                    val d = syncState.audioDelayMs
+                    Text(if (d == 0L) "Ses gecikmesi" else "Ses gecikmesi (${d} ms)")
+                },
+                leadingIcon = { Icon(Icons.Filled.Timer, null, modifier = Modifier.size(19.dp)) },
+                onClick = {
+                    audioMenu = false
+                    audioDelayPanel = true
+                }
+            )
+            HorizontalDivider()
+            DropdownMenuItem(
+                text = { Text("Kapalı") },
+                leadingIcon = { TickIcon(audioOff) },
+                onClick = {
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
+                    audioMenu = false
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Otomatik") },
+                leadingIcon = { TickIcon(audioAuto) },
+                onClick = { auto(C.TRACK_TYPE_AUDIO); audioMenu = false }
+            )
+            var n = 0
+            audioGroups.forEach { g ->
+                for (i in 0 until g.length) {
+                    val streamIdx = n++
+                    val fmt = g.getTrackFormat(i)
+                    val label = trackLabel(fmt, true, streamIdx)
+                    val sel = !audioOff && !audioAuto && g.isTrackSelected(i)
+                    val triggerDownload = {
+                        audioMenu = false
+                        TrackDownloadManager.start(
+                            ctx = ctx,
+                            sourceUri = effectiveUri,
+                            sourceTitle = sourceTitle,
+                            youtubeAudioUrl = youtubeAudioUrl,
+                            format = fmt,
+                            streamIndex = streamIdx,
+                            trackDisplayLabel = label,
+                            isSubtitle = false,
+                            totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .combinedClickable(
+                                onClick = { select(g, i); audioMenu = false },
+                                onLongClick = { if (canDownload) triggerDownload() }
                             )
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .combinedClickable(
-                                    onClick = { select(g, i); audioMenu = false },
-                                    onLongClick = { if (canDownload) triggerDownload() }
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        TickIcon(sel)
+                        Spacer(Modifier.width(12.dp))
+                        Text(label, modifier = Modifier.weight(1f), fontSize = 14.sp)
+                        if (canDownload) {
+                            Spacer(Modifier.width(10.dp))
+                            IconButton(
+                                onClick = { triggerDownload() },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    Icons.Filled.Download,
+                                    "Orijinal formatta indir",
+                                    modifier = Modifier.size(18.dp)
                                 )
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                        ) {
-                            TickIcon(sel)
-                            Spacer(Modifier.width(12.dp))
-                            Text(label, modifier = Modifier.weight(1f), fontSize = 14.sp)
-                            if (canDownload) {
-                                Spacer(Modifier.width(10.dp))
-                                IconButton(
-                                    onClick = { triggerDownload() },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Filled.Download,
-                                        "Orijinal formatta indir",
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
                             }
                         }
                     }
                 }
-                if (!youtubeOpusUrl.isNullOrBlank()) {
-                    DropdownMenuItem(
-                        text = { Text("Opus İndir (.opus)") },
-                        leadingIcon = { Icon(Icons.Filled.Download, null, modifier = Modifier.size(18.dp)) },
-                        onClick = {
-                            audioMenu = false
-                            TrackDownloadManager.start(
-                                ctx = ctx,
-                                sourceUri = effectiveUri,
-                                sourceTitle = sourceTitle,
-                                youtubeAudioUrl = youtubeOpusUrl,
-                                format = null,
-                                streamIndex = 0,
-                                trackDisplayLabel = "Opus",
-                                isSubtitle = false,
-                                totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L,
-                                forcedExt = "opus",
-                                forcedMimeType = "audio/opus"
-                            )
+            }
+            if (!youtubeOpusUrl.isNullOrBlank()) {
+                DropdownMenuItem(
+                    text = { Text("Opus İndir (.opus)") },
+                    leadingIcon = { Icon(Icons.Filled.Download, null, modifier = Modifier.size(18.dp)) },
+                    onClick = {
+                        audioMenu = false
+                        TrackDownloadManager.start(
+                            ctx = ctx,
+                            sourceUri = effectiveUri,
+                            sourceTitle = sourceTitle,
+                            youtubeAudioUrl = youtubeOpusUrl,
+                            format = null,
+                            streamIndex = 0,
+                            trackDisplayLabel = "Opus",
+                            isSubtitle = false,
+                            totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L,
+                            forcedExt = "opus",
+                            forcedMimeType = "audio/opus"
+                        )
+                    }
+                )
+            }
+            if (!youtubeM4aUrl.isNullOrBlank()) {
+                DropdownMenuItem(
+                    text = { Text("M4A İndir (.m4a)") },
+                    leadingIcon = { Icon(Icons.Filled.Download, null, modifier = Modifier.size(18.dp)) },
+                    onClick = {
+                        audioMenu = false
+                        TrackDownloadManager.start(
+                            ctx = ctx,
+                            sourceUri = effectiveUri,
+                            sourceTitle = sourceTitle,
+                            youtubeAudioUrl = youtubeM4aUrl,
+                            format = null,
+                            streamIndex = 0,
+                            trackDisplayLabel = "M4A",
+                            isSubtitle = false,
+                            totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L,
+                            forcedExt = "m4a",
+                            forcedMimeType = "audio/mp4"
+                        )
+                    }
+                )
+            }
+        }
+        if (audioDelayPanel) {
+            AudioDelayCompactPopup(
+                player = player,
+                syncState = syncState,
+                onDismiss = { audioDelayPanel = false }
+            )
+        }
+    }
+
+    // Altyazı menüsü (her zaman görünür: harici altyazı ekleme & gecikme ayarı için)
+    Box {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .combinedClickable(
+                    onClick = {
+                        when {
+                            textMenu -> textMenu = false
+                            sizePanel -> sizePanel = false
+                            recent(textClosedAt) || recent(sizeClosedAt) -> Unit
+                            else -> textMenu = true
                         }
+                    },
+                    onLongClick = { textMenu = false; if (!recent(sizeClosedAt)) sizePanel = true }
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                if (textOff) Icons.Filled.SubtitlesOff else Icons.Filled.Subtitles,
+                "Altyazı (basılı tut: boyut)", tint = tint, modifier = Modifier.size(20.dp)
+            )
+        }
+        if (sizePanel) {
+            val gap = with(LocalDensity.current) { 10.dp.roundToPx() }
+            Popup(
+                popupPositionProvider = remember(gap) { AboveCenterPositionProvider(gap) },
+                onDismissRequest = { sizePanel = false; sizeClosedAt = System.currentTimeMillis() },
+                properties = NonFocusPopup
+            ) {
+                KeepSystemBarsHidden()
+                val cur = subtitleSizeState.floatValue
+                Column(
+                    modifier = Modifier
+                        .width(300.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF141418))
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Text("Altyazı boyutu: ${cur.toInt()}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Slider(
+                        value = cur,
+                        onValueChange = { saveSubtitleSize(ctx, it) },
+                        valueRange = SUBTITLE_MIN_SP..SUBTITLE_MAX_SP,
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White, activeTrackColor = Color.White,
+                            inactiveTrackColor = Color(0xFF3A3A42)
+                        )
                     )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                    ) {
+                        SUBTITLE_PRESETS.forEach { (label, v) ->
+                            OptionChip(label, abs(cur - v) < 0.5f, Color.White, Color(0xFF2A2A31)) {
+                                saveSubtitleSize(ctx, v)
+                            }
+                        }
+                    }
                 }
-                if (!youtubeM4aUrl.isNullOrBlank()) {
-                    DropdownMenuItem(
-                        text = { Text("M4A İndir (.m4a)") },
-                        leadingIcon = { Icon(Icons.Filled.Download, null, modifier = Modifier.size(18.dp)) },
-                        onClick = {
-                            audioMenu = false
-                            TrackDownloadManager.start(
-                                ctx = ctx,
-                                sourceUri = effectiveUri,
-                                sourceTitle = sourceTitle,
-                                youtubeAudioUrl = youtubeM4aUrl,
-                                format = null,
-                                streamIndex = 0,
-                                trackDisplayLabel = "M4A",
-                                isSubtitle = false,
-                                totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L,
-                                forcedExt = "m4a",
-                                forcedMimeType = "audio/mp4"
+            }
+        }
+        if (subtitleDelayPanel) {
+            SubtitleDelayCompactPopup(
+                player = player,
+                syncState = syncState,
+                onDismiss = { subtitleDelayPanel = false }
+            )
+        }
+        DropdownMenu(expanded = textMenu, onDismissRequest = { textMenu = false; textClosedAt = System.currentTimeMillis() }, properties = NonFocusPopup) {
+            KeepSystemBarsHidden()
+            DropdownMenuItem(
+                text = { Text("Harici altyazı ekle") },
+                leadingIcon = { Icon(Icons.Filled.Add, null, modifier = Modifier.size(20.dp)) },
+                onClick = {
+                    textMenu = false
+                    extSubPicker.launch(arrayOf("*/*"))
+                }
+            )
+            DropdownMenuItem(
+                text = {
+                    val d = syncState.subtitleDelayMs
+                    Text(if (d == 0L) "Altyazı gecikmesi" else "Altyazı gecikmesi (${d} ms)")
+                },
+                leadingIcon = { Icon(Icons.Filled.Timer, null, modifier = Modifier.size(19.dp)) },
+                onClick = {
+                    textMenu = false
+                    subtitleDelayPanel = true
+                }
+            )
+            HorizontalDivider()
+            DropdownMenuItem(
+                text = { Text("Kapalı") },
+                leadingIcon = { TickIcon(textOff) },
+                onClick = {
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                    textMenu = false
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Otomatik") },
+                leadingIcon = { TickIcon(textAuto) },
+                onClick = { auto(C.TRACK_TYPE_TEXT); textMenu = false }
+            )
+            var n = 0
+            textGroups.forEach { g ->
+                for (i in 0 until g.length) {
+                    val streamIdx = n++
+                    val fmt = g.getTrackFormat(i)
+                    val label = trackLabel(fmt, false, streamIdx)
+                    val sel = !textOff && !textAuto && g.isTrackSelected(i)
+                    val triggerDownload = {
+                        textMenu = false
+                        TrackDownloadManager.start(
+                            ctx = ctx,
+                            sourceUri = effectiveUri,
+                            sourceTitle = sourceTitle,
+                            youtubeAudioUrl = null,
+                            format = fmt,
+                            streamIndex = streamIdx,
+                            trackDisplayLabel = label,
+                            isSubtitle = true,
+                            totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .combinedClickable(
+                                onClick = { select(g, i); textMenu = false },
+                                onLongClick = { if (effectiveUri != null) triggerDownload() }
                             )
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        TickIcon(sel)
+                        Spacer(Modifier.width(12.dp))
+                        Text(label, modifier = Modifier.weight(1f), fontSize = 14.sp)
+                        if (effectiveUri != null) {
+                            Spacer(Modifier.width(10.dp))
+                            IconButton(
+                                onClick = { triggerDownload() },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    Icons.Filled.Download,
+                                    "Orijinal formatta indir",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
-                    )
+                    }
                 }
             }
         }
     }
-    if (textGroups.isNotEmpty()) {
-        Box {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .combinedClickable(
-                        onClick = {
-                            when {
-                                textMenu -> textMenu = false
-                                sizePanel -> sizePanel = false
-                                recent(textClosedAt) || recent(sizeClosedAt) -> Unit
-                                else -> textMenu = true
-                            }
-                        },
-                        onLongClick = { textMenu = false; if (!recent(sizeClosedAt)) sizePanel = true }
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    if (textOff) Icons.Filled.SubtitlesOff else Icons.Filled.Subtitles,
-                    "Altyazı (basılı tut: boyut)", tint = tint, modifier = Modifier.size(20.dp)
+}
+
+@Composable
+private fun CompactDelayNumberBox(
+    label: String,
+    valueText: String,
+    unit: String?,
+    onDecrement: () -> Unit,
+    onIncrement: () -> Unit,
+    onValueSubmit: (String) -> Unit
+) {
+    var text by remember(valueText) { mutableStateOf(valueText) }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF2B313D))
+                .clickable { onDecrement() },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Filled.Remove, "Azalt", tint = Color.White, modifier = Modifier.size(18.dp))
+        }
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(10.dp))
+                .border(1.dp, Color(0xFF475063), RoundedCornerShape(10.dp))
+                .background(Color(0xFF1A1E28))
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+        ) {
+            Text(label, color = Color(0xFF9AA3B5), fontSize = 10.sp)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                BasicTextField(
+                    value = text,
+                    onValueChange = {
+                        text = it
+                        onValueSubmit(it)
+                    },
+                    singleLine = true,
+                    textStyle = TextStyle(color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                    cursorBrush = SolidColor(Color(0xFF7CC4FA)),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                    modifier = Modifier.weight(1f)
                 )
-            }
-            if (sizePanel) {
-                val gap = with(LocalDensity.current) { 10.dp.roundToPx() }
-                Popup(
-                    popupPositionProvider = remember(gap) { AboveCenterPositionProvider(gap) },
-                    onDismissRequest = { sizePanel = false; sizeClosedAt = System.currentTimeMillis() },
-                    properties = NonFocusPopup
-                ) {
-                    KeepSystemBarsHidden()
-                    val cur = subtitleSizeState.floatValue
-                    Column(
-                        modifier = Modifier
-                            .width(300.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xFF141418))
-                            .padding(horizontal = 14.dp, vertical = 12.dp)
-                    ) {
-                        Text("Altyazı boyutu: ${cur.toInt()}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        Slider(
-                            value = cur,
-                            onValueChange = { saveSubtitleSize(ctx, it) },
-                            valueRange = SUBTITLE_MIN_SP..SUBTITLE_MAX_SP,
-                            colors = SliderDefaults.colors(
-                                thumbColor = Color.White, activeTrackColor = Color.White,
-                                inactiveTrackColor = Color(0xFF3A3A42)
-                            )
-                        )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-                        ) {
-                            SUBTITLE_PRESETS.forEach { (label, v) ->
-                                OptionChip(label, abs(cur - v) < 0.5f, Color.White, Color(0xFF2A2A31)) {
-                                    saveSubtitleSize(ctx, v)
-                                }
-                            }
-                        }
-                    }
+                if (!unit.isNullOrBlank()) {
+                    Text(unit, color = Color(0xFF9AA3B5), fontSize = 13.sp)
                 }
             }
-            DropdownMenu(expanded = textMenu, onDismissRequest = { textMenu = false; textClosedAt = System.currentTimeMillis() }, properties = NonFocusPopup) {
-                KeepSystemBarsHidden()
-                DropdownMenuItem(
-                    text = { Text("Kapalı") },
-                    leadingIcon = { TickIcon(textOff) },
-                    onClick = {
-                        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
-                        textMenu = false
-                    }
+        }
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF2B313D))
+                .clickable { onIncrement() },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Filled.Add, "Artır", tint = Color.White, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+private fun AudioDelayCompactPopup(
+    player: ExoPlayer,
+    syncState: PlayerSyncState,
+    onDismiss: () -> Unit
+) {
+    val ctx = LocalContext.current
+    var heardPosMs by remember { mutableStateOf<Long?>(null) }
+    var spottedPosMs by remember { mutableStateOf<Long?>(null) }
+
+    Popup(
+        alignment = Alignment.Center,
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true)
+    ) {
+        KeepSystemBarsHidden()
+        Column(
+            modifier = Modifier
+                .width(305.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF141821).copy(alpha = 0.94f))
+                .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Ses gecikmesi", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Icon(
+                    Icons.Filled.Close,
+                    "Kapat",
+                    tint = Color(0xFFB8C0D0),
+                    modifier = Modifier.size(20.dp).clickable { onDismiss() }
                 )
-                DropdownMenuItem(
-                    text = { Text("Otomatik") },
-                    leadingIcon = { TickIcon(textAuto) },
-                    onClick = { auto(C.TRACK_TYPE_TEXT); textMenu = false }
-                )
-                var n = 0
-                textGroups.forEach { g ->
-                    for (i in 0 until g.length) {
-                        val streamIdx = n++
-                        val fmt = g.getTrackFormat(i)
-                        val label = trackLabel(fmt, false, streamIdx)
-                        val sel = !textOff && !textAuto && g.isTrackSelected(i)
-                        val triggerDownload = {
-                            textMenu = false
-                            TrackDownloadManager.start(
-                                ctx = ctx,
-                                sourceUri = effectiveUri,
-                                sourceTitle = sourceTitle,
-                                youtubeAudioUrl = null,
-                                format = fmt,
-                                streamIndex = streamIdx,
-                                trackDisplayLabel = label,
-                                isSubtitle = true,
-                                totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L
-                            )
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .combinedClickable(
-                                    onClick = { select(g, i); textMenu = false },
-                                    onLongClick = { if (effectiveUri != null) triggerDownload() }
-                                )
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                        ) {
-                            TickIcon(sel)
-                            Spacer(Modifier.width(12.dp))
-                            Text(label, modifier = Modifier.weight(1f), fontSize = 14.sp)
-                            if (effectiveUri != null) {
-                                Spacer(Modifier.width(10.dp))
-                                IconButton(
-                                    onClick = { triggerDownload() },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Filled.Download,
-                                        "Orijinal formatta indir",
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
+            }
+
+            CompactDelayNumberBox(
+                label = "Gecikme",
+                valueText = syncState.audioDelayMs.toString(),
+                unit = "ms",
+                onDecrement = { syncState.audioDelayMs -= 50L },
+                onIncrement = { syncState.audioDelayMs += 50L },
+                onValueSubmit = { raw ->
+                    raw.trim().toLongOrNull()?.let { syncState.audioDelayMs = it }
+                }
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val heardActive = heardPosMs != null
+                val spottedActive = spottedPosMs != null
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(if (heardActive) Color(0xFF7CC4FA) else Color(0xFF282E3A))
+                        .clickable {
+                            val now = player.currentPosition.coerceAtLeast(0L)
+                            val sp = spottedPosMs
+                            if (sp != null) {
+                                syncState.audioDelayMs = sp - now
+                                heardPosMs = null
+                                spottedPosMs = null
+                            } else {
+                                heardPosMs = now
                             }
-                        }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "Ses duyuldu",
+                        color = if (heardActive) Color(0xFF0A1929) else Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(if (spottedActive) Color(0xFF7CC4FA) else Color(0xFF282E3A))
+                        .clickable {
+                            val now = player.currentPosition.coerceAtLeast(0L)
+                            val hd = heardPosMs
+                            if (hd != null) {
+                                syncState.audioDelayMs = now - hd
+                                heardPosMs = null
+                                spottedPosMs = null
+                            } else {
+                                spottedPosMs = now
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "Görüntü görüldü",
+                        color = if (spottedActive) Color(0xFF0A1929) else Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF282E3A))
+                        .clickable {
+                            syncState.saveAudioDefault(ctx)
+                            Toast.makeText(ctx, "Varsayılan ses gecikmesi kaydedildi", Toast.LENGTH_SHORT).show()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("Varsayılan yap", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF282E3A))
+                        .clickable {
+                            syncState.audioDelayMs = 0L
+                            heardPosMs = null
+                            spottedPosMs = null
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Filled.Refresh, "Sıfırla", tint = Color.White, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubtitleDelayCompactPopup(
+    player: ExoPlayer,
+    syncState: PlayerSyncState,
+    onDismiss: () -> Unit
+) {
+    val ctx = LocalContext.current
+    var voicePosMs by remember { mutableStateOf<Long?>(null) }
+    var textPosMs by remember { mutableStateOf<Long?>(null) }
+
+    Popup(
+        alignment = Alignment.Center,
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true)
+    ) {
+        KeepSystemBarsHidden()
+        Column(
+            modifier = Modifier
+                .width(305.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF141821).copy(alpha = 0.94f))
+                .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Altyazı gecikmesi", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Icon(
+                    Icons.Filled.Close,
+                    "Kapat",
+                    tint = Color(0xFFB8C0D0),
+                    modifier = Modifier.size(20.dp).clickable { onDismiss() }
+                )
+            }
+
+            CompactDelayNumberBox(
+                label = "Gecikme",
+                valueText = syncState.subtitleDelayMs.toString(),
+                unit = "ms",
+                onDecrement = { syncState.subtitleDelayMs -= 50L },
+                onIncrement = { syncState.subtitleDelayMs += 50L },
+                onValueSubmit = { raw ->
+                    raw.trim().toLongOrNull()?.let { syncState.subtitleDelayMs = it }
+                }
+            )
+
+            CompactDelayNumberBox(
+                label = "Hız",
+                valueText = String.format(Locale.US, "%.2f", syncState.subtitleSpeed).trimEnd('0').trimEnd('.').ifEmpty { "1" },
+                unit = null,
+                onDecrement = { syncState.subtitleSpeed = (syncState.subtitleSpeed - 0.05f).coerceIn(0.25f, 3f) },
+                onIncrement = { syncState.subtitleSpeed = (syncState.subtitleSpeed + 0.05f).coerceIn(0.25f, 3f) },
+                onValueSubmit = { raw ->
+                    raw.trim().replace(',', '.').toFloatOrNull()?.let {
+                        syncState.subtitleSpeed = it.coerceIn(0.25f, 3f)
                     }
+                }
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val voiceActive = voicePosMs != null
+                val textActive = textPosMs != null
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(if (voiceActive) Color(0xFF7CC4FA) else Color(0xFF282E3A))
+                        .clickable {
+                            val now = player.currentPosition.coerceAtLeast(0L)
+                            val tp = textPosMs
+                            if (tp != null) {
+                                syncState.subtitleDelayMs = now - tp
+                                voicePosMs = null
+                                textPosMs = null
+                            } else {
+                                voicePosMs = now
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "Ses duyuldu",
+                        color = if (voiceActive) Color(0xFF0A1929) else Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(if (textActive) Color(0xFF7CC4FA) else Color(0xFF282E3A))
+                        .clickable {
+                            val now = player.currentPosition.coerceAtLeast(0L)
+                            val vp = voicePosMs
+                            if (vp != null) {
+                                syncState.subtitleDelayMs = vp - now
+                                voicePosMs = null
+                                textPosMs = null
+                            } else {
+                                textPosMs = now
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "Yazı görüldü",
+                        color = if (textActive) Color(0xFF0A1929) else Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF282E3A))
+                        .clickable {
+                            syncState.saveSubtitleDefault(ctx)
+                            Toast.makeText(ctx, "Varsayılan altyazı gecikmesi kaydedildi", Toast.LENGTH_SHORT).show()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("Varsayılan yap", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF282E3A))
+                        .clickable {
+                            syncState.subtitleDelayMs = 0L
+                            syncState.subtitleSpeed = 1f
+                            voicePosMs = null
+                            textPosMs = null
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Filled.Refresh, "Sıfırla", tint = Color.White, modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -3701,6 +4446,175 @@ internal fun isCloudAuthority(a: String?): Boolean {
  * - setBackBuffer(25_000, true) ve 20ms başlangıç tamponu ile yerel videolarda ileri/geri sarma
  *   bekletmeden (<16ms) anında gerçekleşir.
  */
+internal data class ExternalTrackItem(
+    val uri: Uri,
+    val label: String,
+    val mimeType: String? = null
+)
+
+internal class PlayerSyncState(ctx: Context) {
+    private val prefs = ctx.applicationContext.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+    var audioDelayMs by mutableLongStateOf(prefs.getLong("default_audio_delay_ms", 0L))
+    var subtitleDelayMs by mutableLongStateOf(prefs.getLong("default_subtitle_delay_ms", 0L))
+    var subtitleSpeed by mutableFloatStateOf(prefs.getFloat("default_subtitle_speed", 1f).coerceIn(0.25f, 3f))
+    val externalAudios = mutableStateListOf<ExternalTrackItem>()
+    val externalSubtitles = mutableStateListOf<ExternalTrackItem>()
+    var baseSourceProvider: (() -> MediaSource?)? = null
+
+    fun saveAudioDefault(ctx: Context) {
+        ctx.applicationContext.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+            .edit().putLong("default_audio_delay_ms", audioDelayMs).apply()
+    }
+
+    fun saveSubtitleDefault(ctx: Context) {
+        ctx.applicationContext.getSharedPreferences("player_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putLong("default_subtitle_delay_ms", subtitleDelayMs)
+            .putFloat("default_subtitle_speed", subtitleSpeed)
+            .apply()
+    }
+}
+
+internal object PlayerSyncRegistry {
+    private val map = WeakHashMap<ExoPlayer, PlayerSyncState>()
+
+    fun register(player: ExoPlayer, state: PlayerSyncState) {
+        synchronized(map) { map[player] = state }
+    }
+
+    fun get(player: ExoPlayer, ctx: Context): PlayerSyncState {
+        synchronized(map) {
+            return map.getOrPut(player) { PlayerSyncState(ctx) }
+        }
+    }
+}
+
+private class OffsetVideoRenderer(
+    private val delegate: Renderer,
+    private val sync: PlayerSyncState
+) : Renderer by delegate {
+    override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+        val shifted = (positionUs + sync.audioDelayMs * 1000L).coerceAtLeast(0L)
+        delegate.render(shifted, elapsedRealtimeUs)
+    }
+}
+
+private class OffsetTextRenderer(
+    private val delegate: Renderer,
+    private val sync: PlayerSyncState
+) : Renderer by delegate {
+    override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+        val base = positionUs + sync.audioDelayMs * 1000L - sync.subtitleDelayMs * 1000L
+        val shifted = (base.toDouble() * sync.subtitleSpeed.toDouble()).toLong().coerceAtLeast(0L)
+        delegate.render(shifted, elapsedRealtimeUs)
+    }
+}
+
+internal fun resolveDisplayName(ctx: Context, uri: Uri): String {
+    runCatching {
+        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val n = c.getString(0)
+                if (!n.isNullOrBlank()) return n
+            }
+        }
+    }
+    return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "Harici dosya"
+}
+
+internal fun detectSubtitleMimeType(name: String, ctx: Context, uri: Uri): String {
+    val lower = name.lowercase(Locale.US)
+    return when {
+        lower.endsWith(".srt") -> MimeTypes.APPLICATION_SUBRIP
+        lower.endsWith(".ass") || lower.endsWith(".ssa") -> MimeTypes.TEXT_SSA
+        lower.endsWith(".vtt") -> MimeTypes.TEXT_VTT
+        lower.endsWith(".ttml") || lower.endsWith(".xml") || lower.endsWith(".dfxp") -> MimeTypes.APPLICATION_TTML
+        else -> {
+            val crMime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull()?.lowercase(Locale.US)
+            when {
+                crMime?.contains("vtt") == true -> MimeTypes.TEXT_VTT
+                crMime?.contains("ssa") == true || crMime?.contains("ass") == true -> MimeTypes.TEXT_SSA
+                crMime?.contains("ttml") == true -> MimeTypes.APPLICATION_TTML
+                else -> MimeTypes.APPLICATION_SUBRIP
+            }
+        }
+    }
+}
+
+internal fun applyMergedMediaSource(
+    ctx: Context,
+    player: ExoPlayer,
+    resumePosMs: Long,
+    keepPlaying: Boolean
+) {
+    val state = PlayerSyncRegistry.get(player, ctx)
+    val base = state.baseSourceProvider?.invoke() ?: run {
+        val curItem = player.currentMediaItem ?: return
+        DefaultMediaSourceFactory(DefaultDataSource.Factory(ctx), DefaultExtractorsFactory())
+            .createMediaSource(curItem)
+    }
+    if (state.externalAudios.isEmpty() && state.externalSubtitles.isEmpty()) {
+        if (resumePosMs > 0L) player.setMediaSource(base, resumePosMs) else player.setMediaSource(base)
+        player.prepare()
+        player.playWhenReady = keepPlaying
+        return
+    }
+    val dataFactory = DefaultDataSource.Factory(ctx)
+    val mediaFactory = DefaultMediaSourceFactory(dataFactory, DefaultExtractorsFactory())
+    val subFactory = SingleSampleMediaSource.Factory(dataFactory)
+
+    val sources = mutableListOf<MediaSource>(base)
+    state.externalAudios.forEach { ext ->
+        sources += mediaFactory.createMediaSource(MediaItem.fromUri(ext.uri))
+    }
+    state.externalSubtitles.forEach { ext ->
+        val subCfg = MediaItem.SubtitleConfiguration.Builder(ext.uri)
+            .setMimeType(ext.mimeType ?: MimeTypes.APPLICATION_SUBRIP)
+            .setLanguage("harici")
+            .setLabel(ext.label)
+            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+            .build()
+        sources += subFactory.createMediaSource(subCfg, C.TIME_UNSET)
+    }
+    val merged = MergingMediaSource(false, false, *sources.toTypedArray())
+    if (resumePosMs > 0L) player.setMediaSource(merged, resumePosMs) else player.setMediaSource(merged)
+    player.prepare()
+    player.playWhenReady = keepPlaying
+}
+
+internal fun setPlayerSourceWithExternal(
+    ctx: Context,
+    player: ExoPlayer,
+    resumePosMs: Long = 0L,
+    baseProvider: () -> MediaSource
+) {
+    val state = PlayerSyncRegistry.get(player, ctx)
+    state.baseSourceProvider = baseProvider
+    val base = baseProvider()
+    if (state.externalAudios.isEmpty() && state.externalSubtitles.isEmpty()) {
+        if (resumePosMs > 0L) player.setMediaSource(base, resumePosMs) else player.setMediaSource(base)
+        return
+    }
+    val dataFactory = DefaultDataSource.Factory(ctx)
+    val mediaFactory = DefaultMediaSourceFactory(dataFactory, DefaultExtractorsFactory())
+    val subFactory = SingleSampleMediaSource.Factory(dataFactory)
+    val sources = mutableListOf<MediaSource>(base)
+    state.externalAudios.forEach { ext ->
+        sources += mediaFactory.createMediaSource(MediaItem.fromUri(ext.uri))
+    }
+    state.externalSubtitles.forEach { ext ->
+        val subCfg = MediaItem.SubtitleConfiguration.Builder(ext.uri)
+            .setMimeType(ext.mimeType ?: MimeTypes.APPLICATION_SUBRIP)
+            .setLanguage("harici")
+            .setLabel(ext.label)
+            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+            .build()
+        sources += subFactory.createMediaSource(subCfg, C.TIME_UNSET)
+    }
+    val merged = MergingMediaSource(false, false, *sources.toTypedArray())
+    if (resumePosMs > 0L) player.setMediaSource(merged, resumePosMs) else player.setMediaSource(merged)
+}
+
 internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fastSeek: Boolean = false): ExoPlayer {
     // ── TAMPON (LoadControl) — "0 saniye" açılış ve sarma ──────────────────────
     // ÇOKLU GÖRÜNÜM: 4 eşzamanlı dekoder belleği şişmesin diye küçük tampon korunur.
@@ -3736,7 +4650,31 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
     val hwFirstSelector = MediaCodecSelector { mimeType, requiresSecure, requiresTunneling ->
         orderedDecoderInfos(mimeType, requiresSecure, requiresTunneling)
     }
+    val syncState = PlayerSyncState(context)
     val renderers = object : DefaultRenderersFactory(context) {
+        override fun createRenderers(
+            eventHandler: Handler,
+            videoRendererEventListener: VideoRendererEventListener,
+            audioRendererEventListener: AudioRendererEventListener,
+            textRendererOutput: TextOutput,
+            metadataRendererOutput: MetadataOutput
+        ): Array<Renderer> {
+            val base = super.createRenderers(
+                eventHandler,
+                videoRendererEventListener,
+                audioRendererEventListener,
+                textRendererOutput,
+                metadataRendererOutput
+            )
+            return base.map { r ->
+                when (r.trackType) {
+                    C.TRACK_TYPE_VIDEO -> OffsetVideoRenderer(r, syncState)
+                    C.TRACK_TYPE_TEXT -> OffsetTextRenderer(r, syncState)
+                    else -> r
+                }
+            }.toTypedArray()
+        }
+
         override fun getCodecAdapterFactory(): MediaCodecAdapter.Factory {
             val delegate = super.getCodecAdapterFactory()
             return MediaCodecAdapter.Factory { configuration ->
@@ -3795,6 +4733,7 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
         .setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
         .build()
         .apply {
+            PlayerSyncRegistry.register(this, syncState)
             setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -5394,7 +6333,7 @@ internal class SlotPlayerHolder(
                 selectedQualityLabel = initial.label
                 selectedQualityShort = initial.shortLabel
                 cloudStatus = null
-                player.setMediaSource(buildYouTubeMediaSource(initial))
+                setPlayerSourceWithExternal(appContext, player, 0L) { buildYouTubeMediaSource(initial) }
                 player.prepare()
                 player.playWhenReady = true
                 return@launch
@@ -5455,7 +6394,7 @@ internal class SlotPlayerHolder(
                     DriveStreamResolver.buildDataSourceFactory(appContext),
                     cloudExtractors
                 )
-                player.setMediaSource(cloudSourceFactory.createMediaSource(MediaItem.fromUri(uri)))
+                setPlayerSourceWithExternal(appContext, player, 0L) { cloudSourceFactory.createMediaSource(MediaItem.fromUri(uri)) }
                 player.prepare()
                 player.playWhenReady = true
                 return@launch
@@ -5502,9 +6441,10 @@ internal class SlotPlayerHolder(
                 val extractors = DefaultExtractorsFactory()
                     .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
                     .setConstantBitrateSeekingEnabled(true)
-                val ms = DefaultMediaSourceFactory(chunked, extractors)
-                    .createMediaSource(MediaItem.fromUri(finalUri))
-                player.setMediaSource(ms)
+                setPlayerSourceWithExternal(appContext, player, 0L) {
+                    DefaultMediaSourceFactory(chunked, extractors)
+                        .createMediaSource(MediaItem.fromUri(finalUri))
+                }
             } else {
                 val itemBuilder = MediaItem.Builder().setUri(finalUri)
                 MediaCache.cacheKeyFor(finalUri)?.let { itemBuilder.setCustomCacheKey(it) }
@@ -5617,12 +6557,7 @@ internal class SlotPlayerHolder(
         youtubeTriedDirectHttp = false
         youtubePairTryIndex = 0
         retriedOnceOnError = false
-        val ms = buildYouTubeMediaSource(q)
-        if (resumePos > 0L) {
-            player.setMediaSource(ms, resumePos)
-        } else {
-            player.setMediaSource(ms)
-        }
+        setPlayerSourceWithExternal(appContext, player, resumePos.coerceAtLeast(0L)) { buildYouTubeMediaSource(q) }
         player.prepare()
         player.playWhenReady = resumePlay
     }
@@ -5635,12 +6570,7 @@ internal class SlotPlayerHolder(
         val resumePlay = player.playWhenReady
         buffering = true
         errorText = null
-        val ms = buildYouTubeMediaSource(current)
-        if (resumePos > 0L) {
-            player.setMediaSource(ms, resumePos)
-        } else {
-            player.setMediaSource(ms)
-        }
+        setPlayerSourceWithExternal(appContext, player, resumePos.coerceAtLeast(0L)) { buildYouTubeMediaSource(current) }
         player.prepare()
         player.playWhenReady = resumePlay
     }
@@ -7040,23 +7970,47 @@ private fun SingleOrFocusedPlayerContent(
                         HorizontalDivider()
                         holder.youtubeQualities.forEach { q ->
                             val selected = q.label == holder.selectedQualityLabel
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = q.label,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        holder.selectYouTubeQuality(q)
+                                        qualityMenuOpen = false
+                                        onMenuOpen(false)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp)
+                            ) {
+                                if (selected) Icon(Icons.Filled.Check, null, modifier = Modifier.size(18.dp))
+                                else Spacer(Modifier.size(18.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = q.label,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                IconButton(
+                                    onClick = {
+                                        qualityMenuOpen = false
+                                        onMenuOpen(false)
+                                        TrackDownloadManager.startYouTubeVideoDownload(
+                                            ctx = context,
+                                            sourceTitle = holder.youtubeTitle,
+                                            quality = q,
+                                            audioPref = youtubeAudioPrefState.value
+                                        )
+                                    },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Download,
+                                        "Videoyu bu kalite ve kodekte indir",
+                                        modifier = Modifier.size(18.dp)
                                     )
-                                },
-                                leadingIcon = {
-                                    if (selected) Icon(Icons.Filled.Check, null, modifier = Modifier.size(18.dp))
-                                    else Spacer(Modifier.size(18.dp))
-                                },
-                                onClick = {
-                                    holder.selectYouTubeQuality(q)
-                                    qualityMenuOpen = false
-                                    onMenuOpen(false)
                                 }
-                            )
+                            }
                         }
                     }
                 }
