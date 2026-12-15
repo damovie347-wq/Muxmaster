@@ -57,17 +57,17 @@ SONAME_PKG_OVERRIDES = {
 }
 
 EXHALE_TARBALLS = [
+    "https://github.com/dtseto/exhale/archive/refs/heads/main.tar.gz",
+    "https://github.com/MoSal/exhale/archive/refs/heads/mosal_mod.tar.gz",
     "https://gitlab.com/ecodis/exhale/-/archive/v1.2.2/exhale-v1.2.2.tar.gz",
     "https://gitlab.com/ecodis/exhale/-/archive/v1.2.1/exhale-v1.2.1.tar.gz",
     "https://gitlab.com/ecodis/exhale/-/archive/master/exhale-master.tar.gz",
-    "https://github.com/dtseto/exhale/archive/refs/heads/main.tar.gz",
-    "https://github.com/MoSal/exhale/archive/refs/heads/mosal_mod.tar.gz",
 ]
 
 EXHALE_GIT_REPOS = [
-    "https://gitlab.com/ecodis/exhale.git",
     "https://github.com/dtseto/exhale.git",
     "https://github.com/MoSal/exhale.git",
+    "https://gitlab.com/ecodis/exhale.git",
 ]
 
 OPUS_WAV_ENC_CPP = r'''
@@ -274,12 +274,12 @@ def log(*a):
     print(*a, flush=True)
 
 
-def fetch(url: str) -> bytes:
+def fetch(url: str, timeout: int = 25) -> bytes:
     last_err = None
     for attempt in range(3):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "muxmaster-ci/1.0"})
-            with urllib.request.urlopen(req, timeout=45) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read()
         except Exception as e:  # agdalgalanmalarina karsi 3 deneme
             last_err = e
@@ -668,7 +668,7 @@ def download_exhale_source(dest_root):
     for url in EXHALE_TARBALLS:
         try:
             log(f"  exhale kaynak arsivi indiriliyor: {url}")
-            data = fetch(url)
+            data = fetch(url, timeout=15)
             tar_path = os.path.join(WORK, "exhale_src.tar.gz")
             with open(tar_path, "wb") as f:
                 f.write(data)
@@ -686,7 +686,7 @@ def download_exhale_source(dest_root):
             clone_dir = os.path.join(dest_root, "git_exhale")
             if os.path.exists(clone_dir):
                 shutil.rmtree(clone_dir)
-            r = subprocess.run(["git", "clone", "--depth", "1", git_url, clone_dir], capture_output=True, text=True)
+            r = subprocess.run(["git", "clone", "--depth", "1", git_url, clone_dir], capture_output=True, text=True, timeout=30)
             if r.returncode == 0 and os.path.isdir(os.path.join(clone_dir, "src")):
                 return clone_dir
         except Exception as e:
@@ -715,10 +715,36 @@ def build_exhale_binary(cxx, out_path):
         ["-std=c++11", "-O3", "-ffast-math", "-funroll-loops", "-fPIE", "-pie", "-static-libstdc++", "-DNDEBUG"],
         ["-std=c++11", "-O2", "-fPIE", "-pie", "-DNDEBUG"],
     ]
+    import concurrent.futures
+
+    obj_dir = os.path.join(WORK, "exhale_objs")
+    os.makedirs(obj_dir, exist_ok=True)
+    inc_flags = [f"-I{inc_dir}", f"-I{lib_dir}", f"-I{app_dir}"]
+    workers = min(len(cpp_files), os.cpu_count() or 4)
+
     last_err = ""
     for flags in flag_sets:
-        cmd = [cxx] + flags + [f"-I{inc_dir}", f"-I{lib_dir}", f"-I{app_dir}"] + cpp_files + ["-lm", "-o", out_path]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        compile_flags = [fl for fl in flags if fl not in ("-pie", "-static-libstdc++")]
+        link_flags = [fl for fl in flags if fl in ("-fPIE", "-pie", "-static-libstdc++")]
+
+        def compile_one(idx_cpp):
+            idx, cpp = idx_cpp
+            obj_path = os.path.join(obj_dir, f"obj_{idx}.o")
+            c_cmd = [cxx, "-c"] + compile_flags + inc_flags + [cpp, "-o", obj_path]
+            res = subprocess.run(c_cmd, capture_output=True, text=True)
+            return res.returncode, obj_path, res.stderr
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(compile_one, enumerate(cpp_files)))
+
+        failed = [err for rc, _, err in results if rc != 0]
+        if failed:
+            last_err = failed[0]
+            continue
+
+        obj_files = [obj_path for _, obj_path, _ in results]
+        link_cmd = [cxx] + link_flags + obj_files + ["-lm", "-o", out_path]
+        r = subprocess.run(link_cmd, capture_output=True, text=True)
         if r.returncode == 0 and os.path.isfile(out_path) and is_arm64_elf(out_path):
             os.chmod(out_path, 0o755)
             log(f"  libexhale.so basariyla derlendi ({os.path.getsize(out_path)} bytes).")

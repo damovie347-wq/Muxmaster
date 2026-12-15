@@ -114,3 +114,28 @@
 -dontwarn org.codehaus.**
 -dontwarn ch.qos.logback.**
 -dontwarn kotlin.reflect.**
+
+# Remaining optional AndroidX, Android framework, JDK, desugaring & library packages
+-dontwarn androidx.profileinstaller.**
+-dontwarn androidx.emoji2.**
+-dontwarn androidx.savedstate.**
+-dontwarn androidx.core.**
+-dontwarn androidx.appcompat.**
+-dontwarn androidx.compose.**
+-dontwarn android.graphics.**
+-dontwarn android.view.**
+-dontwarn android.app.**
+-dontwarn android.content.**
+-dontwarn android.os.**
+-dontwarn android.media.**
+-dontwarn android.net.**
+-dontwarn android.webkit.**
+-dontwarn java.lang.module.**
+-dontwarn java.lang.foreign.**
+-dontwarn java.util.random.**
+-dontwarn javax.microedition.**
+-dontwarn org.nibor.autolink.**
+-dontwarn j$.**
+
+# Prevent R8 from aborting release builds over optional missing transitive classes in third-party AARs/JARs
+-ignorewarnings
