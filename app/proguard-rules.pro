@@ -85,3 +85,32 @@
 -dontwarn android.car.**
 -dontwarn android.media.MediaRouter2**
 -dontwarn kotlinx.coroutines.**
+
+# Additional optional AndroidX, Cast Notification/Media, Protobuf, Apache & JDK classes referenced by dependencies
+-dontwarn androidx.media.**
+-dontwarn androidx.legacy.**
+-dontwarn androidx.car.**
+-dontwarn androidx.window.**
+-dontwarn androidx.tracing.**
+-dontwarn java.sql.**
+-dontwarn javax.sql.**
+-dontwarn java.applet.**
+-dontwarn javax.accessibility.**
+-dontwarn javax.activation.**
+-dontwarn javax.tools.**
+-dontwarn javax.transaction.**
+-dontwarn org.ietf.jgss.**
+-dontwarn org.omg.**
+-dontwarn sun.security.**
+-dontwarn sun.net.**
+-dontwarn sun.util.**
+-dontwarn jdk.internal.**
+-dontwarn com.google.protobuf.**
+-dontwarn com.google.gson.**
+-dontwarn com.google.thirdparty.**
+-dontwarn org.apache.commons.**
+-dontwarn org.apache.log4j.**
+-dontwarn org.apache.logging.**
+-dontwarn org.codehaus.**
+-dontwarn ch.qos.logback.**
+-dontwarn kotlin.reflect.**

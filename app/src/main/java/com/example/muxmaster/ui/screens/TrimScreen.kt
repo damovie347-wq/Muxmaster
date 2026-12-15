@@ -6707,7 +6707,7 @@ internal class SlotPlayerHolder(
                         uri = finalUri,
                         isHls = false,
                         bandwidthMeter = bandwidthMeter,
-                        useChunkedForDirectHttp = true
+                        useChunkedForDirectHttp = finalUrlStr.contains("googlevideo.com", ignoreCase = true)
                     )
                 }
             } else {
@@ -7199,14 +7199,11 @@ fun StreamPlayerScreen(
         }
     }
 
-    val anyHdrActive = holders.values.any { it.isHdrContent }
-    LaunchedEffect(anyHdrActive) {
+    LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= 26) {
-            context.findActivity()?.window?.colorMode = if (anyHdrActive) {
-                ActivityInfo.COLOR_MODE_HDR
-            } else {
-                ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
-            }
+            // Varsayılan renk modunu koru: COLOR_MODE_HDR zorlaması birçok tablet/OLED ekranda
+            // düşük parlaklıkta HDR -> SDR ton eşlemesini devre dışı bırakıp karanlık sahneleri karartır.
+            context.findActivity()?.window?.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
         }
     }
 
