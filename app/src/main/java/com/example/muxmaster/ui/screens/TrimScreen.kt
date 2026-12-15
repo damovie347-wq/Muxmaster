@@ -4559,9 +4559,9 @@ private class OffsetTextRenderer(
 ) : Renderer by delegate {
     private var anchorPosUs: Long = C.TIME_UNSET
 
-    override fun onPositionReset(positionUs: Long, joining: Boolean) {
+    override fun resetPosition(positionUs: Long) {
         anchorPosUs = positionUs
-        delegate.onPositionReset(positionUs, joining)
+        delegate.resetPosition(positionUs)
     }
 
     override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
@@ -4616,7 +4616,6 @@ internal fun buildSubtitleMediaSource(
 ): MediaSource {
     val dataFactory = DriveStreamResolver.buildDataSourceFactory(ctx)
     val subFactory = SingleSampleMediaSource.Factory(dataFactory)
-        .setTrackId("ext_sub_$index")
     val subCfg = MediaItem.SubtitleConfiguration.Builder(ext.uri)
         .setId("ext_sub_$index")
         .setMimeType(ext.mimeType ?: MimeTypes.APPLICATION_SUBRIP)
