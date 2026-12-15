@@ -20,7 +20,6 @@ import java.nio.channels.FileChannel
 import java.nio.channels.ServerSocketChannel
 import java.nio.channels.SocketChannel
 import java.nio.charset.StandardCharsets
-import java.nio.file.StandardOpenOption
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
@@ -374,8 +373,8 @@ class ZeroCopyCastServer(private val context: Context) {
 
         if (req.method == "HEAD" || contentLength <= 0L) return keepAlive
 
-        FileChannel.open(file.toPath(), StandardOpenOption.READ).use { fc ->
-            transferFileChannelZeroCopy(fc, start, contentLength, client)
+        FileInputStream(file).use { fis ->
+            transferFileChannelZeroCopy(fis.channel, start, contentLength, client)
         }
         return keepAlive
     }

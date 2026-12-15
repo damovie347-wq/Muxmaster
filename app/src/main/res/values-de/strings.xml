@@ -146,7 +146,7 @@
     <string name="settings_battery_title">Hintergrundleistung</string>
     <string name="settings_battery_desc">Auf manchen Geräten kann die Akku-Optimierung die Konvertierung im Hintergrund verlangsamen. Eine Ausnahme hält den Vorgang im Hintergrund mit voller Geschwindigkeit.</string>
     <string name="settings_battery_status_ok">Akku-Optimierung deaktiviert</string>
-    <string name="settings_battery_status_restricted">Pil optimizasyonu aktif (yavaşlatabilir)</string>
+    <string name="settings_battery_status_restricted">Akku-Optimierung aktiv (kann verlangsamen)</string>
     <string name="settings_battery_action">Einrichten</string>
     <string name="err_native_tools_missing">mkvmerge/mkvextract konnten nicht aus der App entpackt werden. App deinstallieren und neu installieren.</string>
     <string name="action_hide_background">Ausblenden (Im Hintergrund)</string>

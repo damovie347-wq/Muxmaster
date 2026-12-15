@@ -193,7 +193,7 @@ class GoogleCastBridge(private val context: Context) {
 
         val tracks = if (!subtitleUrl.isNullOrBlank()) {
             val vttTrack = MediaTrack.Builder(1L, MediaTrack.TYPE_TEXT)
-                .setSubtype(MediaTrack.SUBTITLE_TYPE_SUBTITLES)
+                .setSubtype(MediaTrack.SUBTYPE_SUBTITLES)
                 .setContentId(subtitleUrl)
                 .setContentType("text/vtt")
                 .setLanguage(subtitleLanguage)

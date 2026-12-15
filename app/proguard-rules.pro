@@ -1,8 +1,10 @@
-# ffmpeg-kit uses JNI + reflection; keep its classes intact if minification is ever enabled.
+# ffmpeg-kit uses JNI + reflection; keep its classes intact if minification is enabled.
 -keep class com.arthenica.ffmpegkit.** { *; }
 -dontwarn com.arthenica.ffmpegkit.**
+-keep class com.arthenica.smartexception.** { *; }
+-dontwarn com.arthenica.smartexception.**
 
-# Media3 extractors and renderers
+# Media3 extractors, renderers and cast
 -keep class androidx.media3.** { *; }
 -dontwarn androidx.media3.**
 -keep class org.checkerframework.** { *; }
@@ -14,36 +16,72 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 
-# NewPipeExtractor + Rhino JS engine (Android'de olmayan masaüstü JDK sınıflarını yoksay)
+# NewPipeExtractor + Rhino JS engine + Jsoup + Nanojson + OkHttp
+-keep class org.schabi.newpipe.extractor.** { *; }
+-dontwarn org.schabi.newpipe.extractor.**
 -keep class org.mozilla.javascript.** { *; }
 -keep class org.mozilla.classfile.ClassFileWriter
 -dontwarn org.mozilla.javascript.**
 -dontwarn org.mozilla.classfile.**
--dontwarn java.beans.**
--dontwarn javax.script.**
--dontwarn jdk.dynalink.**
+-dontwarn org.jsoup.**
+-dontwarn com.grack.nanojson.**
+-dontwarn okhttp3.**
+-dontwarn okio.**
 
-# Google Cast SDK + Media3 Cast
--keep class com.example.muxmaster.cast.MuxCastOptionsProvider { *; }
--keep class com.google.android.gms.cast.** { *; }
--dontwarn com.google.android.gms.cast.**
-
-# Google Cast SDK + MediaRouter + Media3 Cast R8 rules
+# Google Cast SDK + MediaRouter + Play Services + Guava
 -keep class com.example.muxmaster.cast.** { *; }
+-keep class * implements com.google.android.gms.cast.framework.OptionsProvider { *; }
 -keep class com.google.android.gms.cast.** { *; }
 -keep class androidx.mediarouter.** { *; }
 -dontwarn com.google.android.gms.**
 -dontwarn androidx.mediarouter.**
 -dontwarn android.support.v4.**
 -dontwarn android.support.v7.**
+-dontwarn com.google.android.datatransport.**
+-dontwarn com.google.firebase.**
+-dontwarn com.google.common.**
+-dontwarn com.google.auto.value.**
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn com.google.j2objc.annotations.**
+-dontwarn org.codehaus.mojo.animal_sniffer.**
+
+# Non-Android / desktop JDK / optional runtime classes referenced by third-party libraries
+-dontwarn java.awt.**
+-dontwarn javax.swing.**
+-dontwarn java.beans.**
+-dontwarn java.rmi.**
+-dontwarn java.lang.management.**
+-dontwarn java.lang.instrument.**
+-dontwarn java.lang.invoke.**
+-dontwarn java.lang.ClassValue
+-dontwarn java.lang.SafeVarargs
 -dontwarn javax.annotation.**
 -dontwarn javax.inject.**
 -dontwarn javax.naming.**
--dontwarn com.google.errorprone.annotations.**
+-dontwarn javax.script.**
+-dontwarn javax.lang.model.**
+-dontwarn javax.xml.**
+-dontwarn javax.imageio.**
+-dontwarn javax.net.ssl.**
+-dontwarn javax.crypto.**
+-dontwarn javax.security.**
+-dontwarn jdk.dynalink.**
+-dontwarn sun.misc.**
+-dontwarn sun.reflect.**
+-dontwarn sun.nio.ch.**
+-dontwarn com.sun.**
+-dontwarn org.w3c.dom.**
+-dontwarn org.xml.sax.**
+-dontwarn org.xmlpull.v1.**
+-dontwarn org.apache.http.**
 -dontwarn org.jetbrains.annotations.**
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
 -dontwarn org.slf4j.**
--dontwarn java.lang.management.**
+-dontwarn dalvik.system.**
+-dontwarn libcore.io.**
 -dontwarn android.os.SystemProperties
+-dontwarn android.car.**
+-dontwarn android.media.MediaRouter2**
+-dontwarn kotlinx.coroutines.**
