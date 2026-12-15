@@ -238,6 +238,165 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+
+private val hlsDetectCache = ConcurrentHashMap<String, Boolean>()
+
+internal fun isHlsUrlFastPath(url: String): Boolean {
+    val lower = url.lowercase(Locale.US)
+    val pathOnly = lower.substringBefore('?').substringBefore('#')
+    return pathOnly.endsWith(".m3u8") ||
+        lower.contains("/hls/") ||
+        pathOnly.contains("/master.txt") ||
+        pathOnly.contains("/playlist.txt") ||
+        pathOnly.contains("/index.txt") ||
+        lower.contains("chunklist")
+}
+
+internal suspend fun detectHlsSource(
+    url: String,
+    headers: Map<String, String> = emptyMap()
+): Boolean {
+    if (!url.startsWith("http://", ignoreCase = true) &&
+        !url.startsWith("https://", ignoreCase = true)
+    ) {
+        return false
+    }
+    if (isHlsUrlFastPath(url)) {
+        hlsDetectCache[url] = true
+        return true
+    }
+    hlsDetectCache[url]?.let { return it }
+
+    val detected = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        try {
+            val parsed = URL(url)
+            conn = (parsed.openConnection() as? HttpURLConnection) ?: return@withContext false
+            conn.instanceFollowRedirects = true
+            conn.connectTimeout = 2500
+            conn.readTimeout = 2500
+            conn.requestMethod = "GET"
+            val ua = headers["User-Agent"] ?: YouTubeResolver.USER_AGENT
+            conn.setRequestProperty("User-Agent", ua)
+            conn.setRequestProperty("Range", "bytes=0-511")
+            val origin = "${parsed.protocol}://${parsed.authority}"
+            if (!headers.keys.any { it.equals("Referer", ignoreCase = true) }) {
+                conn.setRequestProperty("Referer", "$origin/")
+            }
+            if (!headers.keys.any { it.equals("Origin", ignoreCase = true) }) {
+                conn.setRequestProperty("Origin", origin)
+            }
+            for ((k, v) in headers) {
+                if (!k.equals("User-Agent", ignoreCase = true)) {
+                    conn.setRequestProperty(k, v)
+                }
+            }
+            conn.connect()
+            val contentType = conn.contentType?.lowercase(Locale.US).orEmpty()
+            if (contentType.contains("mpegurl")) {
+                return@withContext true
+            }
+            val code = conn.responseCode
+            if (code in 200..399) {
+                val buf = ByteArray(64)
+                val read = conn.inputStream.use { stream ->
+                    var total = 0
+                    while (total < buf.size) {
+                        val n = stream.read(buf, total, buf.size - total)
+                        if (n <= 0) break
+                        total += n
+                    }
+                    total
+                }
+                if (read > 0) {
+                    val head = String(buf, 0, read, Charsets.UTF_8)
+                        .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                    if (head.startsWith("#EXTM3U")) {
+                        return@withContext true
+                    }
+                }
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+    hlsDetectCache[url] = detected
+    return detected
+}
+
+internal fun buildRemoteHttpDataSourceFactory(
+    url: String,
+    bandwidthMeter: DefaultBandwidthMeter? = null,
+    headers: Map<String, String> = emptyMap()
+): DefaultHttpDataSource.Factory {
+    val ua = headers["User-Agent"] ?: YouTubeResolver.USER_AGENT
+    val factory = DefaultHttpDataSource.Factory()
+        .setUserAgent(ua)
+        .setAllowCrossProtocolRedirects(true)
+        .setKeepPostFor302Redirects(true)
+        .setConnectTimeoutMs(10_000)
+        .setReadTimeoutMs(15_000)
+    if (bandwidthMeter != null) {
+        factory.setTransferListener(NetworkThroughputMeter.transferListener(bandwidthMeter))
+    }
+    val props = mutableMapOf<String, String>()
+    runCatching {
+        val parsed = URL(url)
+        val origin = "${parsed.protocol}://${parsed.authority}"
+        props["Referer"] = "$origin/"
+        props["Origin"] = origin
+    }
+    for ((k, v) in headers) {
+        if (!k.equals("User-Agent", ignoreCase = true)) {
+            props[k] = v
+        }
+    }
+    if (props.isNotEmpty()) {
+        factory.setDefaultRequestProperties(props)
+    }
+    return factory
+}
+
+internal fun buildRemoteMediaSource(
+    url: String,
+    uri: Uri,
+    isHls: Boolean,
+    bandwidthMeter: DefaultBandwidthMeter? = null,
+    useChunkedForDirectHttp: Boolean = false,
+    cacheKey: String? = null
+): MediaSource {
+    val httpFactory = buildRemoteHttpDataSourceFactory(url, bandwidthMeter)
+    if (isHls) {
+        val hlsItem = MediaItem.Builder()
+            .setUri(uri)
+            .setMimeType(MimeTypes.APPLICATION_M3U8)
+            .build()
+        return HlsMediaSource.Factory(httpFactory)
+            .setAllowChunklessPreparation(true)
+            .createMediaSource(hlsItem)
+    }
+    val extractors = DefaultExtractorsFactory()
+        .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
+        .setConstantBitrateSeekingEnabled(true)
+    val dataSourceFactory: DataSource.Factory = if (useChunkedForDirectHttp) {
+        YouTubeChunkedDataSource.Factory(
+            httpFactory,
+            YouTubeChunkedDataSource.DEFAULT_VIDEO_CHUNK_SIZE
+        )
+    } else {
+        httpFactory
+    }
+    val itemBuilder = MediaItem.Builder().setUri(uri)
+    if (cacheKey != null) itemBuilder.setCustomCacheKey(cacheKey)
+    return DefaultMediaSourceFactory(dataSourceFactory, extractors)
+        .createMediaSource(itemBuilder.build())
+}
 
 /** Yüklenme halkası (LoadingRing) ve oynatıcı slider'ı için turkuaz vurgu rengi. */
 internal val PlayerTurquoise = Color(0xFF66C2B4)
@@ -3674,10 +3833,23 @@ private fun TrimPlayer(
         // HIZLI AÇILIŞ: ilk kare anahtar kareden gelsin. EXACT sarma AV1 gibi yazılım
         // çözülen kodeklerde önceki anahtar kareden hedefe kadar tüm kareleri çözer ve
         // açılış saniyelerce sürer. Hazır olunca (onPlaybackStateChanged) EXACT'e dönülür.
+        val playableStr = playable.toString()
+        val isRemoteHttp = playable.scheme.equals("http", ignoreCase = true) ||
+            playable.scheme.equals("https", ignoreCase = true)
+        val isHls = isRemoteHttp && detectHlsSource(playableStr)
         player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
         setPlayerSourceWithExternal(context, player, 0L) {
-            DefaultMediaSourceFactory(DriveStreamResolver.buildDataSourceFactory(context), DefaultExtractorsFactory())
-                .createMediaSource(MediaItem.fromUri(playable))
+            if (isRemoteHttp) {
+                buildRemoteMediaSource(
+                    url = playableStr,
+                    uri = playable,
+                    isHls = isHls,
+                    bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(context)
+                )
+            } else {
+                DefaultMediaSourceFactory(DriveStreamResolver.buildDataSourceFactory(context), DefaultExtractorsFactory())
+                    .createMediaSource(MediaItem.fromUri(playable))
+            }
         }
         player.prepare()
         if (startState.value > 0L) player.seekTo(startState.value)
@@ -6309,9 +6481,17 @@ internal class SlotPlayerHolder(
                 val u = loadedUri
                 if (!isYouTube && u != null && (u.scheme == "http" || u.scheme == "https")) {
                     // Paralel Range isteğini desteklemeyen sunucular için tekil HTTP bağlantısına düş
-                    val itemBuilder = MediaItem.Builder().setUri(u)
-                    MediaCache.cacheKeyFor(u)?.let { itemBuilder.setCustomCacheKey(it) }
-                    player.setMediaItem(itemBuilder.build(), resumePos)
+                    val uStr = u.toString()
+                    val isHls = isHlsUrlFastPath(uStr) || hlsDetectCache[uStr] == true
+                    val ms = buildRemoteMediaSource(
+                        url = uStr,
+                        uri = u,
+                        isHls = isHls,
+                        bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext),
+                        useChunkedForDirectHttp = false,
+                        cacheKey = if (isHls) null else MediaCache.cacheKeyFor(u)
+                    )
+                    setPlayerSourceWithExternal(appContext, player, resumePos) { ms }
                 } else {
                     player.seekTo(resumePos)
                 }
@@ -6502,34 +6682,48 @@ internal class SlotPlayerHolder(
             // taşıyabildiği için varsayılan anahtar (tam URI) yüzünden aynı video hep
             // "önbellekte yok" sayılıyordu. Dosya kimliğine göre sabit anahtar kullanılır:
             // aynı video ikinci kez açıldığında ve ileri/geri sarıldığında diskten gelir.
-            val isDirectHttpVideo = (finalUri.scheme == "http" || finalUri.scheme == "https") &&
-                !finalUri.toString().contains(".m3u8", ignoreCase = true) &&
-                !finalUri.toString().contains(".mpd", ignoreCase = true)
-            if (isDirectHttpVideo) {
+            val finalUrlStr = finalUri.toString()
+            val isRemoteHttp = finalUri.scheme.equals("http", ignoreCase = true) ||
+                finalUri.scheme.equals("https", ignoreCase = true)
+            val isHls = isRemoteHttp && detectHlsSource(finalUrlStr)
+            if (released || loadedUri != uri) return@launch
+            val isDirectHttpVideo = isRemoteHttp && !isHls &&
+                !finalUrlStr.contains(".mpd", ignoreCase = true)
+            if (isHls) {
                 val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext)
-                val httpFactory = DefaultHttpDataSource.Factory()
-                    .setUserAgent(YouTubeResolver.USER_AGENT)
-                    .setTransferListener(NetworkThroughputMeter.transferListener(bandwidthMeter))
-                    .setAllowCrossProtocolRedirects(true)
-                    .setConnectTimeoutMs(10_000)
-                    .setReadTimeoutMs(15_000)
-                val chunked = YouTubeChunkedDataSource.Factory(
-                    httpFactory,
-                    YouTubeChunkedDataSource.DEFAULT_VIDEO_CHUNK_SIZE
-                )
-                val extractors = DefaultExtractorsFactory()
-                    .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
-                    .setConstantBitrateSeekingEnabled(true)
                 setPlayerSourceWithExternal(appContext, player, 0L) {
-                    DefaultMediaSourceFactory(chunked, extractors)
-                        .createMediaSource(MediaItem.fromUri(finalUri))
+                    buildRemoteMediaSource(
+                        url = finalUrlStr,
+                        uri = finalUri,
+                        isHls = true,
+                        bandwidthMeter = bandwidthMeter
+                    )
+                }
+            } else if (isDirectHttpVideo) {
+                val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext)
+                setPlayerSourceWithExternal(appContext, player, 0L) {
+                    buildRemoteMediaSource(
+                        url = finalUrlStr,
+                        uri = finalUri,
+                        isHls = false,
+                        bandwidthMeter = bandwidthMeter,
+                        useChunkedForDirectHttp = true
+                    )
                 }
             } else {
                 val itemBuilder = MediaItem.Builder().setUri(finalUri)
                 MediaCache.cacheKeyFor(finalUri)?.let { itemBuilder.setCustomCacheKey(it) }
                 val builtItem = itemBuilder.build()
                 setPlayerSourceWithExternal(appContext, player, 0L) {
-                    DefaultMediaSourceFactory(DriveStreamResolver.buildDataSourceFactory(appContext), DefaultExtractorsFactory())
+                    val factory = if (isRemoteHttp) {
+                        buildRemoteHttpDataSourceFactory(
+                            finalUrlStr,
+                            DefaultBandwidthMeter.getSingletonInstance(appContext)
+                        )
+                    } else {
+                        DriveStreamResolver.buildDataSourceFactory(appContext)
+                    }
+                    DefaultMediaSourceFactory(factory, DefaultExtractorsFactory())
                         .createMediaSource(builtItem)
                 }
             }
@@ -7395,12 +7589,69 @@ private fun SingleOrFocusedPlayerContent(
     val castDiscovering by castManager.isDiscovering.collectAsState()
     val castPlayback by castManager.playbackState.collectAsState()
     var castPickerOpen by remember { mutableStateOf(false) }
+    var routeThroughPhone by remember { mutableStateOf(false) }
+    var wasCastActive by remember { mutableStateOf(false) }
+    val isCastingActive = castPlayback.connectionState == CastConnectionState.CONNECTED ||
+        castPlayback.connectionState == CastConnectionState.CONNECTING
+
+    val castSubtitlePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { pickedUri ->
+        if (pickedUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(pickedUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val label = resolveDisplayName(context, pickedUri)
+            castManager.updateSubtitle(pickedUri, label)
+        }
+    }
+
     DisposableEffect(castManager) {
         onDispose { castManager.release() }
     }
-    LaunchedEffect(castPlayback.connectionState) {
-        if (castPlayback.connectionState == CastConnectionState.CONNECTED) {
-            holder.player.playWhenReady = false
+
+    // Cast aktifken yerel ExoPlayer'ı duraklat ve sesini kapat; Telefonda Ses Çal açıksa senkronize çal.
+    LaunchedEffect(
+        castPlayback.connectionState,
+        castPlayback.playAudioOnPhone,
+        castPlayback.isPlaying,
+        castPlayback.playbackRate
+    ) {
+        if (isCastingActive) {
+            wasCastActive = true
+            if (castPlayback.connectionState == CastConnectionState.CONNECTED && castPlayback.playAudioOnPhone) {
+                if (holder.player.playbackState == Player.STATE_IDLE) {
+                    holder.player.prepare()
+                }
+                holder.player.volume = if (holder.muted) 0f else 1f
+                holder.player.setPlaybackSpeed(castPlayback.playbackRate.coerceIn(0.25f, 4f))
+                holder.player.playWhenReady = castPlayback.isPlaying
+            } else {
+                holder.player.playWhenReady = false
+                holder.player.volume = 0f
+                if (holder.isCloudStream && holder.player.playbackState != Player.STATE_IDLE) {
+                    holder.player.stop()
+                }
+            }
+        } else if (wasCastActive) {
+            wasCastActive = false
+            if (holder.player.playbackState == Player.STATE_IDLE) {
+                holder.player.prepare()
+            }
+            holder.player.volume = if (holder.muted) 0f else 1f
+            holder.player.setPlaybackSpeed(holder.speed.coerceIn(0.25f, 4f))
+        }
+    }
+
+    LaunchedEffect(
+        castPlayback.connectionState,
+        castPlayback.playAudioOnPhone,
+        castPlayback.positionMs,
+        castPlayback.phoneAudioDelayMs
+    ) {
+        if (castPlayback.connectionState == CastConnectionState.CONNECTED && castPlayback.playAudioOnPhone) {
+            val targetMs = (castPlayback.positionMs + castPlayback.phoneAudioDelayMs).coerceAtLeast(0L)
+            if (kotlin.math.abs(holder.player.currentPosition - targetMs) > 450L) {
+                holder.player.seekTo(targetMs)
+            }
         }
     }
 
@@ -8282,13 +8533,14 @@ private fun SingleOrFocusedPlayerContent(
                     }
                 }
 
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.72f))
-                        .padding(horizontal = 14.dp, vertical = 6.dp)
-                ) {
-                    PlayerControls(
+                if (!isCastingActive) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.72f))
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        PlayerControls(
                         isPlaying = holder.isPlaying,
                         positionMs = holder.positionMs,
                         startMs = 0L,
@@ -8367,7 +8619,8 @@ private fun SingleOrFocusedPlayerContent(
                             }
                         },
                         trailing = null
-                    )
+                        )
+                    }
                 }
             }
         }
@@ -8380,48 +8633,120 @@ private fun SingleOrFocusedPlayerContent(
             onSeekTo = { posMs -> castManager.seekTo(posMs) },
             onVolumeChange = { vol -> castManager.setVolume(vol) },
             onStop = { castManager.stop() },
+            onPickSubtitle = {
+                castSubtitlePicker.launch(arrayOf("*/*"))
+            },
+            onRemoveSubtitle = {
+                castManager.removeSubtitle()
+            },
+            onSelectAudioTrack = { trackId ->
+                castManager.selectAudioTrack(trackId)
+            },
+            onTogglePlayAudioOnPhone = { enabled ->
+                castManager.setPlayAudioOnPhone(enabled)
+            },
+            onPhoneAudioDelayChange = { delayMs ->
+                castManager.setPhoneAudioDelayMs(delayMs)
+            },
+            onSyncPhoneAudio = {
+                val targetMs = (castPlayback.positionMs + castPlayback.phoneAudioDelayMs).coerceAtLeast(0L)
+                holder.player.seekTo(targetMs)
+                holder.player.volume = if (holder.muted) 0f else 1f
+                holder.player.setPlaybackSpeed(castPlayback.playbackRate.coerceIn(0.25f, 4f))
+                holder.player.playWhenReady = castPlayback.isPlaying
+            },
+            onPlaybackRateChange = { rate ->
+                castManager.setPlaybackRate(rate)
+            },
+            onToggleLoop = {
+                castManager.toggleLoop()
+            },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 12.dp, vertical = 10.dp)
         )
+
+        val activeCastUriStr = if (holder.isYouTube) {
+            val q = holder.youtubeQualities.firstOrNull { it.label == holder.selectedQualityLabel }
+                ?: holder.youtubeQualities.firstOrNull()
+            q?.videoUrl ?: holder.loadedUri?.toString()
+        } else {
+            holder.loadedUri?.toString()
+        }
+        val isLocalOrDriveMedia = activeCastUriStr != null && (
+            activeCastUriStr.startsWith("file://", ignoreCase = true) ||
+                activeCastUriStr.startsWith("content://", ignoreCase = true) ||
+                activeCastUriStr.contains("127.0.0.1") ||
+                activeCastUriStr.contains("localhost")
+            )
 
         CastDevicePickerDialog(
             visible = castPickerOpen,
             devices = castDevices,
             isDiscovering = castDiscovering,
             activeDevice = castPlayback.activeDevice,
+            routeThroughPhone = routeThroughPhone,
+            onRouteThroughPhoneChange = { routeThroughPhone = it },
+            isLocalOrDriveMedia = isLocalOrDriveMedia,
             errorMessage = castPlayback.errorMessage,
             onRefresh = { castManager.discoverDevices() },
             onDeviceSelected = { device ->
                 castPickerOpen = false
-                val targetUri = if (holder.isYouTube) {
-                    val q = holder.youtubeQualities.firstOrNull { it.label == holder.selectedQualityLabel }
+                val selectedQ = if (holder.isYouTube) {
+                    holder.youtubeQualities.firstOrNull { it.label == holder.selectedQualityLabel }
                         ?: holder.youtubeQualities.firstOrNull()
-                    q?.videoUrl?.let { Uri.parse(it) } ?: holder.loadedUri
-                } else {
-                    holder.loadedUri
-                }
+                } else null
+                val targetUri = selectedQ?.videoUrl?.let { Uri.parse(it) } ?: holder.loadedUri
                 if (targetUri != null) {
                     val sync = PlayerSyncRegistry.get(holder.player, context)
                     val extSub = sync.externalSubtitles.lastOrNull()
+                    val targetUrlStr = targetUri.toString()
                     val reqHeaders = if (holder.isYouTube) {
                         mapOf(
-                            "User-Agent" to YouTubeResolver.userAgentForStreamUrl(targetUri.toString()),
+                            "User-Agent" to YouTubeResolver.userAgentForStreamUrl(targetUrlStr),
                             "Referer" to "https://www.youtube.com/"
                         )
                     } else emptyMap()
-                    castManager.castMedia(
-                        device = device,
-                        request = CastMediaRequest(
-                            mediaUri = targetUri,
-                            title = holder.youtubeTitle ?: targetUri.lastPathSegment?.substringAfterLast('/') ?: "MuxMaster",
-                            subtitleUri = extSub?.uri,
-                            subtitleLabel = extSub?.label ?: "Altyazı",
-                            startPositionMs = holder.currentAccuratePosition().coerceAtLeast(0L),
-                            durationMs = holder.durationMs.coerceAtLeast(0L),
-                            headers = reqHeaders
+                    val audioUrl = selectedQ?.resolveCastStream()?.second
+                    val startPosMs = holder.currentAccuratePosition().coerceAtLeast(0L)
+                    val totalDurMs = holder.durationMs.coerceAtLeast(0L)
+                    val mediaTitle = holder.youtubeTitle ?: targetUri.lastPathSegment?.substringAfterLast('/') ?: "MuxMaster"
+                    val isRemoteHttp = targetUri.scheme.equals("http", ignoreCase = true) ||
+                        targetUri.scheme.equals("https", ignoreCase = true)
+
+                    fun launchCast(mimeType: String?) {
+                        castManager.castMedia(
+                            device = device,
+                            request = CastMediaRequest(
+                                mediaUri = targetUri,
+                                title = mediaTitle,
+                                mimeType = mimeType,
+                                subtitleUri = extSub?.uri,
+                                subtitleLabel = extSub?.label ?: "Altyazı",
+                                startPositionMs = startPosMs,
+                                durationMs = totalDurMs,
+                                headers = reqHeaders,
+                                routeThroughPhone = routeThroughPhone,
+                                audioUrl = audioUrl
+                            )
                         )
-                    )
+                    }
+
+                    when {
+                        selectedQ?.isHls == true -> launchCast("application/x-mpegURL")
+                        !holder.isYouTube && isRemoteHttp -> {
+                            val cached = hlsDetectCache[targetUrlStr]
+                            when {
+                                isHlsUrlFastPath(targetUrlStr) || cached == true -> launchCast("application/x-mpegURL")
+                                cached == false -> launchCast(null)
+                                else -> scope.launch {
+                                    val isHls = detectHlsSource(targetUrlStr)
+                                    launchCast(if (isHls) "application/x-mpegURL" else null)
+                                }
+                            }
+                        }
+                        else -> launchCast(null)
+                    }
                 }
             },
             onDisconnect = {

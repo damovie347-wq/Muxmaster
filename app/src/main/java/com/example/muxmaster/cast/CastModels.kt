@@ -16,6 +16,16 @@ enum class CastConnectionState {
     ERROR
 }
 
+/**
+ * Uzak oynatıcıdaki ses veya altyazı izi bilgisi.
+ */
+data class CastTrackInfo(
+    val id: Long,
+    val name: String,
+    val language: String?,
+    val isSelected: Boolean
+)
+
 data class CastDevice(
     val id: String,
     val name: String,
@@ -30,6 +40,14 @@ data class CastDevice(
     val castRouteId: String? = null
 )
 
+/**
+ * Yayın başlatma isteği.
+ *
+ * @property routeThroughPhone `true` ise uzak HTTP/HTTPS bağlantıları bile telefon üzerinden
+ *   vekalet (proxy) edilerek sunulur; `false` ve özel header yoksa doğrudan URL TV'ye iletilir.
+ * @property audioUrl Video-only (ör. YouTube DASH) akışlarda ayrı ses akışının URL'si.
+ *   Dolu olduğunda yerel sunucu üzerinden sıfır-transcode canlı remux başlatılır.
+ */
 data class CastMediaRequest(
     val mediaUri: Uri,
     val title: String = "MuxMaster Cast",
@@ -39,9 +57,14 @@ data class CastMediaRequest(
     val subtitleLabel: String = "Altyazı",
     val startPositionMs: Long = 0L,
     val durationMs: Long = 0L,
-    val headers: Map<String, String> = emptyMap()
+    val headers: Map<String, String> = emptyMap(),
+    val routeThroughPhone: Boolean = false,
+    val audioUrl: String? = null
 )
 
+/**
+ * Aktif Cast oturumunun anlık durumu ve kontrol metrikleri.
+ */
 data class CastPlaybackState(
     val connectionState: CastConnectionState = CastConnectionState.IDLE,
     val activeDevice: CastDevice? = null,
@@ -54,5 +77,15 @@ data class CastPlaybackState(
     val isMuted: Boolean = false,
     val streamUrl: String? = null,
     val subtitleUrl: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isDirectUrl: Boolean = false,
+    val transferRateBytesPerSec: Long = 0L,
+    val playbackRate: Float = 1f,
+    val isLooping: Boolean = false,
+    val hasSubtitle: Boolean = false,
+    val subtitleLabel: String? = null,
+    val audioTracks: List<CastTrackInfo> = emptyList(),
+    val activeAudioTrackId: Long? = null,
+    val playAudioOnPhone: Boolean = false,
+    val phoneAudioDelayMs: Long = 0L
 )

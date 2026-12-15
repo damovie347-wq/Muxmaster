@@ -214,10 +214,9 @@ class CastForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, CastForegroundService::class.java).apply {
-                action = ACTION_STOP
+            runCatching {
+                context.stopService(Intent(context, CastForegroundService::class.java))
             }
-            runCatching { context.startService(intent) }
         }
     }
 }

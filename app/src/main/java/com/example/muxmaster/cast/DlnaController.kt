@@ -4,6 +4,12 @@ import android.content.Context
 import android.net.wifi.WifiManager
 import android.util.Xml
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
 import java.io.StringReader
@@ -15,10 +21,12 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * SSDP (`239.255.255.250:1900`) üzerinden DLNA/UPnP MediaRenderer cihazlarını keşfeder
- * ve SOAP `AVTransport` / `RenderingControl` komutları ile oynatmayı yönetir.
+ * SSDP (`239.255.255.250:1900`) üzerinden DLNA/UPnP MediaRenderer cihazlarını
+ * anında akış (streaming) yöntemiyle keşfeder ve Vestel PF9090 dahil Smart TV'lerle
+ * uyumlu SOAP `AVTransport` / `RenderingControl` komutları ile oynatmayı yönetir.
  */
 class DlnaController(private val context: Context) {
 
@@ -27,9 +35,25 @@ class DlnaController(private val context: Context) {
         private const val SSDP_PORT = 1900
         private const val AV_TRANSPORT_SERVICE = "urn:schemas-upnp-org:service:AVTransport:1"
         private const val RENDERING_CONTROL_SERVICE = "urn:schemas-upnp-org:service:RenderingControl:1"
+        private const val DLNA_PROTOCOL_FEATURES =
+            "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
     }
 
-    suspend fun discoverDevices(timeoutMs: Int = 3500): List<CastDevice> = withContext(Dispatchers.IO) {
+    private data class SoapResult(
+        val success: Boolean,
+        val responseXml: String? = null,
+        val errorReason: String? = null
+    )
+
+    /**
+     * SSDP M-SEARCH paketlerini 2 hızlı burst (0ms ve 250ms) olarak gönderir;
+     * gelen her `LOCATION` yanıtını beklemeden paralel IO coroutine'lerinde ayrıştırır
+     * ve `MediaRenderer`/`AVTransport` desteği olan cihazları bulunduğu anda [onDeviceFound] ile yayınlar.
+     */
+    suspend fun discoverDevicesStreaming(
+        timeoutMs: Int = 2500,
+        onDeviceFound: suspend (CastDevice) -> Unit
+    ) = withContext(Dispatchers.IO) {
         val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         val multicastLock = runCatching {
             wm?.createMulticastLock("MuxMaster:SsdpLock")?.apply {
@@ -38,21 +62,25 @@ class DlnaController(private val context: Context) {
             }
         }.getOrNull()
 
-        val locations = LinkedHashSet<String>()
+        val seenLocations = ConcurrentHashMap.newKeySet<String>()
+        val seenIds = HashSet<String>()
+        val emitMutex = Mutex()
         var socket: DatagramSocket? = null
 
         try {
             socket = DatagramSocket().apply {
                 reuseAddress = true
-                soTimeout = 700
+                soTimeout = 350
             }
 
             val group = InetAddress.getByName(SSDP_ADDRESS)
             val targets = listOf(
                 "urn:schemas-upnp-org:device:MediaRenderer:1",
-                AV_TRANSPORT_SERVICE
+                AV_TRANSPORT_SERVICE,
+                "upnp:rootdevice",
+                "ssdp:all"
             )
-            for (st in targets) {
+            val packets = targets.map { st ->
                 val query = buildString {
                     append("M-SEARCH * HTTP/1.1\r\n")
                     append("HOST: $SSDP_ADDRESS:$SSDP_PORT\r\n")
@@ -61,23 +89,44 @@ class DlnaController(private val context: Context) {
                     append("ST: $st\r\n")
                     append("\r\n")
                 }.toByteArray(StandardCharsets.UTF_8)
-                val packet = DatagramPacket(query, query.size, group, SSDP_PORT)
-                runCatching { socket.send(packet) }
+                DatagramPacket(query, query.size, group, SSDP_PORT)
             }
 
-            val buf = ByteArray(4096)
-            val deadline = System.currentTimeMillis() + timeoutMs
-            while (System.currentTimeMillis() < deadline) {
-                try {
-                    val resp = DatagramPacket(buf, buf.size)
-                    socket.receive(resp)
-                    val text = String(resp.data, 0, resp.length, StandardCharsets.UTF_8)
-                    val location = parseLocationHeader(text)
-                    if (!location.isNullOrBlank()) {
-                        locations.add(location)
+            coroutineScope {
+                // Burst 1 (0ms) + Burst 2 (250ms)
+                val activeSocket = socket
+                launch(Dispatchers.IO) {
+                    for (packet in packets) {
+                        runCatching { activeSocket.send(packet) }
                     }
-                } catch (_: SocketTimeoutException) {
-                    // Timeout dilimi bitti, deadline kontrolüne devam et
+                    delay(250L)
+                    for (packet in packets) {
+                        if (activeSocket.isClosed) break
+                        runCatching { activeSocket.send(packet) }
+                    }
+                }
+
+                val buf = ByteArray(4096)
+                val deadline = System.currentTimeMillis() + timeoutMs
+                while (isActive && System.currentTimeMillis() < deadline) {
+                    try {
+                        val resp = DatagramPacket(buf, buf.size)
+                        socket.receive(resp)
+                        val text = String(resp.data, 0, resp.length, StandardCharsets.UTF_8)
+                        val location = parseLocationHeader(text)
+                        if (!location.isNullOrBlank() && seenLocations.add(location)) {
+                            launch(Dispatchers.IO) {
+                                val dev = fetchAndParseDeviceDescription(location) ?: return@launch
+                                emitMutex.withLock {
+                                    if (seenIds.add(dev.id)) {
+                                        onDeviceFound(dev)
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: SocketTimeoutException) {
+                        // Timeout dilimi bitti, deadline kontrolüne devam et
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -85,16 +134,18 @@ class DlnaController(private val context: Context) {
             runCatching { socket?.close() }
             runCatching { multicastLock?.let { if (it.isHeld) it.release() } }
         }
+    }
 
+    /**
+     * Geriye dönük uyumluluk için tüm keşfedilen DLNA cihazlarını liste olarak döner.
+     */
+    suspend fun discoverDevices(timeoutMs: Int = 3500): List<CastDevice> {
         val devices = ArrayList<CastDevice>()
-        val seenIds = HashSet<String>()
-        for (loc in locations) {
-            val dev = fetchAndParseDeviceDescription(loc) ?: continue
-            if (seenIds.add(dev.id)) {
-                devices.add(dev)
-            }
+        val mutex = Mutex()
+        discoverDevicesStreaming(timeoutMs = timeoutMs) { device ->
+            mutex.withLock { devices.add(device) }
         }
-        devices
+        return devices
     }
 
     suspend fun setAVTransportURI(
@@ -103,8 +154,26 @@ class DlnaController(private val context: Context) {
         title: String,
         mimeType: String,
         subtitleUrl: String? = null
-    ): Boolean = withContext(Dispatchers.IO) {
-        val controlUrl = device.controlUrl ?: return@withContext false
+    ): Boolean = setAVTransportURIResult(device, mediaUrl, title, mimeType, subtitleUrl).isSuccess
+
+    /**
+     * Vestel PF9090 ve diğer DLNA TV'ler için önce sessizce `Stop` dener,
+     * ardından DLNA `protocolInfo` bayraklarıyla `SetAVTransportURI` gönderir.
+     * Hata durumunda UPnP hata kodunu içeren net bir [Result.failure] döner.
+     */
+    suspend fun setAVTransportURIResult(
+        device: CastDevice,
+        mediaUrl: String,
+        title: String,
+        mimeType: String,
+        subtitleUrl: String? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val controlUrl = device.controlUrl
+            ?: return@withContext Result.failure(IllegalStateException("DLNA kontrol adresi (controlURL) bulunamadı"))
+
+        // Önceki oturumdan kalan kilidi temizlemek için sessizce Stop dene
+        runCatching { stop(device) }
+
         val didl = buildDidlLiteMetadata(title, mediaUrl, mimeType, subtitleUrl)
         val body = buildString {
             append("<u:SetAVTransportURI xmlns:u=\"$AV_TRANSPORT_SERVICE\">")
@@ -113,18 +182,66 @@ class DlnaController(private val context: Context) {
             append("<CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>")
             append("</u:SetAVTransportURI>")
         }
-        sendSoapAction(controlUrl, AV_TRANSPORT_SERVICE, "SetAVTransportURI", body) != null
+        val res = sendSoapActionDetailed(controlUrl, AV_TRANSPORT_SERVICE, "SetAVTransportURI", body)
+        if (res.success) {
+            Result.success(Unit)
+        } else {
+            Result.failure(
+                IllegalStateException("DLNA SetAVTransportURI başarısız: ${res.errorReason ?: "Bilinmeyen SOAP hatası"}")
+            )
+        }
     }
 
-    suspend fun play(device: CastDevice): Boolean = withContext(Dispatchers.IO) {
-        val controlUrl = device.controlUrl ?: return@withContext false
-        val body = """
+    suspend fun play(device: CastDevice): Boolean = playResult(device).isSuccess
+
+    /**
+     * `<Speed>1</Speed>` ile Play gönderir; bazı TV'lerin reddetmesi durumunda
+     * `GetTransportInfo` durumunu kontrol eder veya `<Speed>` etiketi olmadan tekrar dener.
+     */
+    suspend fun playResult(device: CastDevice): Result<Unit> = withContext(Dispatchers.IO) {
+        val controlUrl = device.controlUrl
+            ?: return@withContext Result.failure(IllegalStateException("DLNA kontrol adresi (controlURL) bulunamadı"))
+
+        val bodyWithSpeed = """
             <u:Play xmlns:u="$AV_TRANSPORT_SERVICE">
                 <InstanceID>0</InstanceID>
                 <Speed>1</Speed>
             </u:Play>
         """.trimIndent()
-        sendSoapAction(controlUrl, AV_TRANSPORT_SERVICE, "Play", body) != null
+        val first = sendSoapActionDetailed(controlUrl, AV_TRANSPORT_SERVICE, "Play", bodyWithSpeed)
+        if (first.success) return@withContext Result.success(Unit)
+
+        // Bazı TV'ler Play'e hata dönse bile akışı başlatmış olabiliyor -> GetTransportInfo ile kontrol et
+        val transportState = getTransportInfo(device)
+        if (transportState.equals("PLAYING", ignoreCase = true) ||
+            transportState.equals("TRANSITIONING", ignoreCase = true)
+        ) {
+            return@withContext Result.success(Unit)
+        }
+
+        // Bazı eski renderer'lar <Speed>1</Speed> yerine Speed etiketsiz Play kabul eder
+        val bodyNoSpeed = """
+            <u:Play xmlns:u="$AV_TRANSPORT_SERVICE">
+                <InstanceID>0</InstanceID>
+            </u:Play>
+        """.trimIndent()
+        val second = sendSoapActionDetailed(controlUrl, AV_TRANSPORT_SERVICE, "Play", bodyNoSpeed)
+        if (second.success) return@withContext Result.success(Unit)
+
+        val reason = first.errorReason ?: second.errorReason ?: "Bilinmeyen SOAP hatası"
+        Result.failure(IllegalStateException("DLNA Play komutu başarısız: $reason"))
+    }
+
+    suspend fun getTransportInfo(device: CastDevice): String? = withContext(Dispatchers.IO) {
+        val controlUrl = device.controlUrl ?: return@withContext null
+        val body = """
+            <u:GetTransportInfo xmlns:u="$AV_TRANSPORT_SERVICE">
+                <InstanceID>0</InstanceID>
+            </u:GetTransportInfo>
+        """.trimIndent()
+        val response = sendSoapAction(controlUrl, AV_TRANSPORT_SERVICE, "GetTransportInfo", body)
+            ?: return@withContext null
+        extractXmlTag(response, "CurrentTransportState")
     }
 
     suspend fun pause(device: CastDevice): Boolean = withContext(Dispatchers.IO) {
@@ -206,8 +323,8 @@ class DlnaController(private val context: Context) {
         return try {
             val url = URL(locationUrl)
             conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 2500
-                readTimeout = 2500
+                connectTimeout = 2000
+                readTimeout = 2000
                 requestMethod = "GET"
             }
             if (conn.responseCode !in 200..299) return null
@@ -300,6 +417,16 @@ class DlnaController(private val context: Context) {
         actionName: String,
         bodyContent: String
     ): String? {
+        val result = sendSoapActionDetailed(controlUrl, serviceType, actionName, bodyContent)
+        return if (result.success) result.responseXml.orEmpty() else null
+    }
+
+    private fun sendSoapActionDetailed(
+        controlUrl: String,
+        serviceType: String,
+        actionName: String,
+        bodyContent: String
+    ): SoapResult {
         val envelope = """
             <?xml version="1.0" encoding="utf-8"?>
             <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -325,9 +452,22 @@ class DlnaController(private val context: Context) {
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val respText = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }
-            if (code in 200..299) respText.orEmpty() else null
-        } catch (_: Exception) {
-            null
+            if (code in 200..299) {
+                SoapResult(success = true, responseXml = respText.orEmpty())
+            } else {
+                val upnpCode = respText?.let { extractXmlTag(it, "errorCode") }
+                val upnpDesc = respText?.let { extractXmlTag(it, "errorDescription") }
+                val faultStr = respText?.let { extractXmlTag(it, "faultstring") }
+                val detail = buildString {
+                    append("HTTP $code")
+                    if (!upnpCode.isNullOrBlank()) append(", UPnP $upnpCode")
+                    if (!upnpDesc.isNullOrBlank()) append(": $upnpDesc")
+                    else if (!faultStr.isNullOrBlank()) append(": $faultStr")
+                }
+                SoapResult(success = false, errorReason = detail)
+            }
+        } catch (e: Exception) {
+            SoapResult(success = false, errorReason = e.message ?: e.javaClass.simpleName)
         } finally {
             conn?.disconnect()
         }
@@ -341,7 +481,6 @@ class DlnaController(private val context: Context) {
     ): String {
         val safeTitle = escapeXml(title)
         val safeUrl = escapeXml(mediaUrl)
-        val dlnaFeatures = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
         val subTag = if (!subtitleUrl.isNullOrBlank()) {
             val safeSub = escapeXml(subtitleUrl)
             """
@@ -360,7 +499,7 @@ class DlnaController(private val context: Context) {
                 <item id="0" parentID="-1" restricted="1">
                     <dc:title>$safeTitle</dc:title>
                     <upnp:class>object.item.videoItem</upnp:class>
-                    <res protocolInfo="http-get:*:$mimeType:$dlnaFeatures">$safeUrl</res>
+                    <res protocolInfo="http-get:*:$mimeType:$DLNA_PROTOCOL_FEATURES">$safeUrl</res>
                     $subTag
                 </item>
             </DIDL-Lite>

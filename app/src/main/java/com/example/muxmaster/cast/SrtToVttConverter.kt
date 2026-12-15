@@ -47,6 +47,10 @@ object SrtToVttConverter {
             return "$cleaned\n"
         }
 
+        if (cleaned.contains("[Events]", ignoreCase = true) || cleaned.contains("Dialogue:", ignoreCase = true)) {
+            return convertAssToVttString(cleaned)
+        }
+
         val out = StringBuilder(cleaned.length + 32)
         out.append("WEBVTT\n\n")
 
@@ -88,6 +92,44 @@ object SrtToVttConverter {
         }
 
         return out.toString()
+    }
+
+
+    private fun convertAssToVttString(rawAss: String): String {
+        val out = StringBuilder(rawAss.length + 32)
+        out.append("WEBVTT\n\n")
+        val assOverrideRegex = Regex("\\{[^}]*\\}")
+        for (rawLine in rawAss.lines()) {
+            val line = rawLine.trim()
+            if (!line.startsWith("Dialogue:", ignoreCase = true)) continue
+            val payload = line.substringAfter(':').trimStart()
+            // Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            val parts = payload.split(',', limit = 10)
+            if (parts.size < 10) continue
+            val startVtt = normalizeAssTime(parts[1].trim()) ?: continue
+            val endVtt = normalizeAssTime(parts[2].trim()) ?: continue
+            val text = parts[9]
+                .replace(assOverrideRegex, "")
+                .replace("\\N", "\n")
+                .replace("\\n", "\n")
+                .replace("\\h", " ")
+                .trim()
+            if (text.isEmpty()) continue
+            out.append(startVtt).append(" --> ").append(endVtt).append('\n')
+            out.append(text).append("\n\n")
+        }
+        return out.toString()
+    }
+
+    private fun normalizeAssTime(assTime: String): String? {
+        val parts = assTime.split(':')
+        if (parts.size != 3) return null
+        val h = parts[0].padStart(2, '0')
+        val m = parts[1].padStart(2, '0')
+        val secParts = parts[2].split('.')
+        val sec = secParts.getOrNull(0)?.padStart(2, '0') ?: return null
+        val cs = secParts.getOrNull(1)?.padEnd(3, '0')?.take(3) ?: "000"
+        return "$h:$m:$sec.$cs"
     }
 
     private fun decodeBestCharset(bytes: ByteArray): String {

@@ -14,12 +14,22 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
 /**
  * Google Cast, DLNA (SSDP + SOAP) ve AirPlay protokollerini tek bir arayüz arkasında birleştiren
  * evrensel sıfır-transcode yayın yöneticisi.
+ *
+ * - Akıllı Yönlendirme: `http`/`https` bağlantıları (loopback hariç, özel header yoksa ve
+ *   `routeThroughPhone == false` ise) doğrudan TV'ye yönlendirilir (`isDirectUrl = true`);
+ *   yerel dosyalar, `127.0.0.1` loopback proxy'leri ve header gerektiren linkler
+ *   [ZeroCopyCastServer] üzerinden sunulur (`isDirectUrl = false`).
+ * - Pil & CPU Optimizasyonu: Direct URL modunda `CastForegroundService` / WakeLock başlatılmaz;
+ *   Google Cast aktifken yalnızca oynatma sırasında hafif yerel konum okuması (1500ms),
+ *   DLNA/AirPlay için 2000ms aralıklı yoklama yapılır.
  */
 class UnifiedCastManager(context: Context) {
 
@@ -40,9 +50,13 @@ class UnifiedCastManager(context: Context) {
     private val _playbackState = MutableStateFlow(CastPlaybackState())
     val playbackState: StateFlow<CastPlaybackState> = _playbackState.asStateFlow()
 
-    private var dlnaDevices: List<CastDevice> = emptyList()
+    private val dlnaMutex = Mutex()
+    private val dlnaDeviceMap = java.util.concurrent.ConcurrentHashMap<String, CastDevice>()
     private var discoveryJob: Job? = null
     private var pollingJob: Job? = null
+
+    private var lastRequest: CastMediaRequest? = null
+    private var lastMimeType: String = "video/mp4"
 
     init {
         CastServiceBus.onStopRequested = { stop() }
@@ -58,7 +72,9 @@ class UnifiedCastManager(context: Context) {
                 isPlaying: Boolean,
                 isBuffering: Boolean,
                 positionMs: Long,
-                durationMs: Long
+                durationMs: Long,
+                audioTracks: List<CastTrackInfo>,
+                activeAudioTrackId: Long?
             ) {
                 if (_playbackState.value.activeDevice?.protocol == CastProtocol.GOOGLE_CAST) {
                     _playbackState.update { state ->
@@ -66,7 +82,9 @@ class UnifiedCastManager(context: Context) {
                             isPlaying = isPlaying,
                             isBuffering = isBuffering,
                             positionMs = positionMs,
-                            durationMs = if (durationMs > 0L) durationMs else state.durationMs
+                            durationMs = if (durationMs > 0L) durationMs else state.durationMs,
+                            audioTracks = if (audioTracks.isNotEmpty()) audioTracks else state.audioTracks,
+                            activeAudioTrackId = activeAudioTrackId ?: state.activeAudioTrackId
                         )
                     }
                 }
@@ -90,37 +108,60 @@ class UnifiedCastManager(context: Context) {
         }
     }
 
+    /**
+     * Google Cast, AirPlay ve streaming SSDP DLNA keşfini eşzamanlı başlatır.
+     * Bulunan her DLNA cihazı beklemeden anında [devices] akışına eklenir.
+     */
     fun discoverDevices() {
         discoveryJob?.cancel()
         _isDiscovering.value = true
 
         discoveryJob = scope.launch {
+            dlnaMutex.withLock { dlnaDeviceMap.clear() }
+            mergeDiscoveredDevices()
+
             runCatching { googleCastBridge.startDiscovery() }
             runCatching { airPlayDiscovery.startDiscovery() }
 
-            val foundDlna = runCatching { dlnaController.discoverDevices(timeoutMs = 3500) }
-                .getOrDefault(emptyList())
-            dlnaDevices = foundDlna
-            mergeDiscoveredDevices()
+            runCatching {
+                dlnaController.discoverDevicesStreaming(timeoutMs = 2500) { device ->
+                    dlnaMutex.withLock {
+                        dlnaDeviceMap[device.id] = device
+                    }
+                    withContext(Dispatchers.Main.immediate) {
+                        mergeDiscoveredDevices()
+                    }
+                }
+            }
 
-            delay(1500)
+            delay(1000)
             _isDiscovering.value = false
         }
     }
 
+    /**
+     * Devam eden cihaz keşfini durdurur.
+     */
     fun stopDiscovery() {
         discoveryJob?.cancel()
+        discoveryJob = null
         _isDiscovering.value = false
         googleCastBridge.stopDiscovery()
         airPlayDiscovery.stopDiscovery()
     }
 
+    /**
+     * Seçilen cihaza asenkron olarak medya yayını başlatır.
+     */
     fun castMedia(device: CastDevice, request: CastMediaRequest) {
         scope.launch {
             castMediaInternal(device, request)
         }
     }
 
+    /**
+     * Seçilen cihaza medya yayını başlatır ve sonucu [Result] olarak döner.
+     */
     suspend fun castMediaSuspend(device: CastDevice, request: CastMediaRequest): Result<Unit> {
         return castMediaInternal(device, request)
     }
@@ -130,19 +171,42 @@ class UnifiedCastManager(context: Context) {
         request: CastMediaRequest
     ): Result<Unit> {
         pollingJob?.cancel()
+        lastRequest = request
+
+        val scheme = request.mediaUri.scheme?.lowercase(Locale.US)
+        val isHttp = scheme == "http" || scheme == "https"
+        val hasSeparateAudio = !request.audioUrl.isNullOrBlank() && isHttp
+        val isDirectUrl = isHttp &&
+            !isLoopbackHost(request.mediaUri) &&
+            !request.routeThroughPhone &&
+            request.headers.isEmpty() &&
+            !hasSeparateAudio
+
         _playbackState.value = CastPlaybackState(
             connectionState = CastConnectionState.CONNECTING,
             activeDevice = device,
             mediaTitle = request.title,
             isBuffering = true,
             positionMs = request.startPositionMs,
-            durationMs = request.durationMs
+            durationMs = request.durationMs,
+            isDirectUrl = isDirectUrl
         )
 
         val (streamUrl, subtitleUrl) = try {
             withContext(Dispatchers.IO) {
-                server.start()
-                server.registerMedia(request)
+                if (isDirectUrl) {
+                    server.clearMedia()
+                    val subUrl = if (request.subtitleUri != null) {
+                        server.start()
+                        server.updateSubtitle(request.subtitleUri)
+                    } else {
+                        null
+                    }
+                    request.mediaUri.toString() to subUrl
+                } else {
+                    server.start()
+                    server.registerMedia(request)
+                }
             }
         } catch (e: Exception) {
             val msg = "Yerel yayın sunucusu başlatılamadı: ${e.message ?: "Bilinmeyen hata"}"
@@ -156,9 +220,20 @@ class UnifiedCastManager(context: Context) {
             return Result.failure(e)
         }
 
-        CastForegroundService.start(appContext, device.name, request.title)
+        // Pil tasarrufu: Direct URL modunda telefon üzerinden akış geçmediği için ForegroundService/WakeLock başlatılmaz
+        if (!isDirectUrl) {
+            CastForegroundService.start(appContext, device.name, request.title)
+        } else {
+            CastForegroundService.stop(appContext)
+        }
 
-        val mimeType = request.mimeType ?: guessMimeType(request.mediaUri)
+        val mimeType = when {
+            hasSeparateAudio -> "video/mp4"
+            !request.mimeType.isNullOrBlank() -> request.mimeType
+            else -> guessMimeType(request.mediaUri)
+        }
+        lastMimeType = mimeType
+
         val castResult: Result<Unit> = when (device.protocol) {
             CastProtocol.GOOGLE_CAST -> {
                 googleCastBridge.castMedia(
@@ -174,23 +249,24 @@ class UnifiedCastManager(context: Context) {
             }
 
             CastProtocol.DLNA -> {
-                val setOk = dlnaController.setAVTransportURI(
+                val setResult = dlnaController.setAVTransportURIResult(
                     device = device,
                     mediaUrl = streamUrl,
                     title = request.title,
                     mimeType = mimeType,
                     subtitleUrl = subtitleUrl
                 )
-                if (!setOk) {
-                    Result.failure(IllegalStateException("DLNA SetAVTransportURI başarısız oldu"))
+                if (setResult.isFailure) {
+                    setResult
                 } else {
-                    val playOk = dlnaController.play(device)
-                    if (playOk && request.startPositionMs > 1000L) {
-                        delay(450)
+                    // Vestel PF9090 ve Smart TV'ler için SetAVTransportURI sonrası kısa bekleme
+                    delay(200L)
+                    val playResult = dlnaController.playResult(device)
+                    if (playResult.isSuccess && request.startPositionMs > 1000L) {
+                        delay(450L)
                         dlnaController.seek(device, request.startPositionMs)
                     }
-                    if (playOk) Result.success(Unit)
-                    else Result.failure(IllegalStateException("DLNA Play komutu başarısız oldu"))
+                    playResult
                 }
             }
 
@@ -206,6 +282,7 @@ class UnifiedCastManager(context: Context) {
 
         return castResult.fold(
             onSuccess = {
+                val hasSub = !subtitleUrl.isNullOrBlank()
                 _playbackState.update {
                     it.copy(
                         connectionState = CastConnectionState.CONNECTED,
@@ -215,7 +292,13 @@ class UnifiedCastManager(context: Context) {
                         isBuffering = false,
                         streamUrl = streamUrl,
                         subtitleUrl = subtitleUrl,
-                        errorMessage = null
+                        errorMessage = null,
+                        isDirectUrl = isDirectUrl,
+                        transferRateBytesPerSec = 0L,
+                        playbackRate = 1f,
+                        isLooping = false,
+                        hasSubtitle = hasSub,
+                        subtitleLabel = if (hasSub) request.subtitleLabel else null
                     )
                 }
                 startPositionPolling(device)
@@ -237,18 +320,24 @@ class UnifiedCastManager(context: Context) {
         )
     }
 
+    /**
+     * Oynatmayı başlatır veya devam ettirir.
+     */
     fun play() {
         val device = _playbackState.value.activeDevice ?: return
         scope.launch {
             when (device.protocol) {
                 CastProtocol.GOOGLE_CAST -> googleCastBridge.play()
                 CastProtocol.DLNA -> dlnaController.play(device)
-                CastProtocol.AIRPLAY -> airPlayDiscovery.setRate(device, 1.0f)
+                CastProtocol.AIRPLAY -> airPlayDiscovery.setRate(device, _playbackState.value.playbackRate)
             }
             _playbackState.update { it.copy(isPlaying = true) }
         }
     }
 
+    /**
+     * Oynatmayı duraklatır.
+     */
     fun pause() {
         val device = _playbackState.value.activeDevice ?: return
         scope.launch {
@@ -261,6 +350,9 @@ class UnifiedCastManager(context: Context) {
         }
     }
 
+    /**
+     * Belirtilen konuma (ms) atlar.
+     */
     fun seekTo(positionMs: Long) {
         val device = _playbackState.value.activeDevice ?: return
         val clamped = positionMs.coerceAtLeast(0L)
@@ -274,6 +366,153 @@ class UnifiedCastManager(context: Context) {
         }
     }
 
+    /**
+     * Mevcut konumdan göreli olarak ileri/geri sarar (`+10_000L`, `-10_000L` gibi).
+     */
+    fun seekBy(deltaMs: Long) {
+        val state = _playbackState.value
+        val maxDur = if (state.durationMs > 0L) state.durationMs else Long.MAX_VALUE
+        val target = (state.positionMs + deltaMs).coerceIn(0L, maxDur)
+        seekTo(target)
+    }
+
+    /**
+     * Oynatma hızını ayarlar (0.5x – 2.0x). Google Cast ve AirPlay'de anında uygulanır.
+     */
+    fun setPlaybackRate(rate: Float) {
+        val clamped = rate.coerceIn(0.5f, 2.0f)
+        val state = _playbackState.value
+        val device = state.activeDevice ?: return
+        _playbackState.update { it.copy(playbackRate = clamped) }
+        scope.launch {
+            when (device.protocol) {
+                CastProtocol.GOOGLE_CAST -> googleCastBridge.setPlaybackRate(clamped)
+                CastProtocol.AIRPLAY -> if (state.isPlaying) airPlayDiscovery.setRate(device, clamped)
+                CastProtocol.DLNA -> Unit // Standart UPnP AVTransport ara hızları desteklemez
+            }
+        }
+    }
+
+    /**
+     * Medya sonuna gelindiğinde başa sarma (döngü) modunu açıp kapatır.
+     */
+    fun toggleLoop() {
+        _playbackState.update { it.copy(isLooping = !it.isLooping) }
+    }
+
+    /**
+     * Google Cast oturumunda aktif ses izini değiştirir.
+     */
+    fun selectAudioTrack(trackId: Long) {
+        val device = _playbackState.value.activeDevice ?: return
+        if (device.protocol == CastProtocol.GOOGLE_CAST) {
+            googleCastBridge.setActiveAudioTrack(trackId)
+        }
+        _playbackState.update { state ->
+            state.copy(
+                activeAudioTrackId = trackId,
+                audioTracks = state.audioTracks.map { it.copy(isSelected = it.id == trackId) }
+            )
+        }
+    }
+
+    /**
+     * Cast devam ederken altyazıyı canlı olarak ekler veya günceller.
+     */
+    fun updateSubtitle(subtitleUri: Uri?, label: String? = null) {
+        val state = _playbackState.value
+        val device = state.activeDevice ?: return
+        if (subtitleUri == null) {
+            removeSubtitle()
+            return
+        }
+
+        scope.launch {
+            val newSubUrl = withContext(Dispatchers.IO) {
+                server.updateSubtitle(subtitleUri)
+            } ?: return@launch
+
+            val finalLabel = label ?: lastRequest?.subtitleLabel ?: "Altyazı"
+            val lang = lastRequest?.subtitleLanguage ?: "tr"
+            val streamUrl = state.streamUrl ?: return@launch
+
+            _playbackState.update {
+                it.copy(
+                    subtitleUrl = newSubUrl,
+                    hasSubtitle = true,
+                    subtitleLabel = finalLabel
+                )
+            }
+
+            when (device.protocol) {
+                CastProtocol.GOOGLE_CAST -> {
+                    googleCastBridge.reloadMediaWithSubtitle(
+                        streamUrl = streamUrl,
+                        title = state.mediaTitle,
+                        mimeType = lastMimeType,
+                        subtitleUrl = newSubUrl,
+                        subtitleLanguage = lang,
+                        subtitleLabel = finalLabel,
+                        currentPosMs = state.positionMs
+                    )
+                }
+                CastProtocol.DLNA -> {
+                    val setOk = dlnaController.setAVTransportURI(
+                        device = device,
+                        mediaUrl = streamUrl,
+                        title = state.mediaTitle,
+                        mimeType = lastMimeType,
+                        subtitleUrl = newSubUrl
+                    )
+                    if (setOk) {
+                        delay(200L)
+                        if (dlnaController.play(device) && state.positionMs > 1000L) {
+                            delay(450L)
+                            dlnaController.seek(device, state.positionMs)
+                        }
+                    }
+                }
+                CastProtocol.AIRPLAY -> Unit
+            }
+        }
+    }
+
+    /**
+     * Aktif Cast oturumundaki altyazıyı kaldırır / gizler.
+     */
+    fun removeSubtitle() {
+        val state = _playbackState.value
+        val device = state.activeDevice ?: return
+        server.clearSubtitle()
+        _playbackState.update {
+            it.copy(
+                subtitleUrl = null,
+                hasSubtitle = false,
+                subtitleLabel = null
+            )
+        }
+        if (device.protocol == CastProtocol.GOOGLE_CAST) {
+            googleCastBridge.setSubtitleEnabled(false)
+        }
+    }
+
+    /**
+     * TV'ye görüntü giderken sesin telefonda da çalınması bayrağını günceller (UI/oynatıcı senkronu için).
+     */
+    fun setPlayAudioOnPhone(enabled: Boolean) {
+        _playbackState.update { it.copy(playAudioOnPhone = enabled) }
+    }
+
+    /**
+     * Telefon sesi ile TV görüntüsü arasındaki gecikme telafisini (ms) günceller.
+     */
+    fun setPhoneAudioDelayMs(delayMs: Long) {
+        _playbackState.update { it.copy(phoneAudioDelayMs = delayMs) }
+    }
+
+    /**
+     * Uzak cihazın ses seviyesini ayarlar (0.0 – 1.0).
+     */
     fun setVolume(volume: Float) {
         val device = _playbackState.value.activeDevice ?: return
         val clamped = volume.coerceIn(0f, 1f)
@@ -287,8 +526,13 @@ class UnifiedCastManager(context: Context) {
         }
     }
 
+    /**
+     * Aktif Cast oturumunu durdurur ve kaynakları temizler.
+     */
     fun stop() {
         val device = _playbackState.value.activeDevice
+        pollingJob?.cancel()
+        pollingJob = null
         scope.launch {
             if (device != null) {
                 runCatching {
@@ -303,6 +547,9 @@ class UnifiedCastManager(context: Context) {
         }
     }
 
+    /**
+     * Hata durumunu sıfırlar.
+     */
     fun clearError() {
         _playbackState.update {
             if (it.connectionState == CastConnectionState.ERROR) {
@@ -313,9 +560,13 @@ class UnifiedCastManager(context: Context) {
         }
     }
 
+    /**
+     * Tüm keşif, yoklama, sunucu soketleri ve ForegroundService kilitlerini kalıcı olarak serbest bırakır.
+     */
     fun release() {
         stopDiscovery()
         pollingJob?.cancel()
+        pollingJob = null
         CastServiceBus.onStopRequested = null
         CastForegroundService.stop(appContext)
         server.stop()
@@ -326,51 +577,80 @@ class UnifiedCastManager(context: Context) {
     private fun cleanupPlaybackSession() {
         pollingJob?.cancel()
         pollingJob = null
+        lastRequest = null
         CastForegroundService.stop(appContext)
-        server.clearMedia()
+        server.stop()
         _playbackState.value = CastPlaybackState()
     }
 
     private fun startPositionPolling(device: CastDevice) {
         pollingJob?.cancel()
+        val intervalMs = if (device.protocol == CastProtocol.GOOGLE_CAST) 1500L else 2000L
+
         pollingJob = scope.launch {
             while (isActive && _playbackState.value.connectionState == CastConnectionState.CONNECTED) {
-                delay(1000L)
+                delay(intervalMs)
+                val current = _playbackState.value
+                val rateBytes = if (!current.isDirectUrl) {
+                    server.getAndResetTransferRateBytesPerSec()
+                } else {
+                    0L
+                }
+
                 when (device.protocol) {
                     CastProtocol.GOOGLE_CAST -> {
-                        val posDur = googleCastBridge.getPositionAndDuration()
-                        if (posDur != null) {
-                            _playbackState.update { s ->
-                                s.copy(
-                                    isPlaying = googleCastBridge.isPlaying(),
-                                    positionMs = posDur.first,
-                                    durationMs = if (posDur.second > 0L) posDur.second else s.durationMs
-                                )
+                        if (current.isPlaying) {
+                            val posDur = googleCastBridge.getPositionAndDuration()
+                            if (posDur != null) {
+                                val nextDur = if (posDur.second > 0L) posDur.second else current.durationMs
+                                _playbackState.update { s ->
+                                    s.copy(
+                                        isPlaying = googleCastBridge.isPlaying(),
+                                        positionMs = posDur.first,
+                                        durationMs = nextDur,
+                                        transferRateBytesPerSec = rateBytes
+                                    )
+                                }
+                                checkLoopRestart(posDur.first, nextDur)
+                            } else if (!current.isDirectUrl) {
+                                _playbackState.update { it.copy(transferRateBytesPerSec = rateBytes) }
                             }
+                        } else if (!current.isDirectUrl && current.transferRateBytesPerSec != rateBytes) {
+                            _playbackState.update { it.copy(transferRateBytesPerSec = rateBytes) }
                         }
                     }
 
                     CastProtocol.DLNA -> {
                         val posDur = dlnaController.getPositionInfo(device)
                         if (posDur != null) {
+                            val nextDur = if (posDur.second > 0L) posDur.second else current.durationMs
                             _playbackState.update { s ->
                                 s.copy(
                                     positionMs = posDur.first,
-                                    durationMs = if (posDur.second > 0L) posDur.second else s.durationMs
+                                    durationMs = nextDur,
+                                    transferRateBytesPerSec = rateBytes
                                 )
                             }
+                            checkLoopRestart(posDur.first, nextDur)
+                        } else if (!current.isDirectUrl) {
+                            _playbackState.update { it.copy(transferRateBytesPerSec = rateBytes) }
                         }
                     }
 
                     CastProtocol.AIRPLAY -> {
                         val posDur = airPlayDiscovery.getPlaybackInfo(device)
                         if (posDur != null) {
+                            val nextDur = if (posDur.second > 0L) posDur.second else current.durationMs
                             _playbackState.update { s ->
                                 s.copy(
                                     positionMs = posDur.first,
-                                    durationMs = if (posDur.second > 0L) posDur.second else s.durationMs
+                                    durationMs = nextDur,
+                                    transferRateBytesPerSec = rateBytes
                                 )
                             }
+                            checkLoopRestart(posDur.first, nextDur)
+                        } else if (!current.isDirectUrl) {
+                            _playbackState.update { it.copy(transferRateBytesPerSec = rateBytes) }
                         }
                     }
                 }
@@ -378,22 +658,45 @@ class UnifiedCastManager(context: Context) {
         }
     }
 
+    private fun checkLoopRestart(positionMs: Long, durationMs: Long) {
+        val state = _playbackState.value
+        if (state.isLooping && state.isPlaying && durationMs > 5000L && positionMs >= durationMs - 1500L) {
+            seekTo(0L)
+            play()
+        }
+    }
+
     private fun mergeDiscoveredDevices() {
         val combined = LinkedHashMap<String, CastDevice>()
         for (d in googleCastBridge.devices.value) combined[d.id] = d
-        for (d in dlnaDevices) combined[d.id] = d
+        for (d in dlnaDeviceMap.values) combined[d.id] = d
         for (d in airPlayDiscovery.devices.value) combined[d.id] = d
         _devices.value = combined.values.toList()
     }
 
+    private fun isLoopbackHost(uri: Uri): Boolean {
+        val host = uri.host?.lowercase(Locale.US) ?: return false
+        return host == "127.0.0.1" ||
+            host == "localhost" ||
+            host == "::1" ||
+            host == "[::1]" ||
+            host.startsWith("127.")
+    }
+
     private fun guessMimeType(uri: Uri): String {
         val s = uri.toString().lowercase(Locale.US)
+        val pathOnly = s.substringBefore('?').substringBefore('#')
         return when {
-            s.contains(".mkv") -> "video/x-matroska"
-            s.contains(".webm") -> "video/webm"
-            s.contains(".m3u8") -> "application/x-mpegURL"
-            s.contains(".ts") -> "video/mp2t"
-            s.contains(".mov") -> "video/quicktime"
+            pathOnly.contains(".m3u8") ||
+                s.contains("/hls/") ||
+                s.contains("master.txt") ||
+                s.contains("playlist.txt") ||
+                s.contains("index.txt") ||
+                s.contains("chunklist") -> "application/x-mpegURL"
+            pathOnly.contains(".mkv") -> "video/x-matroska"
+            pathOnly.contains(".webm") -> "video/webm"
+            pathOnly.endsWith(".ts") -> "video/mp2t"
+            pathOnly.contains(".mov") -> "video/quicktime"
             else -> "video/mp4"
         }
     }

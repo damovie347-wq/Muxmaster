@@ -83,8 +83,22 @@ data class YouTubeQuality(
     val opusAudioCacheKey: String? = null,
     val m4aAudioUrl: String? = null,
     val m4aAudioCacheKey: String? = null,
-    val fallbackPairs: List<YouTubeStreamPair> = emptyList()
+    val fallbackPairs: List<YouTubeStreamPair> = emptyList(),
+    val hlsManifestUrl: String? = null
 ) {
+    /**
+     * TV Cast için (videoUrl, audioUrl) çiftini döner.
+     * Varsayılan olarak TV uyumluluğu en yüksek olan M4A (AAC) ses akışını tercih eder;
+     * muxed veya HLS akışlarda `audioUrl` `null` döner.
+     */
+    fun resolveCastStream(
+        pref: YouTubeAudioPreference = YouTubeAudioPreference.M4A,
+        opusSupported: Boolean = false
+    ): Pair<String, String?> {
+        if (isMuxed || isHls) return videoUrl to null
+        val (resolvedAudio, _, _) = resolveAudio(pref, opusSupported)
+        return videoUrl to (resolvedAudio ?: m4aAudioUrl ?: audioUrl ?: opusAudioUrl)
+    }
     fun resolveAudio(
         pref: YouTubeAudioPreference,
         opusSupported: Boolean
@@ -517,8 +531,11 @@ object YouTubeResolver {
         val list = byKey.values
             .map { q ->
                 if (!hls.isNullOrBlank() && !q.isHls) {
-                    q.copy(fallbackPairs = q.fallbackPairs + YouTubeStreamPair(hls, null, isMuxed = true, isHls = true))
-                } else q
+                    q.copy(
+                        fallbackPairs = q.fallbackPairs + YouTubeStreamPair(hls, null, isMuxed = true, isHls = true),
+                        hlsManifestUrl = hls
+                    )
+                } else q.copy(hlsManifestUrl = q.hlsManifestUrl ?: hls)
             }
             .sortedWith(
                 compareByDescending<YouTubeQuality> { it.height }
@@ -541,7 +558,8 @@ object YouTubeResolver {
                     audioUrl = null,
                     isMuxed = true,
                     isHls = true,
-                    hwSupported = true
+                    hwSupported = true,
+                    hlsManifestUrl = hls
                 )
             )
         }

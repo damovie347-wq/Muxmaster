@@ -4,27 +4,37 @@ import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.FFmpegKitConfig
+import com.arthenica.ffmpegkit.FFmpegSession
+import com.example.muxmaster.data.YouTubeResolver
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.PushbackInputStream
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.StandardSocketOptions
 import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.channels.ServerSocketChannel
 import java.nio.channels.SocketChannel
 import java.nio.charset.StandardCharsets
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Saf Java NIO (`ServerSocketChannel`, `FileChannel.transferTo`, `TCP_NODELAY`,
@@ -33,8 +43,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * - Yerel dosyalar (`file://` ve seekable `content://`): Kernel-to-socket `FileChannel.transferTo`
  *   (sendfile) ile sıfır kopyalama -> 80–100+ MB/sn hedeflenir.
- * - İnternet URL'leri (`http://` / `https://`): Yalnızca `Referer`, `User-Agent`, `Cookie` ve
- *   CORS başlıklarını düzenleyen hafif Reverse Proxy (sıfır video transcode).
+ * - İnternet URL'leri (`http://` / `https://`): `Referer`, `Origin`, `User-Agent`, `Cookie` ve
+ *   CORS başlıklarını düzenleyen hafif Reverse Proxy (HLS manifest yeniden yazımı dahil).
+ * - Ayrık video + ses akışları (`audioUrl != null`): `FFmpegKit` pipe üzerinden `-c:v copy -c:a copy`
+ *   ile sıfır-transcode canlı fragmented-MP4 remux (`/remux/<id>.mp4`).
  * - `/subtitle.vtt`: `SrtToVttConverter` çıktısını `text/vtt; charset=utf-8` + CORS ile sunar.
  */
 class ZeroCopyCastServer(private val context: Context) {
@@ -44,8 +56,14 @@ class ZeroCopyCastServer(private val context: Context) {
         private const val SOCKET_BUFFER_SIZE = 1024 * 1024   // 1 MB
         private const val TRANSFER_CHUNK_SIZE = 8L * 1024L * 1024L // 8 MB per transferTo slice
         private const val MAX_HEADER_BYTES = 32 * 1024
+        private const val MAX_HLS_MANIFEST_BYTES = 4 * 1024 * 1024
+        private const val PROXY_CONNECT_TIMEOUT_MS = 8_000
+        private const val PROXY_READ_TIMEOUT_MS = 20_000
         const val MEDIA_PATH = "/media"
         const val SUBTITLE_PATH = "/subtitle.vtt"
+        const val REMUX_PATH_PREFIX = "/remux/"
+        const val HLS_PROXY_PATH = "/hls-proxy"
+        private val URI_ATTR_REGEX = Regex("""URI="([^"]+)"""")
     }
 
     private sealed class MediaSource {
@@ -56,6 +74,13 @@ class ZeroCopyCastServer(private val context: Context) {
             val headers: Map<String, String>,
             val mimeType: String
         ) : MediaSource()
+        data class RemoteRemux(
+            val path: String,
+            val videoUrl: String,
+            val audioUrl: String,
+            val headers: Map<String, String>,
+            val mimeType: String
+        ) : MediaSource()
     }
 
     private val running = AtomicBoolean(false)
@@ -63,6 +88,12 @@ class ZeroCopyCastServer(private val context: Context) {
     private var acceptExecutor: ExecutorService? = null
     private var clientExecutor: ExecutorService? = null
     private val activeClients = Collections.newSetFromMap(ConcurrentHashMap<SocketChannel, Boolean>())
+    private val activeRemuxSessions = ConcurrentHashMap<Long, FFmpegSession>()
+    private val remuxIdCounter = AtomicLong(0L)
+
+    val totalBytesTransferred = AtomicLong(0L)
+    private val lastRateSampleBytes = AtomicLong(0L)
+    private val lastRateSampleTimeMs = AtomicLong(System.currentTimeMillis())
 
     @Volatile
     private var boundPort: Int = 0
@@ -115,29 +146,52 @@ class ZeroCopyCastServer(private val context: Context) {
     fun registerMedia(request: CastMediaRequest): Pair<String, String?> {
         val port = if (running.get() && boundPort > 0) boundPort else start()
         val ip = getLocalIpv4Address() ?: "127.0.0.1"
-        val mime = request.mimeType ?: guessMimeType(request.mediaUri, context)
+        val scheme = request.mediaUri.scheme?.lowercase(Locale.US)
+        val isRemote = scheme == "http" || scheme == "https"
+        val audioUrl = request.audioUrl?.takeIf { it.isNotBlank() }
 
-        currentMedia = when (request.mediaUri.scheme?.lowercase()) {
-            "http", "https" -> MediaSource.RemoteProxy(
-                url = request.mediaUri.toString(),
+        cancelAllRemuxSessions()
+
+        totalBytesTransferred.set(0L)
+        lastRateSampleBytes.set(0L)
+        lastRateSampleTimeMs.set(System.currentTimeMillis())
+
+        val mediaPath: String
+        if (isRemote && audioUrl != null) {
+            val remuxId = remuxIdCounter.incrementAndGet()
+            mediaPath = "$REMUX_PATH_PREFIX$remuxId.mp4"
+            currentMedia = MediaSource.RemoteRemux(
+                path = mediaPath,
+                videoUrl = request.mediaUri.toString(),
+                audioUrl = audioUrl,
                 headers = request.headers,
-                mimeType = mime
+                mimeType = "video/mp4"
             )
-            "file" -> {
-                val path = request.mediaUri.path
-                    ?: throw IllegalArgumentException("Geçersiz dosya URI'si: ${request.mediaUri}")
-                MediaSource.LocalFile(File(path), mime)
-            }
-            "content" -> {
-                val size = queryContentLength(request.mediaUri)
-                MediaSource.ContentUri(request.mediaUri, size, mime)
-            }
-            else -> {
-                val path = request.mediaUri.path
-                if (path != null && File(path).exists()) {
+        } else {
+            val mime = request.mimeType ?: guessMimeType(request.mediaUri, context)
+            mediaPath = MEDIA_PATH
+            currentMedia = when (scheme) {
+                "http", "https" -> MediaSource.RemoteProxy(
+                    url = request.mediaUri.toString(),
+                    headers = request.headers,
+                    mimeType = mime
+                )
+                "file" -> {
+                    val path = request.mediaUri.path
+                        ?: throw IllegalArgumentException("Geçersiz dosya URI'si: ${request.mediaUri}")
                     MediaSource.LocalFile(File(path), mime)
-                } else {
-                    MediaSource.ContentUri(request.mediaUri, queryContentLength(request.mediaUri), mime)
+                }
+                "content" -> {
+                    val size = queryContentLength(request.mediaUri)
+                    MediaSource.ContentUri(request.mediaUri, size, mime)
+                }
+                else -> {
+                    val path = request.mediaUri.path
+                    if (path != null && File(path).exists()) {
+                        MediaSource.LocalFile(File(path), mime)
+                    } else {
+                        MediaSource.ContentUri(request.mediaUri, queryContentLength(request.mediaUri), mime)
+                    }
                 }
             }
         }
@@ -146,14 +200,56 @@ class ZeroCopyCastServer(private val context: Context) {
             runCatching { SrtToVttConverter.convertFromUri(context, subUri) }.getOrNull()
         }
 
-        val mediaUrl = "http://$ip:$port$MEDIA_PATH"
+        val mediaUrl = "http://$ip:$port$mediaPath"
         val subtitleUrl = if (currentSubtitleVtt != null) "http://$ip:$port$SUBTITLE_PATH" else null
         return mediaUrl to subtitleUrl
     }
 
+    /**
+     * Aktif yayın sırasında veya Direct URL modunda yalnızca altyazı dosyasını
+     * günceller ve `/subtitle.vtt` adresini döner. [subtitleUri] `null` ise altyazıyı temizler.
+     */
+    fun updateSubtitle(subtitleUri: Uri?): String? {
+        if (subtitleUri == null) {
+            clearSubtitle()
+            return null
+        }
+        val vtt = runCatching { SrtToVttConverter.convertFromUri(context, subtitleUri) }.getOrNull()
+            ?: return null
+        currentSubtitleVtt = vtt
+        val port = if (running.get() && boundPort > 0) boundPort else start()
+        val ip = getLocalIpv4Address() ?: "127.0.0.1"
+        return "http://$ip:$port$SUBTITLE_PATH"
+    }
+
+    /**
+     * Bellekteki aktif WebVTT altyazısını temizler.
+     */
+    fun clearSubtitle() {
+        currentSubtitleVtt = null
+    }
+
+    /**
+     * Son örneklemeden bu yana aktarılan byte sayısına göre anlık aktarım hızını (bytes/sec)
+     * kilit veya bellek ayırma olmadan hesaplar ve pencereyi sıfırlar.
+     */
+    fun getAndResetTransferRateBytesPerSec(): Long {
+        val now = System.currentTimeMillis()
+        val total = totalBytesTransferred.get()
+        val prevTime = lastRateSampleTimeMs.getAndSet(now)
+        val prevBytes = lastRateSampleBytes.getAndSet(total)
+        val elapsedMs = (now - prevTime).coerceAtLeast(1L)
+        val deltaBytes = (total - prevBytes).coerceAtLeast(0L)
+        return (deltaBytes * 1000L) / elapsedMs
+    }
+
     fun clearMedia() {
+        cancelAllRemuxSessions()
         currentMedia = null
         currentSubtitleVtt = null
+        totalBytesTransferred.set(0L)
+        lastRateSampleBytes.set(0L)
+        lastRateSampleTimeMs.set(System.currentTimeMillis())
     }
 
     fun stop() {
@@ -170,6 +266,13 @@ class ZeroCopyCastServer(private val context: Context) {
         clientExecutor?.shutdownNow()
         acceptExecutor = null
         clientExecutor = null
+    }
+
+    private fun cancelAllRemuxSessions() {
+        for (sessionId in activeRemuxSessions.keys.toList()) {
+            activeRemuxSessions.remove(sessionId)
+            runCatching { FFmpegKit.cancel(sessionId) }
+        }
     }
 
     private fun configureSocket(channel: SocketChannel) {
@@ -194,7 +297,11 @@ class ZeroCopyCastServer(private val context: Context) {
                     req.path == SUBTITLE_PATH -> {
                         serveSubtitle(client, req, keepAlive)
                     }
-                    req.path == MEDIA_PATH || req.path.startsWith("$MEDIA_PATH?") -> {
+                    req.path == HLS_PROXY_PATH -> {
+                        val canKeepAlive = serveHlsProxy(client, req, keepAlive)
+                        if (!canKeepAlive) break
+                    }
+                    req.path == MEDIA_PATH || req.path.startsWith(REMUX_PATH_PREFIX) -> {
                         val canKeepAlive = serveMedia(client, req, keepAlive)
                         if (!canKeepAlive) break
                     }
@@ -217,6 +324,7 @@ class ZeroCopyCastServer(private val context: Context) {
     private data class HttpRequest(
         val method: String,
         val path: String,
+        val query: String,
         val httpVersion: String,
         val headers: Map<String, String>
     ) {
@@ -250,7 +358,9 @@ class ZeroCopyCastServer(private val context: Context) {
         if (requestParts.size < 2) return null
         val method = requestParts[0].uppercase()
         val rawPath = requestParts[1]
-        val path = rawPath.substringBefore('?')
+        val qIdx = rawPath.indexOf('?')
+        val path = if (qIdx >= 0) rawPath.substring(0, qIdx) else rawPath
+        val query = if (qIdx >= 0) rawPath.substring(qIdx + 1) else ""
         val version = if (requestParts.size >= 3) requestParts[2].uppercase() else "HTTP/1.1"
 
         val headers = HashMap<String, String>()
@@ -262,7 +372,7 @@ class ZeroCopyCastServer(private val context: Context) {
                 headers[k] = v
             }
         }
-        return HttpRequest(method, path, version, headers)
+        return HttpRequest(method, path, query, version, headers)
     }
 
     private fun sendOptionsResponse(client: SocketChannel, keepAlive: Boolean) {
@@ -333,8 +443,147 @@ class ZeroCopyCastServer(private val context: Context) {
         return when (media) {
             is MediaSource.LocalFile -> serveLocalFile(client, req, media.file, media.mimeType, keepAlive)
             is MediaSource.ContentUri -> serveContentUri(client, req, media, keepAlive)
-            is MediaSource.RemoteProxy -> serveRemoteProxy(client, req, media, keepAlive)
+            is MediaSource.RemoteProxy -> serveRemoteUrl(client, req, media.url, media.headers, media.mimeType, keepAlive)
+            is MediaSource.RemoteRemux -> serveRemoteRemux(client, req, media)
         }
+    }
+
+    private fun serveRemoteRemux(
+        client: SocketChannel,
+        req: HttpRequest,
+        media: MediaSource.RemoteRemux
+    ): Boolean {
+        if (req.path != media.path) {
+            sendSimpleStatus(client, 404, "Not Found", false)
+            return false
+        }
+
+        if (req.method == "HEAD") {
+            val headerStr = buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: ${media.mimeType}\r\n")
+                appendCorsHeaders()
+                append("Accept-Ranges: none\r\n")
+                append("transferMode.dlna.org: Streaming\r\n")
+                append("contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
+            return false
+        }
+
+        if (!running.get() || !client.isOpen) {
+            return false
+        }
+
+        val pipePath = FFmpegKitConfig.registerNewFFmpegPipe(context)
+        val pipeOpened = AtomicBoolean(false)
+
+        val videoUa = media.headers.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+            ?: YouTubeResolver.userAgentForStreamUrl(media.videoUrl)
+        val audioUa = YouTubeResolver.userAgentForStreamUrl(media.audioUrl)
+
+        val extraHeaders = buildString {
+            for ((k, v) in media.headers) {
+                if (!k.equals("User-Agent", ignoreCase = true)) {
+                    append(k).append(": ").append(v).append("\r\n")
+                }
+            }
+        }
+
+        val args = buildList {
+            add("-hide_banner")
+            add("-loglevel"); add("error")
+            add("-nostdin")
+            add("-user_agent"); add(videoUa)
+            if (extraHeaders.isNotEmpty()) {
+                add("-headers"); add(extraHeaders)
+            }
+            add("-rw_timeout"); add("15000000")
+            add("-i"); add(media.videoUrl)
+            add("-user_agent"); add(audioUa)
+            if (extraHeaders.isNotEmpty()) {
+                add("-headers"); add(extraHeaders)
+            }
+            add("-rw_timeout"); add("15000000")
+            add("-i"); add(media.audioUrl)
+            add("-map"); add("0:v:0")
+            add("-map"); add("1:a:0")
+            add("-c:v"); add("copy")
+            add("-c:a"); add("copy")
+            add("-f"); add("mp4")
+            add("-movflags"); add("frag_keyframe+empty_moov+default_base_moof")
+            add("-y")
+            add(pipePath)
+        }.toTypedArray()
+
+        var sessionId = -1L
+        var pipeIn: FileInputStream? = null
+
+        try {
+            val session = FFmpegKit.executeWithArgumentsAsync(args) {
+                if (!pipeOpened.get()) {
+                    // FFmpeg pipe'ı açmadan sonlandıysa open(FIFO) kilidini hemen aç
+                    runCatching { FileOutputStream(pipePath).close() }
+                }
+            }
+            sessionId = session.sessionId
+            activeRemuxSessions[sessionId] = session
+
+            pipeIn = FileInputStream(pipePath)
+            pipeOpened.set(true)
+
+            val firstBuf = ByteArray(64 * 1024)
+            val firstRead = pipeIn.read(firstBuf)
+            if (firstRead <= 0) {
+                if (running.get() && client.isOpen) {
+                    sendSimpleStatus(client, 502, "Bad Gateway", false)
+                }
+                return false
+            }
+
+            val headerStr = buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: ${media.mimeType}\r\n")
+                appendCorsHeaders()
+                append("Accept-Ranges: none\r\n")
+                append("transferMode.dlna.org: Streaming\r\n")
+                append("contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
+
+            writeAll(client, firstBuf, 0, firstRead)
+            totalBytesTransferred.addAndGet(firstRead.toLong())
+            streamWithBuffer(pipeIn, client, Long.MAX_VALUE)
+        } finally {
+            if (sessionId >= 0L) {
+                activeRemuxSessions.remove(sessionId)
+                runCatching { FFmpegKit.cancel(sessionId) }
+            }
+            runCatching { pipeIn?.close() }
+            runCatching { FFmpegKitConfig.closeFFmpegPipe(pipePath) }
+        }
+        return false
+    }
+
+    private fun serveHlsProxy(client: SocketChannel, req: HttpRequest, keepAlive: Boolean): Boolean {
+        val encodedTarget = parseQueryParam(req.query, "u")
+        if (encodedTarget.isNullOrBlank()) {
+            sendSimpleStatus(client, 400, "Bad Request", keepAlive)
+            return keepAlive
+        }
+        val targetUrl = runCatching {
+            URLDecoder.decode(encodedTarget, StandardCharsets.UTF_8.name())
+        }.getOrNull()
+        if (targetUrl.isNullOrBlank() || (!targetUrl.startsWith("http://", true) && !targetUrl.startsWith("https://", true))) {
+            sendSimpleStatus(client, 400, "Bad Request", keepAlive)
+            return keepAlive
+        }
+
+        val headers = (currentMedia as? MediaSource.RemoteProxy)?.headers ?: emptyMap()
+        return serveRemoteUrl(client, req, targetUrl, headers, "application/octet-stream", keepAlive)
     }
 
     private fun serveLocalFile(
@@ -473,26 +722,96 @@ class ZeroCopyCastServer(private val context: Context) {
         }
     }
 
-    private fun serveRemoteProxy(
+    private fun serveRemoteUrl(
         client: SocketChannel,
         req: HttpRequest,
-        media: MediaSource.RemoteProxy,
+        targetUrl: String,
+        customHeaders: Map<String, String>,
+        fallbackMimeType: String,
         keepAlive: Boolean
     ): Boolean {
         var conn: HttpURLConnection? = null
         try {
-            conn = openRemoteConnection(media.url, req.method, req.rangeHeader, media.headers)
+            conn = openRemoteConnection(targetUrl, req.method, req.rangeHeader, customHeaders)
+            val finalUrl = conn.url?.toString() ?: targetUrl
             val status = conn.responseCode
-            val contentType = conn.contentType ?: media.mimeType
+            val rawContentType = conn.contentType ?: fallbackMimeType
             val contentLength = conn.contentLengthLong
             val contentRange = conn.getHeaderField("Content-Range")
             val acceptRanges = conn.getHeaderField("Accept-Ranges") ?: "bytes"
+
+            if (req.method == "HEAD" || status !in 200..299) {
+                val isErrorStatus = status !in 200..299
+                val headCt = if (isHlsUrl(finalUrl) || rawContentType.contains("mpegurl", ignoreCase = true)) {
+                    "application/vnd.apple.mpegurl"
+                } else {
+                    rawContentType
+                }
+                val useKeepAlive = !isErrorStatus && keepAlive && contentLength >= 0L
+                val headerStr = buildString {
+                    val reason = if (status == 206) "Partial Content" else conn.responseMessage ?: "OK"
+                    append("HTTP/1.1 $status $reason\r\n")
+                    append("Content-Type: $headCt\r\n")
+                    appendCorsHeaders()
+                    append("Accept-Ranges: $acceptRanges\r\n")
+                    if (isErrorStatus) {
+                        append("Content-Length: 0\r\n")
+                    } else if (contentLength >= 0L) {
+                        append("Content-Length: $contentLength\r\n")
+                    }
+                    if (!isErrorStatus && !contentRange.isNullOrBlank()) {
+                        append("Content-Range: $contentRange\r\n")
+                    }
+                    append("Connection: ").append(if (useKeepAlive) "keep-alive" else "close").append("\r\n\r\n")
+                }
+                writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
+                return useKeepAlive
+            }
+
+            val shouldCheckHls = isHlsUrl(finalUrl) ||
+                rawContentType.contains("mpegurl", ignoreCase = true) ||
+                rawContentType.startsWith("text/", ignoreCase = true) ||
+                (contentLength in 1L..MAX_HLS_MANIFEST_BYTES.toLong())
+
+            val pushback = PushbackInputStream(conn.inputStream, 32)
+            var isManifest = false
+            if (shouldCheckHls) {
+                val peekBuf = ByteArray(32)
+                val peekLen = pushback.read(peekBuf)
+                if (peekLen > 0) {
+                    val peekStr = String(peekBuf, 0, peekLen, StandardCharsets.UTF_8)
+                        .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                    if (peekStr.startsWith("#EXTM3U")) {
+                        isManifest = true
+                    }
+                    pushback.unread(peekBuf, 0, peekLen)
+                }
+            }
+
+            if (isManifest) {
+                val manifestBytes = readUpTo(pushback, MAX_HLS_MANIFEST_BYTES)
+                val manifestText = String(manifestBytes, StandardCharsets.UTF_8)
+                val rewritten = rewriteHlsManifest(manifestText, finalUrl)
+                val outBytes = rewritten.toByteArray(StandardCharsets.UTF_8)
+                val headerStr = buildString {
+                    append("HTTP/1.1 200 OK\r\n")
+                    append("Content-Type: application/vnd.apple.mpegurl\r\n")
+                    appendCorsHeaders()
+                    append("Accept-Ranges: none\r\n")
+                    append("Content-Length: ${outBytes.size}\r\n")
+                    append("Connection: ").append(if (keepAlive) "keep-alive" else "close").append("\r\n\r\n")
+                }
+                writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
+                writeAll(client, outBytes)
+                totalBytesTransferred.addAndGet(outBytes.size.toLong())
+                return keepAlive
+            }
 
             val useKeepAlive = keepAlive && contentLength >= 0L
             val headerStr = buildString {
                 val reason = if (status == 206) "Partial Content" else conn.responseMessage ?: "OK"
                 append("HTTP/1.1 $status $reason\r\n")
-                append("Content-Type: $contentType\r\n")
+                append("Content-Type: $rawContentType\r\n")
                 appendCorsHeaders()
                 append("Accept-Ranges: $acceptRanges\r\n")
                 if (contentLength >= 0L) {
@@ -505,16 +824,72 @@ class ZeroCopyCastServer(private val context: Context) {
             }
             writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
 
-            if (req.method != "HEAD" && status in 200..299) {
-                val stream = conn.inputStream
-                stream.use {
-                    streamWithBuffer(it, client, if (contentLength >= 0L) contentLength else Long.MAX_VALUE)
-                }
+            pushback.use {
+                streamWithBuffer(it, client, if (contentLength >= 0L) contentLength else Long.MAX_VALUE)
             }
             return useKeepAlive
         } finally {
             conn?.disconnect()
         }
+    }
+
+    private fun readUpTo(input: InputStream, maxBytes: Int): ByteArray {
+        val baos = ByteArrayOutputStream(8192)
+        val buf = ByteArray(8192)
+        var total = 0
+        while (total < maxBytes) {
+            val n = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+            if (n <= 0) break
+            baos.write(buf, 0, n)
+            total += n
+        }
+        return baos.toByteArray()
+    }
+
+    private fun rewriteHlsManifest(manifest: String, baseUrl: String): String {
+        val ip = getLocalIpv4Address() ?: "127.0.0.1"
+        val port = boundPort
+        val proxyPrefix = "http://$ip:$port$HLS_PROXY_PATH?u="
+        val base = runCatching { URL(baseUrl) }.getOrNull()
+
+        fun toProxyUrl(rawRef: String): String {
+            val trimmed = rawRef.trim()
+            if (trimmed.isEmpty()) return rawRef
+            val abs = if (base != null) {
+                runCatching { URL(base, trimmed).toString() }.getOrElse { trimmed }
+            } else {
+                trimmed
+            }
+            return proxyPrefix + URLEncoder.encode(abs, StandardCharsets.UTF_8.name())
+        }
+
+        return manifest.lines().joinToString("\n") { line ->
+            val trimmed = line.trim()
+            when {
+                trimmed.isEmpty() -> line
+                trimmed.startsWith("#") -> {
+                    if (line.contains("URI=\"")) {
+                        URI_ATTR_REGEX.replace(line) { m ->
+                            "URI=\"${toProxyUrl(m.groupValues[1])}\""
+                        }
+                    } else {
+                        line
+                    }
+                }
+                else -> toProxyUrl(trimmed)
+            }
+        }
+    }
+
+    private fun parseQueryParam(query: String, key: String): String? {
+        if (query.isBlank()) return null
+        for (pair in query.split('&')) {
+            val idx = pair.indexOf('=')
+            if (idx > 0 && pair.substring(0, idx) == key) {
+                return pair.substring(idx + 1)
+            }
+        }
+        return null
     }
 
     private fun openRemoteConnection(
@@ -528,8 +903,8 @@ class ZeroCopyCastServer(private val context: Context) {
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = if (method == "HEAD") "HEAD" else "GET"
             instanceFollowRedirects = false
-            connectTimeout = 15_000
-            readTimeout = 30_000
+            connectTimeout = PROXY_CONNECT_TIMEOUT_MS
+            readTimeout = PROXY_READ_TIMEOUT_MS
             for ((k, v) in customHeaders) {
                 setRequestProperty(k, v)
             }
@@ -609,6 +984,7 @@ class ZeroCopyCastServer(private val context: Context) {
             if (transferred > 0L) {
                 pos += transferred
                 remaining -= transferred
+                totalBytesTransferred.addAndGet(transferred)
             } else {
                 // Geçici backpressure durumunda kısa bekleme
                 Thread.sleep(1)
@@ -625,6 +1001,7 @@ class ZeroCopyCastServer(private val context: Context) {
             val read = input.read(rawBuf, 0, toRead)
             if (read <= 0) break
             writeAll(dest, rawBuf, 0, read)
+            totalBytesTransferred.addAndGet(read.toLong())
             if (remaining != Long.MAX_VALUE) {
                 remaining -= read
             }
@@ -702,21 +1079,33 @@ class ZeroCopyCastServer(private val context: Context) {
         return -1L
     }
 
+    private fun isHlsUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.US)
+        val pathOnly = lower.substringBefore('?').substringBefore('#')
+        return pathOnly.contains(".m3u8") ||
+            lower.contains("/hls/") ||
+            lower.contains("master.txt") ||
+            lower.contains("playlist.txt") ||
+            lower.contains("index.txt") ||
+            lower.contains("chunklist")
+    }
+
     private fun guessMimeType(uri: Uri, context: Context): String {
         if (uri.scheme == "content") {
             context.contentResolver.getType(uri)?.let { if (it.isNotBlank()) return it }
         }
-        val lower = uri.toString().lowercase()
+        val raw = uri.toString()
+        if (isHlsUrl(raw)) return "application/x-mpegURL"
+        val pathOnly = raw.lowercase(Locale.US).substringBefore('?').substringBefore('#')
         return when {
-            lower.contains(".mkv") -> "video/x-matroska"
-            lower.contains(".webm") -> "video/webm"
-            lower.contains(".ts") -> "video/mp2t"
-            lower.contains(".m3u8") -> "application/x-mpegURL"
-            lower.contains(".mov") -> "video/quicktime"
-            lower.contains(".avi") -> "video/x-msvideo"
-            lower.contains(".mp3") -> "audio/mpeg"
-            lower.contains(".aac") -> "audio/aac"
-            lower.contains(".flac") -> "audio/flac"
+            pathOnly.contains(".mkv") -> "video/x-matroska"
+            pathOnly.contains(".webm") -> "video/webm"
+            pathOnly.endsWith(".ts") -> "video/mp2t"
+            pathOnly.contains(".mov") -> "video/quicktime"
+            pathOnly.contains(".avi") -> "video/x-msvideo"
+            pathOnly.contains(".mp3") -> "audio/mpeg"
+            pathOnly.contains(".aac") -> "audio/aac"
+            pathOnly.contains(".flac") -> "audio/flac"
             else -> "video/mp4"
         }
     }
