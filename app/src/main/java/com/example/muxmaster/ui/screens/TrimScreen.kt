@@ -7579,6 +7579,7 @@ private fun SingleOrFocusedPlayerContent(
     onBackOrUnfocus: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showRing by remember { mutableStateOf(false) }
     var showFiltersPanel by remember { mutableStateOf(false) }
     val castManager = remember(context) { UnifiedCastManager(context.applicationContext) }
