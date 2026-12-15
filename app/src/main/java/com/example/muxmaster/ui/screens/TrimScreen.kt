@@ -1963,31 +1963,25 @@ internal object TrackDownloadManager {
                 return@launch
             }
             cancelledIds.remove(id)
-            result.fold(
-                onSuccess = { saved ->
+            result.onSuccess { savedLoc ->
+                withContext(Dispatchers.Main) {
                     updateItem(id) {
-                        it.copy(
-                            progress = 1f,
-                            speedBytesPerSec = 0L,
-                            etaSeconds = 0L,
-                            isFinished = true,
-                            isSuccess = true,
-                            savedPath = saved
-                        )
+                        it.copy(progressPct = 100f, isFinished = true, savedLocation = savedLoc)
                     }
-                },
-                onFailure = { err ->
+                    Toast.makeText(appCtx, "Kaydedildi: $savedLoc", Toast.LENGTH_LONG).show()
+                }
+                delay(7_000L)
+                withContext(Dispatchers.Main) {
+                    downloads.removeAll { it.id == id && it.isFinished }
+                }
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Video indirilemedi"
+                withContext(Dispatchers.Main) {
                     updateItem(id) {
-                        it.copy(
-                            speedBytesPerSec = 0L,
-                            etaSeconds = null,
-                            isFinished = true,
-                            isSuccess = false,
-                            errorMsg = err.localizedMessage ?: "Video indirilemedi"
-                        )
+                        it.copy(isFinished = true, errorText = msg)
                     }
                 }
-            )
+            }
         }
         jobs[id] = job
     }
@@ -2024,14 +2018,13 @@ internal object TrackDownloadManager {
             }
         }
         val exp = cc.totalExpected.get()
-        val frac = if (exp > 0L) (totalDone.toFloat() / exp.toFloat()).coerceIn(0f, 0.99f) else 0f
+        val pct = if (exp > 0L) ((totalDone * 100f) / exp.toFloat()).coerceIn(0f, 99.9f) else null
         val eta = if (exp > totalDone && speed > 1024L) (exp - totalDone) / speed else null
         updateItem(id) {
             it.copy(
-                progress = frac,
+                progressPct = pct,
                 downloadedBytes = totalDone,
                 networkBytes = totalDone,
-                totalBytes = exp,
                 speedBytesPerSec = speed,
                 etaSeconds = eta
             )
