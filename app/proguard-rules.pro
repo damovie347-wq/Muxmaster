@@ -27,3 +27,23 @@
 -keep class com.example.muxmaster.cast.MuxCastOptionsProvider { *; }
 -keep class com.google.android.gms.cast.** { *; }
 -dontwarn com.google.android.gms.cast.**
+
+# Google Cast SDK + MediaRouter + Media3 Cast R8 rules
+-keep class com.example.muxmaster.cast.** { *; }
+-keep class com.google.android.gms.cast.** { *; }
+-keep class androidx.mediarouter.** { *; }
+-dontwarn com.google.android.gms.**
+-dontwarn androidx.mediarouter.**
+-dontwarn android.support.v4.**
+-dontwarn android.support.v7.**
+-dontwarn javax.annotation.**
+-dontwarn javax.inject.**
+-dontwarn javax.naming.**
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn org.jetbrains.annotations.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-dontwarn org.slf4j.**
+-dontwarn java.lang.management.**
+-dontwarn android.os.SystemProperties
