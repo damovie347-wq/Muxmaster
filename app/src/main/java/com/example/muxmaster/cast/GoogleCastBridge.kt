@@ -1,0 +1,316 @@
+package com.example.muxmaster.cast
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import androidx.mediarouter.media.MediaRouteSelector
+import androidx.mediarouter.media.MediaRouter
+import com.google.android.gms.cast.CastMediaControlIntent
+import com.google.android.gms.cast.MediaInfo
+import com.google.android.gms.cast.MediaLoadRequestData
+import com.google.android.gms.cast.MediaMetadata
+import com.google.android.gms.cast.MediaSeekOptions
+import com.google.android.gms.cast.MediaTrack
+import com.google.android.gms.cast.framework.CastContext
+import com.google.android.gms.cast.framework.CastOptions
+import com.google.android.gms.cast.framework.CastSession
+import com.google.android.gms.cast.framework.OptionsProvider
+import com.google.android.gms.cast.framework.SessionManagerListener
+import com.google.android.gms.cast.framework.SessionProvider
+import com.google.android.gms.cast.framework.media.RemoteMediaClient
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * `AndroidManifest.xml` içindeki `com.google.android.gms.cast.framework.OPTIONS_PROVIDER_CLASS_NAME`
+ * meta-datası tarafından kullanılan CastOptions sağlayıcısı.
+ */
+class MuxCastOptionsProvider : OptionsProvider {
+    override fun getCastOptions(context: Context): CastOptions {
+        return CastOptions.Builder()
+            .setReceiverApplicationId(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID)
+            .build()
+    }
+
+    override fun getAdditionalSessionProviders(context: Context): List<SessionProvider>? = null
+}
+
+/**
+ * Google Cast (`CastContext` + `MediaRouter` + `RemoteMediaClient`) köprüsü.
+ * Cihaz keşfi, `MediaMetadata` / `MediaTrack` (`.vtt` altyazı) yükleme ve
+ * uzaktan Play/Pause/Seek/Stop/Volume kontrolünü yönetir.
+ */
+class GoogleCastBridge(private val context: Context) {
+
+    interface PlaybackCallbacks {
+        fun onSessionEnded()
+        fun onStatusUpdated(isPlaying: Boolean, isBuffering: Boolean, positionMs: Long, durationMs: Long)
+        fun onError(message: String)
+    }
+
+    private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var castContext: CastContext? = null
+    private var mediaRouter: MediaRouter? = null
+    private var selector: MediaRouteSelector? = null
+    private var routeCallback: MediaRouter.Callback? = null
+
+    private var pendingSessionDeferred: CompletableDeferred<CastSession?>? = null
+    private var callbacks: PlaybackCallbacks? = null
+
+    private val _devices = MutableStateFlow<List<CastDevice>>(emptyList())
+    val devices: StateFlow<List<CastDevice>> = _devices.asStateFlow()
+
+    private val remoteMediaCallback = object : RemoteMediaClient.Callback() {
+        override fun onStatusUpdated() {
+            val client = currentRemoteMediaClient() ?: return
+            callbacks?.onStatusUpdated(
+                isPlaying = client.isPlaying,
+                isBuffering = client.isBuffering,
+                positionMs = client.approximateStreamPosition.coerceAtLeast(0L),
+                durationMs = client.streamDuration.coerceAtLeast(0L)
+            )
+        }
+    }
+
+    private val sessionListener = object : SessionManagerListener<CastSession> {
+        override fun onSessionStarting(session: CastSession) {}
+
+        override fun onSessionStarted(session: CastSession, sessionId: String) {
+            session.remoteMediaClient?.registerCallback(remoteMediaCallback)
+            pendingSessionDeferred?.complete(session)
+            pendingSessionDeferred = null
+        }
+
+        override fun onSessionStartFailed(session: CastSession, error: Int) {
+            pendingSessionDeferred?.complete(null)
+            pendingSessionDeferred = null
+            callbacks?.onError("Google Cast oturumu başlatılamadı (kod: $error)")
+        }
+
+        override fun onSessionEnding(session: CastSession) {}
+
+        override fun onSessionEnded(session: CastSession, error: Int) {
+            session.remoteMediaClient?.unregisterCallback(remoteMediaCallback)
+            callbacks?.onSessionEnded()
+        }
+
+        override fun onSessionResuming(session: CastSession, sessionId: String) {}
+
+        override fun onSessionResumed(session: CastSession, wasSuspended: Boolean) {
+            session.remoteMediaClient?.registerCallback(remoteMediaCallback)
+        }
+
+        override fun onSessionResumeFailed(session: CastSession, error: Int) {}
+        override fun onSessionSuspended(session: CastSession, reason: Int) {}
+    }
+
+    fun setPlaybackCallbacks(cb: PlaybackCallbacks?) {
+        callbacks = cb
+    }
+
+    suspend fun startDiscovery() = withContext(Dispatchers.Main.immediate) {
+        ensureInitialized()
+        val router = mediaRouter ?: return@withContext
+        val sel = selector ?: return@withContext
+
+        routeCallback?.let { router.removeCallback(it) }
+        val cb = object : MediaRouter.Callback() {
+            override fun onRouteAdded(router: MediaRouter, route: MediaRouter.RouteInfo) {
+                refreshRoutes(router)
+            }
+
+            override fun onRouteRemoved(router: MediaRouter, route: MediaRouter.RouteInfo) {
+                refreshRoutes(router)
+            }
+
+            override fun onRouteChanged(router: MediaRouter, route: MediaRouter.RouteInfo) {
+                refreshRoutes(router)
+            }
+        }
+        routeCallback = cb
+        router.addCallback(
+            sel,
+            cb,
+            MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY or MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN
+        )
+        refreshRoutes(router)
+    }
+
+    fun stopDiscovery() {
+        mainHandler.post {
+            val router = mediaRouter ?: return@post
+            routeCallback?.let { router.removeCallback(it) }
+            routeCallback = null
+        }
+    }
+
+    suspend fun castMedia(
+        device: CastDevice,
+        streamUrl: String,
+        title: String,
+        mimeType: String,
+        subtitleUrl: String?,
+        subtitleLanguage: String,
+        subtitleLabel: String,
+        startPositionMs: Long
+    ): Result<Unit> = withContext(Dispatchers.Main.immediate) {
+        ensureInitialized()
+        val ctx = castContext
+            ?: return@withContext Result.failure(IllegalStateException("Google Cast bu cihazda kullanılamıyor"))
+        val router = mediaRouter
+            ?: return@withContext Result.failure(IllegalStateException("MediaRouter başlatılamadı"))
+
+        val route = router.routes.firstOrNull { it.id == device.castRouteId || it.id == device.id }
+            ?: return@withContext Result.failure(IllegalStateException("Cast cihazı artık ağda görünmüyor"))
+
+        val session: CastSession? = if (route.isSelected && ctx.sessionManager.currentCastSession?.isConnected == true) {
+            ctx.sessionManager.currentCastSession
+        } else {
+            val deferred = CompletableDeferred<CastSession?>()
+            pendingSessionDeferred = deferred
+            router.selectRoute(route)
+            withTimeoutOrNull(15_000L) { deferred.await() }
+        }
+
+        if (session == null || !session.isConnected) {
+            pendingSessionDeferred = null
+            return@withContext Result.failure(IllegalStateException("Google Cast cihazına bağlanılamadı"))
+        }
+
+        val remoteClient = session.remoteMediaClient
+            ?: return@withContext Result.failure(IllegalStateException("RemoteMediaClient hazır değil"))
+
+        val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
+            putString(MediaMetadata.KEY_TITLE, title)
+        }
+
+        val tracks = if (!subtitleUrl.isNullOrBlank()) {
+            val vttTrack = MediaTrack.Builder(1L, MediaTrack.TYPE_TEXT)
+                .setSubtype(MediaTrack.SUBTITLE_TYPE_SUBTITLES)
+                .setContentId(subtitleUrl)
+                .setContentType("text/vtt")
+                .setLanguage(subtitleLanguage)
+                .setName(subtitleLabel)
+                .build()
+            listOf(vttTrack)
+        } else {
+            emptyList()
+        }
+
+        val mediaInfoBuilder = MediaInfo.Builder(streamUrl)
+            .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
+            .setContentType(mimeType)
+            .setMetadata(metadata)
+
+        if (tracks.isNotEmpty()) {
+            mediaInfoBuilder.setMediaTracks(tracks)
+        }
+
+        val loadBuilder = MediaLoadRequestData.Builder()
+            .setMediaInfo(mediaInfoBuilder.build())
+            .setAutoplay(true)
+            .setCurrentTime(startPositionMs.coerceAtLeast(0L))
+
+        if (tracks.isNotEmpty()) {
+            loadBuilder.setActiveTrackIds(longArrayOf(1L))
+        }
+
+        remoteClient.load(loadBuilder.build())
+        Result.success(Unit)
+    }
+
+    fun play() {
+        mainHandler.post { currentRemoteMediaClient()?.play() }
+    }
+
+    fun pause() {
+        mainHandler.post { currentRemoteMediaClient()?.pause() }
+    }
+
+    fun seekTo(positionMs: Long) {
+        mainHandler.post {
+            val options = MediaSeekOptions.Builder()
+                .setPosition(positionMs.coerceAtLeast(0L))
+                .build()
+            currentRemoteMediaClient()?.seek(options)
+        }
+    }
+
+    fun setVolume(volume0to1: Float) {
+        mainHandler.post {
+            val session = castContext?.sessionManager?.currentCastSession ?: return@post
+            runCatching { session.volume = volume0to1.toDouble().coerceIn(0.0, 1.0) }
+        }
+    }
+
+    fun stop() {
+        mainHandler.post {
+            runCatching { currentRemoteMediaClient()?.stop() }
+            runCatching { castContext?.sessionManager?.endCurrentSession(true) }
+            runCatching { mediaRouter?.unselect(MediaRouter.UNSELECT_REASON_STOPPED) }
+        }
+    }
+
+    fun getPositionAndDuration(): Pair<Long, Long>? {
+        val client = currentRemoteMediaClient() ?: return null
+        return client.approximateStreamPosition.coerceAtLeast(0L) to
+            client.streamDuration.coerceAtLeast(0L)
+    }
+
+    fun isPlaying(): Boolean = currentRemoteMediaClient()?.isPlaying == true
+
+    fun release() {
+        stopDiscovery()
+        mainHandler.post {
+            runCatching {
+                castContext?.sessionManager?.removeSessionManagerListener(
+                    sessionListener,
+                    CastSession::class.java
+                )
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun ensureInitialized() {
+        if (castContext == null) {
+            castContext = runCatching { CastContext.getSharedInstance(appContext) }.getOrNull()
+            castContext?.sessionManager?.addSessionManagerListener(
+                sessionListener,
+                CastSession::class.java
+            )
+            selector = castContext?.mergedSelector
+        }
+        if (mediaRouter == null) {
+            mediaRouter = runCatching { MediaRouter.getInstance(appContext) }.getOrNull()
+        }
+    }
+
+    private fun refreshRoutes(router: MediaRouter) {
+        val sel = selector ?: return
+        val list = router.routes
+            .filter { !it.isDefault && it.matchesSelector(sel) }
+            .map { route ->
+                CastDevice(
+                    id = route.id,
+                    name = route.name.orEmpty().ifBlank { "Chromecast" },
+                    protocol = CastProtocol.GOOGLE_CAST,
+                    address = route.id,
+                    modelName = route.description,
+                    castRouteId = route.id
+                )
+            }
+        _devices.value = list
+    }
+
+    private fun currentRemoteMediaClient(): RemoteMediaClient? {
+        return castContext?.sessionManager?.currentCastSession?.remoteMediaClient
+    }
+}

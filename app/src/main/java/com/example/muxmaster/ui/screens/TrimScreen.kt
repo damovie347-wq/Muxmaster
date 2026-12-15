@@ -183,6 +183,14 @@ import com.example.muxmaster.data.YouTubeAudioPreference
 import com.example.muxmaster.data.YouTubeHdrPreference
 import com.example.muxmaster.data.YouTubeQuality
 import com.example.muxmaster.data.YouTubeChunkedDataSource
+import androidx.compose.material.icons.filled.Cast
+import androidx.compose.material.icons.filled.CastConnected
+import com.example.muxmaster.cast.ActiveCastControlBar
+import com.example.muxmaster.cast.CastConnectionState
+import com.example.muxmaster.cast.CastDevicePickerDialog
+import com.example.muxmaster.cast.CastMediaRequest
+import com.example.muxmaster.cast.UnifiedCastManager
+import com.example.muxmaster.data.NetworkThroughputMeter
 import com.example.muxmaster.data.YouTubeResolver
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
@@ -1876,83 +1884,121 @@ internal object TrackDownloadManager {
                     .take(48)
                 val safeQual = shortInfo.replace(invalidChars, "_").replace(" ", "_").take(28)
 
-                val (audioUrl, _, audioCodecName) = quality.resolveAudio(
-                    audioPref,
-                    YouTubeResolver.isOpusSupported()
-                )
-                val isOpus = audioCodecName.contains("opus", ignoreCase = true) ||
-                    (audioUrl != null && audioUrl.contains("mime=audio%2Fwebm", ignoreCase = true))
-                val outExt = when {
-                    quality.isMuxed -> "mp4"
-                    isOpus -> "mkv"
-                    else -> "mp4"
-                }
-                val outMime = if (outExt == "mkv") "video/x-matroska" else "video/mp4"
-                val fileName = "${rawBase}_${safeQual}.$outExt"
+                val opusSupported = YouTubeResolver.isOpusSupported()
+                val candidates = quality.downloadCandidatePairs(audioPref, opusSupported)
 
                 val tempDir = File(appCtx.cacheDir, "track_export").apply { mkdirs() }
-                val tempOut = File(tempDir, "export_${id}.$outExt")
-                val rawVideo = File(tempDir, "rawv_${id}.bin")
-                val rawAudio = File(tempDir, "rawa_${id}.bin")
+                var finalFileName = "${rawBase}_${safeQual}.mp4"
+                var finalMime = "video/mp4"
+                var rawVideo: File? = null
+                var rawAudio: File? = null
+                var tempOut: File? = null
 
                 try {
-                    if (quality.isHls) {
-                        val args = arrayOf(
-                            "-nostdin", "-y", "-threads", "1",
-                            "-i", quality.videoUrl,
-                            "-c:v", "copy", "-c:a", "copy",
-                            tempOut.absolutePath
-                        )
-                        runFfmpegAsync(id, args, 0L, startedAt, cancelFlag, null)
-                    } else if (quality.isMuxed || audioUrl.isNullOrBlank()) {
-                        downloadDirectHttpParallel(
-                            id = id,
-                            urlStr = quality.videoUrl,
-                            outFile = tempOut,
-                            startedAt = startedAt,
-                            cancelFlag = cancelFlag
-                        )
-                    } else {
-                        coroutineScope {
-                            val vJob = async(Dispatchers.IO) {
-                                downloadDirectHttpRaw(quality.videoUrl, rawVideo, cancelFlag) { delta, sourceExpected ->
-                                    reportCombinedBytes(id, startedAt, delta, sourceExpected)
-                                }
-                            }
-                            val aJob = async(Dispatchers.IO) {
-                                downloadDirectHttpRaw(audioUrl, rawAudio, cancelFlag) { delta, sourceExpected ->
-                                    reportCombinedBytes(id, startedAt, delta, sourceExpected)
-                                }
-                            }
-                            vJob.await()
-                            aJob.await()
-                        }
-                        if (cancelFlag.get()) error("İptal edildi")
-                        if (!rawVideo.exists() || rawVideo.length() == 0L) error("Video akışı indirilemedi")
-                        if (!rawAudio.exists() || rawAudio.length() == 0L) error("Ses akışı indirilemedi")
+                    var lastError: Throwable? = null
+                    var succeeded = false
 
-                        val muxArgs = arrayOf(
-                            "-nostdin", "-y",
-                            "-i", rawVideo.absolutePath,
-                            "-i", rawAudio.absolutePath,
-                            "-map", "0:v:0", "-map", "1:a:0",
-                            "-c:v", "copy", "-c:a", "copy",
-                            tempOut.absolutePath
-                        )
-                        val rc = FFmpegKit.executeWithArguments(muxArgs)
-                        if (!ReturnCode.isSuccess(rc.returnCode) || !tempOut.exists() || tempOut.length() == 0L) {
-                            error("Birleştirme hatası: ${rc.returnCode}")
+                    for (pair in candidates) {
+                        if (cancelFlag.get()) error("İptal edildi")
+                        combinedCounters.remove(id)
+                        runCatching { rawVideo?.delete() }
+                        runCatching { rawAudio?.delete() }
+                        runCatching { tempOut?.delete() }
+
+                        val audioUrl = pair.audioUrl
+                        val isOpus = (audioPref == YouTubeAudioPreference.OPUS && opusSupported) ||
+                            (audioUrl != null && audioUrl.contains("mime=audio%2Fwebm", ignoreCase = true))
+                        val outExt = when {
+                            pair.isMuxed -> "mp4"
+                            isOpus -> "mkv"
+                            else -> "mp4"
+                        }
+                        finalMime = if (outExt == "mkv") "video/x-matroska" else "video/mp4"
+                        finalFileName = "${rawBase}_${safeQual}.$outExt"
+
+                        val vExt = YouTubeResolver.containerExtensionForUrl(pair.videoUrl, "mp4")
+                        val aExt = YouTubeResolver.containerExtensionForUrl(audioUrl, if (isOpus) "webm" else "m4a")
+                        val curRawVideo = File(tempDir, "rawv_${id}.$vExt").also { rawVideo = it }
+                        val curRawAudio = File(tempDir, "rawa_${id}.$aExt").also { rawAudio = it }
+                        val curOut = File(tempDir, "export_${id}.$outExt").also { tempOut = it }
+
+                        val attemptRes = runCatching {
+                            if (pair.isHls) {
+                                val args = arrayOf(
+                                    "-nostdin", "-y", "-threads", "1",
+                                    "-i", pair.videoUrl,
+                                    "-c:v", "copy", "-c:a", "copy",
+                                    curOut.absolutePath
+                                )
+                                runFfmpegAsync(id, args, 0L, startedAt, cancelFlag, null)
+                            } else if (pair.isMuxed || audioUrl.isNullOrBlank()) {
+                                downloadDirectHttpParallel(
+                                    id = id,
+                                    urlStr = pair.videoUrl,
+                                    outFile = curOut,
+                                    startedAt = startedAt,
+                                    cancelFlag = cancelFlag
+                                )
+                            } else {
+                                coroutineScope {
+                                    val vJob = async(Dispatchers.IO) {
+                                        downloadDirectHttpRaw(pair.videoUrl, curRawVideo, cancelFlag) { delta, sourceExpected ->
+                                            reportCombinedBytes(id, startedAt, delta, sourceExpected)
+                                        }
+                                    }
+                                    val aJob = async(Dispatchers.IO) {
+                                        downloadDirectHttpRaw(audioUrl, curRawAudio, cancelFlag) { delta, sourceExpected ->
+                                            reportCombinedBytes(id, startedAt, delta, sourceExpected)
+                                        }
+                                    }
+                                    vJob.await()
+                                    aJob.await()
+                                }
+                                if (cancelFlag.get()) error("İptal edildi")
+                                if (!curRawVideo.exists() || curRawVideo.length() == 0L) error("Video akışı indirilemedi")
+                                if (!curRawAudio.exists() || curRawAudio.length() == 0L) error("Ses akışı indirilemedi")
+
+                                val muxArgs = buildList {
+                                    addAll(listOf(
+                                        "-nostdin", "-y",
+                                        "-i", curRawVideo.absolutePath,
+                                        "-i", curRawAudio.absolutePath,
+                                        "-map", "0:v:0", "-map", "1:a:0",
+                                        "-c:v", "copy", "-c:a", "copy"
+                                    ))
+                                    if (outExt == "mp4") addAll(listOf("-movflags", "+faststart"))
+                                    add(curOut.absolutePath)
+                                }.toTypedArray()
+                                val rc = FFmpegKit.executeWithArguments(muxArgs)
+                                if (!ReturnCode.isSuccess(rc.returnCode) || !curOut.exists() || curOut.length() == 0L) {
+                                    val detail = rc.allLogsAsString?.lineSequence()?.lastOrNull { it.isNotBlank() }?.take(120)
+                                    error("Birleştirme hatası (${rc.returnCode})${if (!detail.isNullOrBlank()) ": $detail" else ""}")
+                                }
+                            }
+                            if (cancelFlag.get()) error("İptal edildi")
+                            if (!curOut.exists() || curOut.length() == 0L) error("Video dosyası oluşturulamadı")
+                            curOut
+                        }
+
+                        if (attemptRes.isSuccess) {
+                            val readyFile = attemptRes.getOrThrow()
+                            saveToDownloads(appCtx, readyFile, finalFileName, finalMime)
+                            runCatching { readyFile.delete() }
+                            succeeded = true
+                            break
+                        } else {
+                            runCatching { curOut.delete() }
+                            lastError = attemptRes.exceptionOrNull()
+                            if (cancelFlag.get()) throw lastError ?: error("İptal edildi")
                         }
                     }
 
-                    if (cancelFlag.get()) error("İptal edildi")
-                    if (!tempOut.exists() || tempOut.length() == 0L) error("Video dosyası oluşturulamadı")
-                    saveToDownloads(appCtx, tempOut, fileName, outMime)
-                    "İndirilenler/MuxMaster/$fileName"
+                    if (!succeeded) throw lastError ?: error("Video indirilemedi")
+                    "İndirilenler/MuxMaster/$finalFileName"
                 } finally {
-                    runCatching { rawVideo.delete() }
-                    runCatching { rawAudio.delete() }
-                    runCatching { tempOut.delete() }
+                    runCatching { rawVideo?.delete() }
+                    runCatching { rawAudio?.delete() }
+                    runCatching { tempOut?.delete() }
                 }
             }
 
@@ -2068,6 +2114,7 @@ internal object TrackDownloadManager {
                             val n = inp.read(buf)
                             if (n <= 0) break
                             out.write(buf, 0, n)
+                            if (proxy == null) NetworkThroughputMeter.recordBytes(n.toLong())
                             acc += n
                             val now = System.currentTimeMillis()
                             if (now - lastUi >= 150L) {
@@ -2127,6 +2174,7 @@ internal object TrackDownloadManager {
                             val n = input.read(buf)
                             if (n <= 0) break
                             output.write(buf, 0, n)
+                            if (proxy == null) NetworkThroughputMeter.recordBytes(n.toLong())
                             readTotal += n
                             val now = System.currentTimeMillis()
                             if (now - lastUi >= 250L) {
@@ -2457,12 +2505,28 @@ internal fun TrackMenuButtons(
             val label = resolveDisplayName(ctx, pickedUri)
             val mime = detectSubtitleMimeType(label, ctx, pickedUri)
             syncState.externalSubtitles.add(ExternalTrackItem(uri = pickedUri, label = label, mimeType = mime))
+            val targetId = "ext_sub_${syncState.externalSubtitles.lastIndex}"
             val pos = player.currentPosition.coerceAtLeast(0L)
             val wasPlaying = player.playWhenReady
             player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                 .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 .build()
+            val oneShotSelector = object : Player.Listener {
+                override fun onTracksChanged(tracks: Tracks) {
+                    val extGroup = tracks.groups.firstOrNull { g ->
+                        g.type == C.TRACK_TYPE_TEXT &&
+                            (0 until g.length).any { i -> g.getTrackFormat(i).id == targetId }
+                    } ?: return
+                    val idx = (0 until extGroup.length).first { extGroup.getTrackFormat(it).id == targetId }
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .setOverrideForType(TrackSelectionOverride(extGroup.mediaTrackGroup, idx))
+                        .build()
+                    player.removeListener(this)
+                }
+            }
+            player.addListener(oneShotSelector)
             applyMergedMediaSource(ctx, player, pos, wasPlaying)
             Toast.makeText(ctx, "Harici altyazı eklendi: $label", Toast.LENGTH_SHORT).show()
         }
@@ -2497,11 +2561,10 @@ internal fun TrackMenuButtons(
         IconButton(onClick = {
             if (audioMenu) audioMenu = false
             else if (!recent(audioClosedAt)) audioMenu = true
-        }, modifier = Modifier.size(34.dp)) {
+        }, modifier = Modifier.size(42.dp)) {
             Icon(Icons.Filled.MusicNote, "Ses", tint = tint, modifier = Modifier.size(20.dp))
         }
         DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false; audioClosedAt = System.currentTimeMillis() }, properties = NonFocusPopup) {
-            KeepSystemBarsHidden()
             DropdownMenuItem(
                 text = { Text("Harici ses dosyası ekle") },
                 leadingIcon = { Icon(Icons.Filled.Add, null, modifier = Modifier.size(20.dp)) },
@@ -2671,11 +2734,10 @@ internal fun TrackMenuButtons(
                 onDismissRequest = { sizePanel = false; sizeClosedAt = System.currentTimeMillis() },
                 properties = NonFocusPopup
             ) {
-                KeepSystemBarsHidden()
                 val cur = subtitleSizeState.floatValue
                 Column(
                     modifier = Modifier
-                        .width(300.dp)
+                        .widthIn(min = 330.dp, max = 420.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color(0xFF141418))
                         .padding(horizontal = 14.dp, vertical = 12.dp)
@@ -2711,7 +2773,6 @@ internal fun TrackMenuButtons(
             )
         }
         DropdownMenu(expanded = textMenu, onDismissRequest = { textMenu = false; textClosedAt = System.currentTimeMillis() }, properties = NonFocusPopup) {
-            KeepSystemBarsHidden()
             DropdownMenuItem(
                 text = { Text("Harici altyazı ekle") },
                 leadingIcon = { Icon(Icons.Filled.Add, null, modifier = Modifier.size(20.dp)) },
@@ -2817,7 +2878,7 @@ private fun CompactDelayNumberBox(
     ) {
         Box(
             modifier = Modifier
-                .size(34.dp)
+                .size(46.dp)
                 .clip(CircleShape)
                 .background(Color(0xFF2B313D))
                 .clickable { onDecrement() },
@@ -2854,7 +2915,7 @@ private fun CompactDelayNumberBox(
         }
         Box(
             modifier = Modifier
-                .size(34.dp)
+                .size(46.dp)
                 .clip(CircleShape)
                 .background(Color(0xFF2B313D))
                 .clickable { onIncrement() },
@@ -2880,10 +2941,9 @@ private fun AudioDelayCompactPopup(
         onDismissRequest = onDismiss,
         properties = PopupProperties(focusable = true)
     ) {
-        KeepSystemBarsHidden()
         Column(
             modifier = Modifier
-                .width(305.dp)
+                .widthIn(min = 340.dp, max = 440.dp)
                 .clip(RoundedCornerShape(18.dp))
                 .background(Color(0xFF141821).copy(alpha = 0.94f))
                 .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
@@ -2924,8 +2984,8 @@ private fun AudioDelayCompactPopup(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(18.dp))
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(23.dp))
                         .background(if (heardActive) Color(0xFF7CC4FA) else Color(0xFF282E3A))
                         .clickable {
                             val now = player.currentPosition.coerceAtLeast(0L)
@@ -2950,8 +3010,8 @@ private fun AudioDelayCompactPopup(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(18.dp))
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(23.dp))
                         .background(if (spottedActive) Color(0xFF7CC4FA) else Color(0xFF282E3A))
                         .clickable {
                             val now = player.currentPosition.coerceAtLeast(0L)
@@ -2983,8 +3043,8 @@ private fun AudioDelayCompactPopup(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(18.dp))
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(23.dp))
                         .background(Color(0xFF282E3A))
                         .clickable {
                             syncState.saveAudioDefault(ctx)
@@ -2996,7 +3056,7 @@ private fun AudioDelayCompactPopup(
                 }
                 Box(
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(46.dp)
                         .clip(CircleShape)
                         .background(Color(0xFF282E3A))
                         .clickable {
@@ -3028,10 +3088,9 @@ private fun SubtitleDelayCompactPopup(
         onDismissRequest = onDismiss,
         properties = PopupProperties(focusable = true)
     ) {
-        KeepSystemBarsHidden()
         Column(
             modifier = Modifier
-                .width(305.dp)
+                .widthIn(min = 340.dp, max = 440.dp)
                 .clip(RoundedCornerShape(18.dp))
                 .background(Color(0xFF141821).copy(alpha = 0.94f))
                 .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
@@ -3085,8 +3144,8 @@ private fun SubtitleDelayCompactPopup(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(18.dp))
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(23.dp))
                         .background(if (voiceActive) Color(0xFF7CC4FA) else Color(0xFF282E3A))
                         .clickable {
                             val now = player.currentPosition.coerceAtLeast(0L)
@@ -3111,8 +3170,8 @@ private fun SubtitleDelayCompactPopup(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(18.dp))
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(23.dp))
                         .background(if (textActive) Color(0xFF7CC4FA) else Color(0xFF282E3A))
                         .clickable {
                             val now = player.currentPosition.coerceAtLeast(0L)
@@ -3144,8 +3203,8 @@ private fun SubtitleDelayCompactPopup(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(18.dp))
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(23.dp))
                         .background(Color(0xFF282E3A))
                         .clickable {
                             syncState.saveSubtitleDefault(ctx)
@@ -3157,7 +3216,7 @@ private fun SubtitleDelayCompactPopup(
                 }
                 Box(
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(46.dp)
                         .clip(CircleShape)
                         .background(Color(0xFF282E3A))
                         .clickable {
@@ -3616,7 +3675,10 @@ private fun TrimPlayer(
         // çözülen kodeklerde önceki anahtar kareden hedefe kadar tüm kareleri çözer ve
         // açılış saniyelerce sürer. Hazır olunca (onPlaybackStateChanged) EXACT'e dönülür.
         player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-        player.setMediaItem(MediaItem.fromUri(playable))
+        setPlayerSourceWithExternal(context, player, 0L) {
+            DefaultMediaSourceFactory(DriveStreamResolver.buildDataSourceFactory(context), DefaultExtractorsFactory())
+                .createMediaSource(MediaItem.fromUri(playable))
+        }
         player.prepare()
         if (startState.value > 0L) player.seekTo(startState.value)
         player.playWhenReady = false
@@ -4495,9 +4557,22 @@ private class OffsetTextRenderer(
     private val delegate: Renderer,
     private val sync: PlayerSyncState
 ) : Renderer by delegate {
+    private var anchorPosUs: Long = C.TIME_UNSET
+
+    override fun onPositionReset(positionUs: Long, joining: Boolean) {
+        anchorPosUs = positionUs
+        delegate.onPositionReset(positionUs, joining)
+    }
+
     override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
-        val base = positionUs + sync.audioDelayMs * 1000L - sync.subtitleDelayMs * 1000L
-        val shifted = (base.toDouble() * sync.subtitleSpeed.toDouble()).toLong().coerceAtLeast(0L)
+        if (anchorPosUs == C.TIME_UNSET) anchorPosUs = positionUs
+        val delayDeltaUs = (sync.audioDelayMs - sync.subtitleDelayMs) * 1000L
+        val shifted = if (sync.subtitleSpeed == 1f) {
+            (positionUs + delayDeltaUs).coerceAtLeast(0L)
+        } else {
+            val rel = (positionUs - anchorPosUs).toDouble() * sync.subtitleSpeed.toDouble()
+            (anchorPosUs + rel.toLong() + delayDeltaUs).coerceAtLeast(0L)
+        }
         delegate.render(shifted, elapsedRealtimeUs)
     }
 }
@@ -4533,6 +4608,27 @@ internal fun detectSubtitleMimeType(name: String, ctx: Context, uri: Uri): Strin
     }
 }
 
+internal fun buildSubtitleMediaSource(
+    ctx: Context,
+    ext: ExternalTrackItem,
+    index: Int,
+    durationMs: Long
+): MediaSource {
+    val dataFactory = DriveStreamResolver.buildDataSourceFactory(ctx)
+    val subFactory = SingleSampleMediaSource.Factory(dataFactory)
+        .setTrackId("ext_sub_$index")
+    val subCfg = MediaItem.SubtitleConfiguration.Builder(ext.uri)
+        .setId("ext_sub_$index")
+        .setMimeType(ext.mimeType ?: MimeTypes.APPLICATION_SUBRIP)
+        .setLanguage("und")
+        .setLabel(ext.label)
+        .setSelectionFlags(C.SELECTION_FLAG_DEFAULT or C.SELECTION_FLAG_FORCED)
+        .setRoleFlags(C.ROLE_FLAG_SUBTITLE)
+        .build()
+    val durationUs = if (durationMs > 0L && durationMs != C.TIME_UNSET) durationMs * 1000L else C.TIME_UNSET
+    return subFactory.createMediaSource(subCfg, durationUs)
+}
+
 internal fun applyMergedMediaSource(
     ctx: Context,
     player: ExoPlayer,
@@ -4540,10 +4636,14 @@ internal fun applyMergedMediaSource(
     keepPlaying: Boolean
 ) {
     val state = PlayerSyncRegistry.get(player, ctx)
+    val dataFactory = DriveStreamResolver.buildDataSourceFactory(ctx)
+    val extractorsFactory = DefaultExtractorsFactory()
+        .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
+        .setConstantBitrateSeekingEnabled(true)
+    val mediaFactory = DefaultMediaSourceFactory(dataFactory, extractorsFactory)
     val base = state.baseSourceProvider?.invoke() ?: run {
         val curItem = player.currentMediaItem ?: return
-        DefaultMediaSourceFactory(DefaultDataSource.Factory(ctx), DefaultExtractorsFactory())
-            .createMediaSource(curItem)
+        mediaFactory.createMediaSource(curItem)
     }
     if (state.externalAudios.isEmpty() && state.externalSubtitles.isEmpty()) {
         if (resumePosMs > 0L) player.setMediaSource(base, resumePosMs) else player.setMediaSource(base)
@@ -4551,24 +4651,15 @@ internal fun applyMergedMediaSource(
         player.playWhenReady = keepPlaying
         return
     }
-    val dataFactory = DefaultDataSource.Factory(ctx)
-    val mediaFactory = DefaultMediaSourceFactory(dataFactory, DefaultExtractorsFactory())
-    val subFactory = SingleSampleMediaSource.Factory(dataFactory)
-
+    val durMs = player.duration
     val sources = mutableListOf<MediaSource>(base)
     state.externalAudios.forEach { ext ->
         sources += mediaFactory.createMediaSource(MediaItem.fromUri(ext.uri))
     }
-    state.externalSubtitles.forEach { ext ->
-        val subCfg = MediaItem.SubtitleConfiguration.Builder(ext.uri)
-            .setMimeType(ext.mimeType ?: MimeTypes.APPLICATION_SUBRIP)
-            .setLanguage("harici")
-            .setLabel(ext.label)
-            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-            .build()
-        sources += subFactory.createMediaSource(subCfg, C.TIME_UNSET)
+    state.externalSubtitles.forEachIndexed { idx, ext ->
+        sources += buildSubtitleMediaSource(ctx, ext, idx, durMs)
     }
-    val merged = MergingMediaSource(false, false, *sources.toTypedArray())
+    val merged = MergingMediaSource(true, true, *sources.toTypedArray())
     if (resumePosMs > 0L) player.setMediaSource(merged, resumePosMs) else player.setMediaSource(merged)
     player.prepare()
     player.playWhenReady = keepPlaying
@@ -4587,23 +4678,20 @@ internal fun setPlayerSourceWithExternal(
         if (resumePosMs > 0L) player.setMediaSource(base, resumePosMs) else player.setMediaSource(base)
         return
     }
-    val dataFactory = DefaultDataSource.Factory(ctx)
-    val mediaFactory = DefaultMediaSourceFactory(dataFactory, DefaultExtractorsFactory())
-    val subFactory = SingleSampleMediaSource.Factory(dataFactory)
+    val dataFactory = DriveStreamResolver.buildDataSourceFactory(ctx)
+    val extractorsFactory = DefaultExtractorsFactory()
+        .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
+        .setConstantBitrateSeekingEnabled(true)
+    val mediaFactory = DefaultMediaSourceFactory(dataFactory, extractorsFactory)
+    val durMs = player.duration
     val sources = mutableListOf<MediaSource>(base)
     state.externalAudios.forEach { ext ->
         sources += mediaFactory.createMediaSource(MediaItem.fromUri(ext.uri))
     }
-    state.externalSubtitles.forEach { ext ->
-        val subCfg = MediaItem.SubtitleConfiguration.Builder(ext.uri)
-            .setMimeType(ext.mimeType ?: MimeTypes.APPLICATION_SUBRIP)
-            .setLanguage("harici")
-            .setLabel(ext.label)
-            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-            .build()
-        sources += subFactory.createMediaSource(subCfg, C.TIME_UNSET)
+    state.externalSubtitles.forEachIndexed { idx, ext ->
+        sources += buildSubtitleMediaSource(ctx, ext, idx, durMs)
     }
-    val merged = MergingMediaSource(false, false, *sources.toTypedArray())
+    val merged = MergingMediaSource(true, true, *sources.toTypedArray())
     if (resumePosMs > 0L) player.setMediaSource(merged, resumePosMs) else player.setMediaSource(merged)
 }
 
@@ -6422,7 +6510,7 @@ internal class SlotPlayerHolder(
                 val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext)
                 val httpFactory = DefaultHttpDataSource.Factory()
                     .setUserAgent(YouTubeResolver.USER_AGENT)
-                    .setTransferListener(bandwidthMeter)
+                    .setTransferListener(NetworkThroughputMeter.transferListener(bandwidthMeter))
                     .setAllowCrossProtocolRedirects(true)
                     .setConnectTimeoutMs(10_000)
                     .setReadTimeoutMs(15_000)
@@ -6440,7 +6528,11 @@ internal class SlotPlayerHolder(
             } else {
                 val itemBuilder = MediaItem.Builder().setUri(finalUri)
                 MediaCache.cacheKeyFor(finalUri)?.let { itemBuilder.setCustomCacheKey(it) }
-                player.setMediaItem(itemBuilder.build())
+                val builtItem = itemBuilder.build()
+                setPlayerSourceWithExternal(appContext, player, 0L) {
+                    DefaultMediaSourceFactory(DriveStreamResolver.buildDataSourceFactory(appContext), DefaultExtractorsFactory())
+                        .createMediaSource(builtItem)
+                }
             }
             player.prepare()
             player.playWhenReady = true
@@ -6453,7 +6545,7 @@ internal class SlotPlayerHolder(
     ): DefaultHttpDataSource.Factory {
         val factory = DefaultHttpDataSource.Factory()
             .setUserAgent(YouTubeResolver.userAgentForStreamUrl(streamUrl))
-            .setTransferListener(bandwidthMeter)
+            .setTransferListener(NetworkThroughputMeter.transferListener(bandwidthMeter))
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(10_000)
             .setReadTimeoutMs(15_000)
@@ -7299,6 +7391,19 @@ private fun SingleOrFocusedPlayerContent(
     val context = LocalContext.current
     var showRing by remember { mutableStateOf(false) }
     var showFiltersPanel by remember { mutableStateOf(false) }
+    val castManager = remember(context) { UnifiedCastManager(context.applicationContext) }
+    val castDevices by castManager.devices.collectAsState()
+    val castDiscovering by castManager.isDiscovering.collectAsState()
+    val castPlayback by castManager.playbackState.collectAsState()
+    var castPickerOpen by remember { mutableStateOf(false) }
+    DisposableEffect(castManager) {
+        onDispose { castManager.release() }
+    }
+    LaunchedEffect(castPlayback.connectionState) {
+        if (castPlayback.connectionState == CastConnectionState.CONNECTED) {
+            holder.player.playWhenReady = false
+        }
+    }
 
     // Yerel videolarda sarma sırasında gereksiz yüklenme halkası göstermemek için:
     // Bulut/ağ akışlarında 350ms, yerel dosyalarda yalnızca 1000ms'yi aşarsa gösterilir.
@@ -7351,7 +7456,7 @@ private fun SingleOrFocusedPlayerContent(
                 zoomProvider = { holder.zoom },
                 panXProvider = { holder.panX },
                 panYProvider = { holder.panY },
-                allowSurfaceView = holder.filters.isDefault && !showFiltersPanel,
+                allowSurfaceView = holder.filters.isDefault,
                 filters = holder.filters,
                 onBaseMetrics = { bw, bh, cw, ch ->
                     holder.updateBaseMetrics(bw, bh, cw, ch)
@@ -7824,9 +7929,8 @@ private fun SingleOrFocusedPlayerContent(
 
             if (holder.showStatsForNerds) {
                 LaunchedEffect(holder, holder.showStatsForNerds) {
-                    val meter = DefaultBandwidthMeter.getSingletonInstance(context)
                     while (holder.showStatsForNerds) {
-                        holder.estimatedBandwidthMbps = (meter.bitrateEstimate.coerceAtLeast(0L) / 1_000_000f)
+                        holder.estimatedBandwidthMbps = NetworkThroughputMeter.currentMbps()
                         holder.renderedVideoFrames = holder.player.videoDecoderCounters?.renderedOutputBufferCount ?: holder.renderedVideoFrames
                         delay(500L)
                     }
@@ -7869,13 +7973,16 @@ private fun SingleOrFocusedPlayerContent(
                 }
             }
 
-            if (holder.isYouTube && holder.youtubeQualities.isNotEmpty()) {
-                var qualityMenuOpen by remember { mutableStateOf(false) }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(8.dp)
-                ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+            ) {
+                if (holder.isYouTube && holder.youtubeQualities.isNotEmpty()) {
+                    var qualityMenuOpen by remember { mutableStateOf(false) }
+                    Box {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -8005,6 +8112,26 @@ private fun SingleOrFocusedPlayerContent(
                             }
                         }
                     }
+                }
+                }
+                val isCastingNow = castPlayback.connectionState == CastConnectionState.CONNECTED ||
+                    castPlayback.connectionState == CastConnectionState.CONNECTING
+                IconButton(
+                    onClick = {
+                        onInteraction()
+                        castManager.discoverDevices()
+                        castPickerOpen = true
+                    },
+                    modifier = Modifier
+                        .size(38.dp)
+                        .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+                ) {
+                    Icon(
+                        imageVector = if (isCastingNow) Icons.Filled.CastConnected else Icons.Filled.Cast,
+                        contentDescription = "Cihaza Yansıt (Cast)",
+                        tint = if (isCastingNow) PlayerTurquoise else Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
 
@@ -8245,6 +8372,68 @@ private fun SingleOrFocusedPlayerContent(
                 }
             }
         }
+
+        ActiveCastControlBar(
+            playbackState = castPlayback,
+            onPlayPause = {
+                if (castPlayback.isPlaying) castManager.pause() else castManager.play()
+            },
+            onSeekTo = { posMs -> castManager.seekTo(posMs) },
+            onVolumeChange = { vol -> castManager.setVolume(vol) },
+            onStop = { castManager.stop() },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        )
+
+        CastDevicePickerDialog(
+            visible = castPickerOpen,
+            devices = castDevices,
+            isDiscovering = castDiscovering,
+            activeDevice = castPlayback.activeDevice,
+            errorMessage = castPlayback.errorMessage,
+            onRefresh = { castManager.discoverDevices() },
+            onDeviceSelected = { device ->
+                castPickerOpen = false
+                val targetUri = if (holder.isYouTube) {
+                    val q = holder.youtubeQualities.firstOrNull { it.label == holder.selectedQualityLabel }
+                        ?: holder.youtubeQualities.firstOrNull()
+                    q?.videoUrl?.let { Uri.parse(it) } ?: holder.loadedUri
+                } else {
+                    holder.loadedUri
+                }
+                if (targetUri != null) {
+                    val sync = PlayerSyncRegistry.get(holder.player, context)
+                    val extSub = sync.externalSubtitles.lastOrNull()
+                    val reqHeaders = if (holder.isYouTube) {
+                        mapOf(
+                            "User-Agent" to YouTubeResolver.userAgentForStreamUrl(targetUri.toString()),
+                            "Referer" to "https://www.youtube.com/"
+                        )
+                    } else emptyMap()
+                    castManager.castMedia(
+                        device = device,
+                        request = CastMediaRequest(
+                            mediaUri = targetUri,
+                            title = holder.youtubeTitle ?: targetUri.lastPathSegment?.substringAfterLast('/') ?: "MuxMaster",
+                            subtitleUri = extSub?.uri,
+                            subtitleLabel = extSub?.label ?: "Altyazı",
+                            startPositionMs = holder.currentAccuratePosition().coerceAtLeast(0L),
+                            durationMs = holder.durationMs.coerceAtLeast(0L),
+                            headers = reqHeaders
+                        )
+                    )
+                }
+            },
+            onDisconnect = {
+                castManager.stop()
+                castPickerOpen = false
+            },
+            onDismiss = {
+                castPickerOpen = false
+                castManager.clearError()
+            }
+        )
 
         if (showFiltersPanel) {
             VideoFiltersPanel(

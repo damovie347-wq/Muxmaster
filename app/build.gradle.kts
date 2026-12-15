@@ -79,6 +79,8 @@ dependencies {
     implementation("androidx.media3:media3-extractor:1.2.1")
     implementation("androidx.media3:media3-exoplayer:1.2.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.2.1")
+    implementation("androidx.media3:media3-cast:1.2.1")
+    implementation("com.google.android.gms:play-services-cast-framework:21.4.0")
     implementation("com.github.teamnewpipe:newpipeextractor:v0.27.1")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
     debugImplementation("androidx.compose.ui:ui-tooling")

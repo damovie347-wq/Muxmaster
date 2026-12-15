@@ -11,9 +11,11 @@ import android.view.TextureView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,10 +26,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -41,6 +46,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -266,11 +272,11 @@ internal fun VideoFiltersPanel(
 
     Column(
         modifier = modifier
-            .widthIn(min = 320.dp, max = 430.dp)
+            .widthIn(min = 340.dp, max = 460.dp)
             .clip(RoundedCornerShape(18.dp))
             .background(Color(0xD91A1C22))
             .border(1.dp, Color(0x2BFFFFFF), RoundedCornerShape(18.dp))
-            .padding(horizontal = 20.dp, vertical = 14.dp)
+            .padding(horizontal = 18.dp, vertical = 14.dp)
             .verticalScroll(rememberScrollState())
     ) {
         Row(
@@ -351,6 +357,31 @@ internal fun VideoFiltersPanel(
 }
 
 @Composable
+private fun FilterStepButton(
+    isIncrement: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(Color(0xFF2B313D))
+            .border(1.dp, Color(0x26FFFFFF), CircleShape)
+            .alpha(if (enabled) 1f else 0.38f)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = if (isIncrement) Icons.Filled.Add else Icons.Filled.Remove,
+            contentDescription = if (isIncrement) "Artır" else "Azalt",
+            tint = Color.White,
+            modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
+@Composable
 private fun FilterSliderRow(
     label: String,
     value: Int,
@@ -365,12 +396,12 @@ private fun FilterSliderRow(
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp)
     ) {
-        Column(modifier = Modifier.width(82.dp)) {
+        Column(modifier = Modifier.width(74.dp)) {
             Text(
                 text = label,
                 color = Color(0xFFE5E7EB),
@@ -384,6 +415,17 @@ private fun FilterSliderRow(
                 fontWeight = FontWeight.Medium
             )
         }
+        FilterStepButton(
+            isIncrement = false,
+            enabled = value > -100,
+            onClick = {
+                val next = (value - 1).coerceIn(-100, 100)
+                if (next != value) {
+                    onChangeState.value(next)
+                    onFinishedState.value()
+                }
+            }
+        )
         Canvas(
             modifier = Modifier
                 .weight(1f)
@@ -462,5 +504,16 @@ private fun FilterSliderRow(
                 cornerRadius = CornerRadius(thumbW / 2f, thumbW / 2f)
             )
         }
+        FilterStepButton(
+            isIncrement = true,
+            enabled = value < 100,
+            onClick = {
+                val next = (value + 1).coerceIn(-100, 100)
+                if (next != value) {
+                    onChangeState.value(next)
+                    onFinishedState.value()
+                }
+            }
+        )
     }
 }

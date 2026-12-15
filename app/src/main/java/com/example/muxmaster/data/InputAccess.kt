@@ -429,6 +429,7 @@ object DriveStreamResolver {
         val appCtx = context.applicationContext
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(DEFAULT_USER_AGENT)
+            .setTransferListener(NetworkThroughputMeter.transferListener())
             .setAllowCrossProtocolRedirects(true)
             .setKeepPostFor302Redirects(true)
             .setDefaultRequestProperties(mapOf("Connection" to "keep-alive"))
@@ -613,6 +614,7 @@ internal class CloudStreamSession(private val context: Context, val uri: Uri) {
                     if (released) break
                     val n = input.read(buf)
                     if (n <= 0) break
+                    NetworkThroughputMeter.recordBytes(n.toLong())
                     val raf = writeRaf ?: break
                     synchronized(raf) {
                         raf.seek(downloaded)
@@ -659,6 +661,7 @@ internal class CloudStreamSession(private val context: Context, val uri: Uri) {
             while (filled < want && !released) {
                 val n = Os.pread(fd.fileDescriptor, buf, filled, want - filled, pos + filled)
                 if (n <= 0) break
+                NetworkThroughputMeter.recordBytes(n.toLong())
                 filled += n
             }
             slot.data = buf
@@ -1227,6 +1230,7 @@ internal class LoopbackStreamProxy private constructor(
                                             if (n <= 0) break
                                             filled += n
                                             netBytes.addAndGet(n.toLong())
+                                            NetworkThroughputMeter.recordBytes(n.toLong())
                                         }
                                     }
                                     s.data = buf

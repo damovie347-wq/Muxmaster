@@ -22,3 +22,8 @@
 -dontwarn java.beans.**
 -dontwarn javax.script.**
 -dontwarn jdk.dynalink.**
+
+# Google Cast SDK + Media3 Cast
+-keep class com.example.muxmaster.cast.MuxCastOptionsProvider { *; }
+-keep class com.google.android.gms.cast.** { *; }
+-dontwarn com.google.android.gms.cast.**

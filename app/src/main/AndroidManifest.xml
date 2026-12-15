@@ -4,6 +4,9 @@
 
     <!-- İnternetteki videoları (http/https akışı, Google Drive vb.) oynatmak için -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
 
     <!-- API 32 ve altı için (Storage Access Framework yine de kullanılıyor,
          ama bazı OEM/eski cihazlarda fallback için maxSdkVersion ile sınırlı tutuluyor) -->
@@ -50,10 +53,19 @@
         android:localeConfig="@xml/locales_config"
         tools:targetApi="34">
 
+        <meta-data
+            android:name="com.google.android.gms.cast.framework.OPTIONS_PROVIDER_CLASS_NAME"
+            android:value="com.example.muxmaster.cast.MuxCastOptionsProvider" />
+
         <service
             android:name=".service.MuxForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync|mediaPlayback" />
+
+        <service
+            android:name=".cast.CastForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
 
         <!-- Ayarlar'dan seçilen uygulama dili kalıcı olsun: AppCompat seçilen yerel
              ayarı (locale) kendisi saklar ve uygulama yeniden açıldığında geri yükler.
