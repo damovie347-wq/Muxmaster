@@ -65,7 +65,9 @@ class GoogleCastBridge(private val context: Context) {
             positionMs: Long,
             durationMs: Long,
             audioTracks: List<CastTrackInfo>,
-            activeAudioTrackId: Long?
+            activeAudioTrackId: Long?,
+            subtitleTracks: List<CastTrackInfo> = emptyList(),
+            activeSubtitleTrackId: Long? = null
         )
         fun onError(message: String)
     }
@@ -102,6 +104,20 @@ class GoogleCastBridge(private val context: Context) {
                     )
                 }
             val activeAudioId = audioTracks.firstOrNull { it.isSelected }?.id
+            val subtitleTracks = client.mediaInfo?.mediaTracks
+                .orEmpty()
+                .filter { it.type == MediaTrack.TYPE_TEXT }
+                .map { track ->
+                    CastTrackInfo(
+                        id = track.id,
+                        name = track.name.orEmpty().ifBlank {
+                            track.language?.uppercase() ?: "Altyazı ${track.id}"
+                        },
+                        language = track.language,
+                        isSelected = activeIds.contains(track.id)
+                    )
+                }
+            val activeSubtitleId = subtitleTracks.firstOrNull { it.isSelected }?.id
 
             callbacks?.onStatusUpdated(
                 isPlaying = client.isPlaying,
@@ -109,7 +125,9 @@ class GoogleCastBridge(private val context: Context) {
                 positionMs = client.approximateStreamPosition.coerceAtLeast(0L),
                 durationMs = client.streamDuration.coerceAtLeast(0L),
                 audioTracks = audioTracks,
-                activeAudioTrackId = activeAudioId
+                activeAudioTrackId = activeAudioId,
+                subtitleTracks = subtitleTracks,
+                activeSubtitleTrackId = activeSubtitleId
             )
         }
     }
@@ -310,6 +328,19 @@ class GoogleCastBridge(private val context: Context) {
                 .orEmpty()
             val updated = (preserved + trackId).distinct().toLongArray()
             client.setActiveMediaTracks(updated)
+        }
+    }
+
+    fun hasMediaTrack(trackId: Long): Boolean {
+        val tracks = currentRemoteMediaClient()?.mediaInfo?.mediaTracks ?: return false
+        return tracks.any { it.id == trackId }
+    }
+
+    fun setActiveSubtitleTrack(trackId: Long?) {
+        if (trackId == null) {
+            setSubtitleEnabled(false)
+        } else {
+            setSubtitleEnabled(true, trackId)
         }
     }
 

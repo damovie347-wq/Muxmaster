@@ -47,6 +47,8 @@ data class CastDevice(
  *   vekalet (proxy) edilerek sunulur; `false` ve özel header yoksa doğrudan URL TV'ye iletilir.
  * @property audioUrl Video-only (ör. YouTube DASH) akışlarda ayrı ses akışının URL'si.
  *   Dolu olduğunda yerel sunucu üzerinden sıfır-transcode canlı remux başlatılır.
+ * @property fallbackMuxedUrl Ayrık DASH remux başarısız olursa veya zaman aşımına uğrarsa
+ *   otomatik olarak kullanılacak ses+görüntü birleşik (muxed MP4) yedek akış URL'si.
  */
 data class CastMediaRequest(
     val mediaUri: Uri,
@@ -59,7 +61,10 @@ data class CastMediaRequest(
     val durationMs: Long = 0L,
     val headers: Map<String, String> = emptyMap(),
     val routeThroughPhone: Boolean = false,
-    val audioUrl: String? = null
+    val audioUrl: String? = null,
+    val fallbackMuxedUrl: String? = null,
+    val initialAudioTracks: List<CastTrackInfo> = emptyList(),
+    val initialSubtitleTracks: List<CastTrackInfo> = emptyList()
 )
 
 /**
@@ -86,6 +91,8 @@ data class CastPlaybackState(
     val subtitleLabel: String? = null,
     val audioTracks: List<CastTrackInfo> = emptyList(),
     val activeAudioTrackId: Long? = null,
+    val subtitleTracks: List<CastTrackInfo> = emptyList(),
+    val activeSubtitleTrackId: Long? = null,
     val playAudioOnPhone: Boolean = false,
     val phoneAudioDelayMs: Long = 0L
 )

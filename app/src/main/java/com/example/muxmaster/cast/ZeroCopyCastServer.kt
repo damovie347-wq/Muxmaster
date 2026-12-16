@@ -7,6 +7,7 @@ import android.provider.OpenableColumns
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.FFmpegSession
+import com.arthenica.ffmpegkit.ReturnCode
 import com.example.muxmaster.data.YouTubeResolver
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -33,6 +34,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -59,6 +61,18 @@ class ZeroCopyCastServer(private val context: Context) {
         private const val MAX_HLS_MANIFEST_BYTES = 4 * 1024 * 1024
         private const val PROXY_CONNECT_TIMEOUT_MS = 8_000
         private const val PROXY_READ_TIMEOUT_MS = 20_000
+        private const val REMUX_FIRST_BYTE_TIMEOUT_MS = 6_000L
+
+        fun isRemuxLikelyIncompatible(videoUrl: String?, audioUrl: String?): Boolean {
+            val v = Uri.decode(videoUrl.orEmpty()).lowercase(Locale.US)
+            val a = Uri.decode(audioUrl.orEmpty()).lowercase(Locale.US)
+            val badVideo = v.contains("mime=video/webm") ||
+                v.contains("vp9") ||
+                v.contains("vp09") ||
+                v.contains("av01")
+            val badAudio = a.contains("mime=audio/webm") || a.contains("opus")
+            return badVideo || badAudio
+        }
         const val MEDIA_PATH = "/media"
         const val SUBTITLE_PATH = "/subtitle.vtt"
         const val REMUX_PATH_PREFIX = "/remux/"
@@ -81,6 +95,14 @@ class ZeroCopyCastServer(private val context: Context) {
             val headers: Map<String, String>,
             val mimeType: String
         ) : MediaSource()
+        data class SingleSourceAudioRemux(
+            val path: String,
+            val inputSpec: String,
+            val headers: Map<String, String>,
+            val audioStreamIndex: Int,
+            val startPositionMs: Long,
+            val mimeType: String
+        ) : MediaSource()
     }
 
     private val running = AtomicBoolean(false)
@@ -90,6 +112,12 @@ class ZeroCopyCastServer(private val context: Context) {
     private val activeClients = Collections.newSetFromMap(ConcurrentHashMap<SocketChannel, Boolean>())
     private val activeRemuxSessions = ConcurrentHashMap<Long, FFmpegSession>()
     private val remuxIdCounter = AtomicLong(0L)
+    private val lastRemuxFailed = AtomicBoolean(false)
+
+    @Volatile
+    var onRemuxFailed: (() -> Unit)? = null
+
+    fun didLastRemuxFail(): Boolean = lastRemuxFailed.get()
 
     val totalBytesTransferred = AtomicLong(0L)
     private val lastRateSampleBytes = AtomicLong(0L)
@@ -151,6 +179,7 @@ class ZeroCopyCastServer(private val context: Context) {
         val audioUrl = request.audioUrl?.takeIf { it.isNotBlank() }
 
         cancelAllRemuxSessions()
+        lastRemuxFailed.set(false)
 
         totalBytesTransferred.set(0L)
         lastRateSampleBytes.set(0L)
@@ -209,6 +238,89 @@ class ZeroCopyCastServer(private val context: Context) {
      * Aktif yayın sırasında veya Direct URL modunda yalnızca altyazı dosyasını
      * günceller ve `/subtitle.vtt` adresini döner. [subtitleUri] `null` ise altyazıyı temizler.
      */
+    fun registerAudioTrackRemux(
+        request: CastMediaRequest,
+        audioStreamIndex: Int,
+        startPositionMs: Long = 0L
+    ): Pair<String, String?> {
+        val port = if (running.get() && boundPort > 0) boundPort else start()
+        val ip = getLocalIpv4Address() ?: "127.0.0.1"
+        cancelAllRemuxSessions()
+        lastRemuxFailed.set(false)
+
+        val inputSpec = resolveFfmpegInputSpec(request.mediaUri)
+        val remuxId = remuxIdCounter.incrementAndGet()
+        val mediaPath = "$REMUX_PATH_PREFIX$remuxId.mp4"
+        currentMedia = MediaSource.SingleSourceAudioRemux(
+            path = mediaPath,
+            inputSpec = inputSpec,
+            headers = request.headers,
+            audioStreamIndex = audioStreamIndex.coerceAtLeast(0),
+            startPositionMs = startPositionMs.coerceAtLeast(0L),
+            mimeType = "video/mp4"
+        )
+        val mediaUrl = "http://$ip:$port$mediaPath"
+        val subtitleUrl = if (currentSubtitleVtt != null) "http://$ip:$port$SUBTITLE_PATH" else null
+        return mediaUrl to subtitleUrl
+    }
+
+    fun extractSubtitleToVttFile(
+        mediaUri: Uri,
+        subtitleStreamIndex: Int,
+        headers: Map<String, String> = emptyMap()
+    ): File? {
+        val cacheDir = File(context.cacheDir, "cast_subs").apply { mkdirs() }
+        val key = mediaUri.toString().hashCode().toUInt().toString(16)
+        val outFile = File(cacheDir, "sub_${key}_$subtitleStreamIndex.vtt")
+        if (outFile.exists() && outFile.length() > 10L) {
+            return outFile
+        }
+        val inputSpec = resolveFfmpegInputSpec(mediaUri)
+        val args = buildList {
+            add("-hide_banner")
+            add("-loglevel"); add("error")
+            add("-nostdin")
+            if (inputSpec.startsWith("http", ignoreCase = true)) {
+                val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                    ?: YouTubeResolver.userAgentForStreamUrl(inputSpec)
+                add("-user_agent"); add(ua)
+                val extraHeaders = buildString {
+                    for ((k, v) in headers) {
+                        if (!k.equals("User-Agent", ignoreCase = true)) {
+                            append(k).append(": ").append(v).append("
+")
+                        }
+                    }
+                }
+                if (extraHeaders.isNotEmpty()) {
+                    add("-headers"); add(extraHeaders)
+                }
+            }
+            add("-i"); add(inputSpec)
+            add("-map"); add("0:s:${subtitleStreamIndex.coerceAtLeast(0)}")
+            add("-c:s"); add("webvtt")
+            add("-y")
+            add(outFile.absolutePath)
+        }.toTypedArray()
+
+        val session = FFmpegKit.executeWithArguments(args)
+        return if (ReturnCode.isSuccess(session.returnCode) && outFile.exists() && outFile.length() > 0L) {
+            outFile
+        } else {
+            runCatching { outFile.delete() }
+            null
+        }
+    }
+
+    private fun resolveFfmpegInputSpec(uri: Uri): String {
+        val scheme = uri.scheme?.lowercase(Locale.US)
+        return when (scheme) {
+            "file" -> uri.path ?: uri.toString()
+            "content" -> FFmpegKitConfig.getSafParameterForRead(context, uri) ?: uri.toString()
+            else -> uri.toString()
+        }
+    }
+
     fun updateSubtitle(subtitleUri: Uri?): String? {
         if (subtitleUri == null) {
             clearSubtitle()
@@ -245,6 +357,7 @@ class ZeroCopyCastServer(private val context: Context) {
 
     fun clearMedia() {
         cancelAllRemuxSessions()
+        lastRemuxFailed.set(false)
         currentMedia = null
         currentSubtitleVtt = null
         totalBytesTransferred.set(0L)
@@ -445,6 +558,7 @@ class ZeroCopyCastServer(private val context: Context) {
             is MediaSource.ContentUri -> serveContentUri(client, req, media, keepAlive)
             is MediaSource.RemoteProxy -> serveRemoteUrl(client, req, media.url, media.headers, media.mimeType, keepAlive)
             is MediaSource.RemoteRemux -> serveRemoteRemux(client, req, media)
+            is MediaSource.SingleSourceAudioRemux -> serveSingleSourceAudioRemux(client, req, media)
         }
     }
 
@@ -473,6 +587,13 @@ class ZeroCopyCastServer(private val context: Context) {
         }
 
         if (!running.get() || !client.isOpen) {
+            return false
+        }
+
+        if (isRemuxLikelyIncompatible(media.videoUrl, media.audioUrl)) {
+            lastRemuxFailed.set(true)
+            onRemuxFailed?.invoke()
+            sendSimpleStatus(client, 502, "Bad Gateway", false)
             return false
         }
 
@@ -531,17 +652,19 @@ class ZeroCopyCastServer(private val context: Context) {
             sessionId = session.sessionId
             activeRemuxSessions[sessionId] = session
 
-            pipeIn = FileInputStream(pipePath)
-            pipeOpened.set(true)
-
             val firstBuf = ByteArray(64 * 1024)
-            val firstRead = pipeIn.read(firstBuf)
-            if (firstRead <= 0) {
+            val firstReadResult = readFirstRemuxBytesWithTimeout(pipePath, pipeOpened, firstBuf) { openedStream ->
+                pipeIn = openedStream
+            }
+            if (firstReadResult <= 0) {
+                lastRemuxFailed.set(true)
+                onRemuxFailed?.invoke()
                 if (running.get() && client.isOpen) {
                     sendSimpleStatus(client, 502, "Bad Gateway", false)
                 }
                 return false
             }
+            val firstRead = firstReadResult
 
             val headerStr = buildString {
                 append("HTTP/1.1 200 OK\r\n")
@@ -557,6 +680,157 @@ class ZeroCopyCastServer(private val context: Context) {
             writeAll(client, firstBuf, 0, firstRead)
             totalBytesTransferred.addAndGet(firstRead.toLong())
             streamWithBuffer(pipeIn, client, Long.MAX_VALUE)
+        } finally {
+            if (sessionId >= 0L) {
+                activeRemuxSessions.remove(sessionId)
+                runCatching { FFmpegKit.cancel(sessionId) }
+            }
+            runCatching { pipeIn?.close() }
+            runCatching { FFmpegKitConfig.closeFFmpegPipe(pipePath) }
+        }
+        return false
+    }
+
+    private fun readFirstRemuxBytesWithTimeout(
+        pipePath: String,
+        pipeOpened: AtomicBoolean,
+        firstBuf: ByteArray,
+        onOpened: (FileInputStream) -> Unit
+    ): Int {
+        val exec = clientExecutor ?: return -1
+        val fut = exec.submit<Int> {
+            val stream = FileInputStream(pipePath)
+            onOpened(stream)
+            pipeOpened.set(true)
+            stream.read(firstBuf)
+        }
+        return try {
+            fut.get(REMUX_FIRST_BYTE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            fut.cancel(true)
+            if (!pipeOpened.get()) {
+                runCatching { FileOutputStream(pipePath).close() }
+            }
+            -1
+        }
+    }
+
+    private fun serveSingleSourceAudioRemux(
+        client: SocketChannel,
+        req: HttpRequest,
+        media: MediaSource.SingleSourceAudioRemux
+    ): Boolean {
+        if (req.path != media.path) {
+            sendSimpleStatus(client, 404, "Not Found", false)
+            return false
+        }
+
+        if (req.method == "HEAD") {
+            val headerStr = buildString {
+                append("HTTP/1.1 200 OK
+")
+                append("Content-Type: ${media.mimeType}
+")
+                appendCorsHeaders()
+                append("Accept-Ranges: none
+")
+                append("transferMode.dlna.org: Streaming
+")
+                append("contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000
+")
+                append("Connection: close
+
+")
+            }
+            writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
+            return false
+        }
+
+        if (!running.get() || !client.isOpen) {
+            return false
+        }
+
+        val pipePath = FFmpegKitConfig.registerNewFFmpegPipe(context)
+        val pipeOpened = AtomicBoolean(false)
+
+        val args = buildList {
+            add("-hide_banner")
+            add("-loglevel"); add("error")
+            add("-nostdin")
+            if (media.startPositionMs > 500L) {
+                add("-ss"); add(String.format(Locale.US, "%.3f", media.startPositionMs / 1000.0))
+            }
+            if (media.inputSpec.startsWith("http", ignoreCase = true)) {
+                val ua = media.headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                    ?: YouTubeResolver.userAgentForStreamUrl(media.inputSpec)
+                add("-user_agent"); add(ua)
+                val extraHeaders = buildString {
+                    for ((k, v) in media.headers) {
+                        if (!k.equals("User-Agent", ignoreCase = true)) {
+                            append(k).append(": ").append(v).append("
+")
+                        }
+                    }
+                }
+                if (extraHeaders.isNotEmpty()) {
+                    add("-headers"); add(extraHeaders)
+                }
+                add("-rw_timeout"); add("15000000")
+            }
+            add("-i"); add(media.inputSpec)
+            add("-map"); add("0:v:0")
+            add("-map"); add("0:a:${media.audioStreamIndex}")
+            add("-c:v"); add("copy")
+            add("-c:a"); add("copy")
+            add("-f"); add("mp4")
+            add("-movflags"); add("frag_keyframe+empty_moov+default_base_moof")
+            add("-y")
+            add(pipePath)
+        }.toTypedArray()
+
+        var sessionId = -1L
+        var pipeIn: FileInputStream? = null
+
+        try {
+            val session = FFmpegKit.executeWithArgumentsAsync(args) {
+                if (!pipeOpened.get()) {
+                    runCatching { FileOutputStream(pipePath).close() }
+                }
+            }
+            sessionId = session.sessionId
+            activeRemuxSessions[sessionId] = session
+
+            val firstBuf = ByteArray(64 * 1024)
+            val firstRead = readFirstRemuxBytesWithTimeout(pipePath, pipeOpened, firstBuf) { openedStream ->
+                pipeIn = openedStream
+            }
+            if (firstRead <= 0) {
+                if (running.get() && client.isOpen) {
+                    sendSimpleStatus(client, 502, "Bad Gateway", false)
+                }
+                return false
+            }
+
+            val headerStr = buildString {
+                append("HTTP/1.1 200 OK
+")
+                append("Content-Type: ${media.mimeType}
+")
+                appendCorsHeaders()
+                append("Accept-Ranges: none
+")
+                append("transferMode.dlna.org: Streaming
+")
+                append("contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000
+")
+                append("Connection: close
+
+")
+            }
+            writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
+            writeAll(client, firstBuf, 0, firstRead)
+            totalBytesTransferred.addAndGet(firstRead.toLong())
+            pipeIn?.let { streamWithBuffer(it, client, Long.MAX_VALUE) }
         } finally {
             if (sessionId >= 0L) {
                 activeRemuxSessions.remove(sessionId)

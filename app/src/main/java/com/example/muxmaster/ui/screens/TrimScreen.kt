@@ -146,9 +146,12 @@ import androidx.media3.common.C
 import androidx.media3.common.ColorInfo
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import android.util.Log
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.common.MediaItem
@@ -162,6 +165,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
@@ -172,6 +176,7 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.mp4.Mp4Extractor
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import com.example.muxmaster.data.DriveStreamResolver
 import com.example.muxmaster.data.InputAccess
 import com.example.muxmaster.data.LoopbackStreamProxy
@@ -189,6 +194,7 @@ import com.example.muxmaster.cast.ActiveCastControlBar
 import com.example.muxmaster.cast.CastConnectionState
 import com.example.muxmaster.cast.CastDevicePickerDialog
 import com.example.muxmaster.cast.CastMediaRequest
+import com.example.muxmaster.cast.CastTrackInfo
 import com.example.muxmaster.cast.UnifiedCastManager
 import com.example.muxmaster.data.NetworkThroughputMeter
 import com.example.muxmaster.data.YouTubeResolver
@@ -248,6 +254,7 @@ internal fun isHlsUrlFastPath(url: String): Boolean {
     val lower = url.lowercase(Locale.US)
     val pathOnly = lower.substringBefore('?').substringBefore('#')
     return pathOnly.endsWith(".m3u8") ||
+        pathOnly.endsWith(".m3u") ||
         lower.contains("/hls/") ||
         pathOnly.contains("/master.txt") ||
         pathOnly.contains("/playlist.txt") ||
@@ -270,70 +277,86 @@ internal suspend fun detectHlsSource(
     }
     hlsDetectCache[url]?.let { return it }
 
-    val detected = withContext(Dispatchers.IO) {
-        var conn: HttpURLConnection? = null
-        try {
-            val parsed = URL(url)
-            conn = (parsed.openConnection() as? HttpURLConnection) ?: return@withContext false
-            conn.instanceFollowRedirects = true
-            conn.connectTimeout = 2500
-            conn.readTimeout = 2500
-            conn.requestMethod = "GET"
-            val ua = headers["User-Agent"] ?: YouTubeResolver.USER_AGENT
-            conn.setRequestProperty("User-Agent", ua)
-            conn.setRequestProperty("Range", "bytes=0-511")
-            val origin = "${parsed.protocol}://${parsed.authority}"
-            if (!headers.keys.any { it.equals("Referer", ignoreCase = true) }) {
-                conn.setRequestProperty("Referer", "$origin/")
-            }
-            if (!headers.keys.any { it.equals("Origin", ignoreCase = true) }) {
-                conn.setRequestProperty("Origin", origin)
-            }
-            for ((k, v) in headers) {
-                if (!k.equals("User-Agent", ignoreCase = true)) {
-                    conn.setRequestProperty(k, v)
-                }
-            }
-            conn.connect()
-            val contentType = conn.contentType?.lowercase(Locale.US).orEmpty()
-            if (contentType.contains("mpegurl")) {
-                return@withContext true
-            }
-            val code = conn.responseCode
-            if (code in 200..399) {
-                val buf = ByteArray(64)
-                val read = conn.inputStream.use { stream ->
-                    var total = 0
-                    while (total < buf.size) {
-                        val n = stream.read(buf, total, buf.size - total)
-                        if (n <= 0) break
-                        total += n
+    val (detected, cacheable) = withContext(Dispatchers.IO) {
+        fun probeOnce(withOrigin: Boolean): Pair<Boolean, Int> {
+            var conn: HttpURLConnection? = null
+            return try {
+                val parsed = URL(url)
+                conn = (parsed.openConnection() as? HttpURLConnection) ?: return false to -1
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 2500
+                conn.readTimeout = 2500
+                conn.requestMethod = "GET"
+                val ua = headers["User-Agent"] ?: YouTubeResolver.USER_AGENT
+                conn.setRequestProperty("User-Agent", ua)
+                conn.setRequestProperty("Range", "bytes=0-511")
+                if (withOrigin) {
+                    val origin = "${parsed.protocol}://${parsed.authority}"
+                    if (!headers.keys.any { it.equals("Referer", ignoreCase = true) }) {
+                        conn.setRequestProperty("Referer", "$origin/")
                     }
-                    total
-                }
-                if (read > 0) {
-                    val head = String(buf, 0, read, Charsets.UTF_8)
-                        .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-                    if (head.startsWith("#EXTM3U")) {
-                        return@withContext true
+                    if (!headers.keys.any { it.equals("Origin", ignoreCase = true) }) {
+                        conn.setRequestProperty("Origin", origin)
                     }
                 }
+                for ((k, v) in headers) {
+                    if (!k.equals("User-Agent", ignoreCase = true)) {
+                        conn.setRequestProperty(k, v)
+                    }
+                }
+                conn.connect()
+                val contentType = conn.contentType?.lowercase(Locale.US).orEmpty()
+                if (contentType.contains("mpegurl")) {
+                    return true to conn.responseCode
+                }
+                val code = conn.responseCode
+                if (code in 200..399) {
+                    val buf = ByteArray(64)
+                    val read = conn.inputStream.use { stream ->
+                        var total = 0
+                        while (total < buf.size) {
+                            val n = stream.read(buf, total, buf.size - total)
+                            if (n <= 0) break
+                            total += n
+                        }
+                        total
+                    }
+                    if (read > 0) {
+                        val head = String(buf, 0, read, Charsets.UTF_8)
+                            .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                        if (head.startsWith("#EXTM3U")) {
+                            return true to code
+                        }
+                    }
+                }
+                false to code
+            } catch (_: Throwable) {
+                false to -1
+            } finally {
+                runCatching { conn?.disconnect() }
             }
-            false
-        } catch (_: Throwable) {
-            false
-        } finally {
-            runCatching { conn?.disconnect() }
         }
+
+        val (firstOk, firstCode) = probeOnce(withOrigin = false)
+        if (firstOk) return@withContext true to true
+        if (firstCode == 401 || firstCode == 403) {
+            val (secondOk, secondCode) = probeOnce(withOrigin = true)
+            if (secondOk) return@withContext true to true
+            return@withContext false to (secondCode in 200..399)
+        }
+        false to (firstCode in 200..399)
     }
-    hlsDetectCache[url] = detected
+    if (cacheable) {
+        hlsDetectCache[url] = detected
+    }
     return detected
 }
 
 internal fun buildRemoteHttpDataSourceFactory(
     url: String,
     bandwidthMeter: DefaultBandwidthMeter? = null,
-    headers: Map<String, String> = emptyMap()
+    headers: Map<String, String> = emptyMap(),
+    includeOriginHeaders: Boolean = false
 ): DefaultHttpDataSource.Factory {
     val ua = headers["User-Agent"] ?: YouTubeResolver.USER_AGENT
     val factory = DefaultHttpDataSource.Factory()
@@ -346,11 +369,13 @@ internal fun buildRemoteHttpDataSourceFactory(
         factory.setTransferListener(NetworkThroughputMeter.transferListener(bandwidthMeter))
     }
     val props = mutableMapOf<String, String>()
-    runCatching {
-        val parsed = URL(url)
-        val origin = "${parsed.protocol}://${parsed.authority}"
-        props["Referer"] = "$origin/"
-        props["Origin"] = origin
+    if (includeOriginHeaders) {
+        runCatching {
+            val parsed = URL(url)
+            val origin = "${parsed.protocol}://${parsed.authority}"
+            props["Referer"] = "$origin/"
+            props["Origin"] = origin
+        }
     }
     for ((k, v) in headers) {
         if (!k.equals("User-Agent", ignoreCase = true)) {
@@ -363,22 +388,132 @@ internal fun buildRemoteHttpDataSourceFactory(
     return factory
 }
 
+/**
+ * Bazı HLS CDN'leri (ör. filmmakinesi.to / .txt / .png / .gif uzantılı segmentler)
+ * MPEG-TS segmentlerinin başına sahte resim/metin başlığı ekleyebilir. İlk blokta
+ * 3 ardışık 188-baytlık MPEG-TS senkron baytı (0x47) aranır; sahte başlık varsa atlanır.
+ * Normal #EXTM3U, fMP4, WebVTT ve standart TS akışlarına hiç dokunmaz.
+ */
+private class HlsDisguisedSegmentDataSourceFactory(
+    private val upstreamFactory: DataSource.Factory
+) : DataSource.Factory {
+    override fun createDataSource(): DataSource = HlsDisguisedSegmentDataSource(upstreamFactory.createDataSource())
+}
+
+private class HlsDisguisedSegmentDataSource(
+    private val upstream: DataSource
+) : DataSource {
+    private var peekBuf: ByteArray? = null
+    private var peekPos = 0
+    private var peekLen = 0
+
+    override fun addTransferListener(transferListener: TransferListener) {
+        upstream.addTransferListener(transferListener)
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        peekBuf = null
+        peekPos = 0
+        peekLen = 0
+        val upstreamLen = upstream.open(dataSpec)
+
+        val buf = ByteArray(2048)
+        var filled = 0
+        while (filled < buf.size) {
+            val n = upstream.read(buf, filled, buf.size - filled)
+            if (n <= 0) break
+            filled += n
+        }
+        if (filled <= 0) return upstreamLen
+
+        val skip = detectPrependedFakeHeaderOffset(buf, filled)
+        peekBuf = buf
+        peekPos = skip
+        peekLen = filled
+        return if (upstreamLen == C.LENGTH_UNSET.toLong()) {
+            C.LENGTH_UNSET.toLong()
+        } else {
+            (upstreamLen - skip).coerceAtLeast(0L)
+        }
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        val pb = peekBuf
+        if (pb != null && peekPos < peekLen) {
+            val avail = peekLen - peekPos
+            val toCopy = minOf(length, avail)
+            System.arraycopy(pb, peekPos, buffer, offset, toCopy)
+            peekPos += toCopy
+            if (peekPos >= peekLen) {
+                peekBuf = null
+            }
+            return toCopy
+        }
+        return upstream.read(buffer, offset, length)
+    }
+
+    override fun getUri(): Uri? = upstream.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
+
+    override fun close() {
+        peekBuf = null
+        peekPos = 0
+        peekLen = 0
+        upstream.close()
+    }
+
+    private fun detectPrependedFakeHeaderOffset(buf: ByteArray, len: Int): Int {
+        if (len < 377) return 0
+        if (buf[0] == 0x47.toByte()) return 0
+        if (len >= 3 && buf[0] == 'I'.code.toByte() && buf[1] == 'D'.code.toByte() && buf[2] == '3'.code.toByte()) return 0
+        val headText = String(buf, 0, minOf(len, 16), Charsets.US_ASCII)
+        if (headText.contains("#EXTM3U") || headText.contains("WEBVTT")) return 0
+        if (len >= 8) {
+            val box = String(buf, 4, 4, Charsets.US_ASCII)
+            if (box == "ftyp" || box == "styp" || box == "moof" || box == "sidx") return 0
+        }
+        val maxSearch = minOf(len - 377, 1280)
+        for (i in 1..maxSearch) {
+            if (buf[i] == 0x47.toByte() &&
+                buf[i + 188] == 0x47.toByte() &&
+                buf[i + 376] == 0x47.toByte()
+            ) {
+                return i
+            }
+        }
+        return 0
+    }
+}
+
 internal fun buildRemoteMediaSource(
     url: String,
     uri: Uri,
     isHls: Boolean,
     bandwidthMeter: DefaultBandwidthMeter? = null,
     useChunkedForDirectHttp: Boolean = false,
-    cacheKey: String? = null
+    cacheKey: String? = null,
+    includeOriginHeaders: Boolean = false
 ): MediaSource {
-    val httpFactory = buildRemoteHttpDataSourceFactory(url, bandwidthMeter)
+    val httpFactory = buildRemoteHttpDataSourceFactory(
+        url = url,
+        bandwidthMeter = bandwidthMeter,
+        includeOriginHeaders = includeOriginHeaders
+    )
     if (isHls) {
+        val hlsDataSourceFactory = HlsDisguisedSegmentDataSourceFactory(httpFactory)
+        val hlsExtractorFactory = DefaultHlsExtractorFactory(
+            DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES,
+            true
+        )
         val hlsItem = MediaItem.Builder()
             .setUri(uri)
             .setMimeType(MimeTypes.APPLICATION_M3U8)
             .build()
-        return HlsMediaSource.Factory(httpFactory)
-            .setAllowChunklessPreparation(true)
+        return HlsMediaSource.Factory(hlsDataSourceFactory)
+            .setExtractorFactory(hlsExtractorFactory)
+            .setAllowChunklessPreparation(false)
             .createMediaSource(hlsItem)
     }
     val extractors = DefaultExtractorsFactory()
@@ -5425,6 +5560,8 @@ private val SPEED_LIST = listOf(
     2.5f, 3f, 4f, 5f, 6f, 7f, 8f, 9f
 )
 
+private val CLEAN_SPEED_PRESETS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+
 @Composable
 internal fun SpeedButton(
     speed: Float,
@@ -5435,66 +5572,28 @@ internal fun SpeedButton(
     buttonHeight: Dp = 44.dp,
     fontSizeSp: Int = 14
 ) {
-    var listOpen by remember { mutableStateOf(false) }
-    val screenH = LocalConfiguration.current.screenHeightDp
-    val gap = with(LocalDensity.current) { 6.dp.roundToPx() }
-    val close = {
-        listOpen = false
-        lastSpeedPopupDismissAt = System.currentTimeMillis()
-        onMenuOpen(false)
-    }
-    Box {
-        Box(
-            modifier = Modifier
-                .height(buttonHeight)
-                .widthIn(min = buttonHeight)
-                .clip(CircleShape)
-                .combinedClickable(
-                    onClick = {
-                        if (System.currentTimeMillis() - lastSpeedPopupDismissAt > 350L) {
-                            listOpen = true
-                            onMenuOpen(true)
-                        }
-                    },
-                    onLongClick = { listOpen = false; onOpenPanel() }
-                )
-                .padding(horizontal = 6.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(speedLabel(speed), color = tint, fontSize = fontSizeSp.sp, fontWeight = FontWeight.Medium)
-        }
-        if (listOpen) {
-            Popup(
-                popupPositionProvider = remember(gap) { AboveCenterPositionProvider(gap) },
-                onDismissRequest = close,
-                properties = NonFocusPopup
-            ) {
-                KeepSystemBarsHidden()
-                Column(
-                    modifier = Modifier
-                        .width(124.dp)
-                        .heightIn(max = (screenH * 0.6f).dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xFF161616))
-                        .verticalScroll(rememberScrollState())
-                        .padding(vertical = 4.dp)
-                ) {
-                    SPEED_LIST.forEach { v ->
-                        val sel = abs(v - speed) < 0.001f
-                        Text(
-                            speedLabel(v),
-                            color = if (sel) PlayerTurquoise else Color.White,
-                            fontSize = 16.sp,
-                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onChange(v); close() }
-                                .padding(horizontal = 16.dp, vertical = 12.dp)
-                        )
+    Box(
+        modifier = Modifier
+            .height(buttonHeight)
+            .widthIn(min = buttonHeight)
+            .clip(CircleShape)
+            .combinedClickable(
+                onClick = {
+                    if (System.currentTimeMillis() - lastSpeedPopupDismissAt > 350L) {
+                        onOpenPanel()
                     }
-                }
-            }
-        }
+                },
+                onLongClick = { onOpenPanel() }
+            )
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = speedLabel(speed),
+            color = if (abs(speed - 1f) > 0.001f) PlayerTurquoise else tint,
+            fontSize = fontSizeSp.sp,
+            fontWeight = FontWeight.SemiBold
+        )
     }
 }
 
@@ -5505,7 +5604,7 @@ internal fun SpeedPanelPopup(
     onDismiss: () -> Unit
 ) {
     val screenW = LocalConfiguration.current.screenWidthDp
-    val panelWidth = (screenW - 32).coerceIn(260, 560).dp
+    val panelWidth = (screenW - 32).coerceIn(272, 340).dp
     val gap = with(LocalDensity.current) { 8.dp.roundToPx() }
     Popup(
         popupPositionProvider = remember(gap) { AboveCenterPositionProvider(gap) },
@@ -5514,54 +5613,106 @@ internal fun SpeedPanelPopup(
     ) {
         KeepSystemBarsHidden()
         Column(
+            verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier
                 .width(panelWidth)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Color(0xFF141418))
-                .padding(horizontal = 14.dp, vertical = 12.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xF214171E))
+                .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
-            Text(
-                "Oynatma hızı: ${speedLabel(speed)}",
-                color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp
-            )
-            Spacer(Modifier.height(12.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF2A2A31))
-                        .clickable { onChange(((speed - 0.05f).coerceIn(0.25f, 9f) * 100f).let { Math.round(it) / 100f }) },
-                    contentAlignment = Alignment.Center
-                ) { Icon(Icons.Filled.Remove, "Yavaşlat", tint = Color.White) }
-                Slider(
-                    value = speed,
-                    onValueChange = { v -> onChange((Math.round(v * 20f) / 20f).coerceIn(0.25f, 9f)) },
-                    valueRange = 0.25f..9f,
-                    modifier = Modifier.weight(1f).padding(horizontal = 14.dp),
-                    colors = SliderDefaults.colors(
-                        thumbColor = PlayerTurquoise, activeTrackColor = PlayerTurquoise, inactiveTrackColor = Color(0xFF3A3A42)
-                    )
-                )
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF2A2A31))
-                        .clickable { onChange(((speed + 0.05f).coerceIn(0.25f, 9f) * 100f).let { Math.round(it) / 100f }) },
-                    contentAlignment = Alignment.Center
-                ) { Icon(Icons.Filled.Add, "Hızlandır", tint = Color.White) }
-            }
-            Spacer(Modifier.height(16.dp))
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                SPEED_PRESETS.forEach { v ->
-                    OptionChip(speedLabel(v), abs(v - speed) < 0.001f, Color.White, Color(0xFF2A2A31)) {
-                        onChange(v); onDismiss()
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = speedLabel(speed),
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp
+                    )
+                    if (abs(speed - 1f) > 0.001f) {
+                        Text(
+                            text = "1X",
+                            color = PlayerTurquoise,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(PlayerTurquoise.copy(alpha = 0.14f))
+                                .clickable { onChange(1f) }
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF222732))
+                            .clickable {
+                                val next = ((speed - 0.05f).coerceIn(0.25f, 9f) * 100f).let { Math.round(it) / 100f }
+                                onChange(next)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Filled.Remove, "Yavaşlat", tint = Color.White, modifier = Modifier.size(16.dp))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF222732))
+                            .clickable {
+                                val next = ((speed + 0.05f).coerceIn(0.25f, 9f) * 100f).let { Math.round(it) / 100f }
+                                onChange(next)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Filled.Add, "Hızlandır", tint = Color.White, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                CLEAN_SPEED_PRESETS.forEach { v ->
+                    val selected = abs(v - speed) < 0.001f
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) PlayerTurquoise.copy(alpha = 0.22f) else Color(0xFF1D212B))
+                            .border(
+                                1.dp,
+                                if (selected) PlayerTurquoise.copy(alpha = 0.7f) else Color.Transparent,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .clickable {
+                                onChange(v)
+                                onDismiss()
+                            }
+                    ) {
+                        Text(
+                            text = speedLabel(v),
+                            color = if (selected) PlayerTurquoise else Color(0xFFD5DAE3),
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1
+                        )
                     }
                 }
             }
@@ -6172,6 +6323,8 @@ internal class SlotPlayerHolder(
     var errorText: String? by mutableStateOf(null)
     var isHdrContent: Boolean by mutableStateOf(false)
     private var retriedOnceOnError: Boolean = false
+    private var remoteRetryCount: Int = 0
+    private var remoteUseOriginHeaders: Boolean = false
     private var youtubeReResolvedOnError: Boolean = false
     private var youtubeFallbackCount: Int = 0
     private var youtubeTriedDirectHttp: Boolean = false
@@ -6339,6 +6492,7 @@ internal class SlotPlayerHolder(
             }
         }
         override fun onPlayerError(error: PlaybackException) {
+            Log.w("MuxMasterPlayer", "onPlayerError(${error.errorCodeName}): ${error.message}", error)
             val resumePos = positionMs.coerceAtLeast(0L)
             if (isYouTube && youtubeQualities.isNotEmpty()) {
                 val isDecoderErr = error.errorCode in setOf(
@@ -6474,22 +6628,57 @@ internal class SlotPlayerHolder(
                     }
                 }
             }
-            if (isCloudStream && !retriedOnceOnError && loadedUri != null) {
+            if (isCloudStream && remoteRetryCount < 2 && loadedUri != null) {
+                remoteRetryCount++
                 retriedOnceOnError = true
                 errorText = null
                 buffering = true
                 val u = loadedUri
                 if (!isYouTube && u != null && (u.scheme == "http" || u.scheme == "https")) {
-                    // Paralel Range isteğini desteklemeyen sunucular için tekil HTTP bağlantısına düş
                     val uStr = u.toString()
-                    val isHls = isHlsUrlFastPath(uStr) || hlsDetectCache[uStr] == true
+                    var rootCause: Throwable? = error.cause
+                    var isHttpForbiddenOrAuth = false
+                    while (rootCause != null) {
+                        if (rootCause is HttpDataSource.InvalidResponseCodeException &&
+                            (rootCause.responseCode == 403 || rootCause.responseCode == 401)
+                        ) {
+                            isHttpForbiddenOrAuth = true
+                            break
+                        }
+                        rootCause = rootCause.cause
+                    }
+                    if (isHttpForbiddenOrAuth) {
+                        remoteUseOriginHeaders = !remoteUseOriginHeaders
+                    }
+                    val scopeNow = retryScope
+                    val knownHls = isHlsUrlFastPath(uStr) || hlsDetectCache[uStr] == true
+                    if (!knownHls && scopeNow != null) {
+                        scopeNow.launch {
+                            val detectedHls = detectHlsSource(uStr)
+                            if (released || loadedUri != u) return@launch
+                            val ms = buildRemoteMediaSource(
+                                url = uStr,
+                                uri = u,
+                                isHls = detectedHls,
+                                bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext),
+                                useChunkedForDirectHttp = false,
+                                cacheKey = if (detectedHls) null else MediaCache.cacheKeyFor(u),
+                                includeOriginHeaders = remoteUseOriginHeaders
+                            )
+                            setPlayerSourceWithExternal(appContext, player, resumePos) { ms }
+                            player.prepare()
+                            player.play()
+                        }
+                        return
+                    }
                     val ms = buildRemoteMediaSource(
                         url = uStr,
                         uri = u,
-                        isHls = isHls,
+                        isHls = knownHls,
                         bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext),
                         useChunkedForDirectHttp = false,
-                        cacheKey = if (isHls) null else MediaCache.cacheKeyFor(u)
+                        cacheKey = if (knownHls) null else MediaCache.cacheKeyFor(u),
+                        includeOriginHeaders = remoteUseOriginHeaders
                     )
                     setPlayerSourceWithExternal(appContext, player, resumePos) { ms }
                 } else {
@@ -6500,7 +6689,20 @@ internal class SlotPlayerHolder(
                 return
             }
             buffering = false
-            errorText = "Oynatılamadı: " + (error.localizedMessage ?: error.errorCodeName)
+            var cause: Throwable? = error.cause
+            var httpCode: Int? = null
+            while (cause != null) {
+                if (cause is HttpDataSource.InvalidResponseCodeException) {
+                    httpCode = cause.responseCode
+                    break
+                }
+                cause = cause.cause
+            }
+            errorText = if (httpCode != null) {
+                "Oynatılamadı: HTTP $httpCode (${error.errorCodeName})"
+            } else {
+                "Oynatılamadı: " + (error.cause?.localizedMessage ?: error.localizedMessage ?: error.errorCodeName)
+            }
         }
     }
 
@@ -6546,6 +6748,8 @@ internal class SlotPlayerHolder(
         }
         isHdrContent = false
         retriedOnceOnError = false
+        remoteRetryCount = 0
+        remoteUseOriginHeaders = false
         youtubeReResolvedOnError = false
         youtubeFallbackCount = 0
         youtubeTriedDirectHttp = false
@@ -7615,6 +7819,7 @@ private fun SingleOrFocusedPlayerContent(
     ) {
         if (isCastingActive) {
             wasCastActive = true
+            holder.player.clearVideoSurface()
             if (castPlayback.connectionState == CastConnectionState.CONNECTED && castPlayback.playAudioOnPhone) {
                 if (holder.player.playbackState == Player.STATE_IDLE) {
                     holder.player.prepare()
@@ -7623,9 +7828,10 @@ private fun SingleOrFocusedPlayerContent(
                 holder.player.setPlaybackSpeed(castPlayback.playbackRate.coerceIn(0.25f, 4f))
                 holder.player.playWhenReady = castPlayback.isPlaying
             } else {
+                holder.player.pause()
                 holder.player.playWhenReady = false
                 holder.player.volume = 0f
-                if (holder.isCloudStream && holder.player.playbackState != Player.STATE_IDLE) {
+                if (holder.player.playbackState != Player.STATE_IDLE) {
                     holder.player.stop()
                 }
             }
@@ -7691,25 +7897,76 @@ private fun SingleOrFocusedPlayerContent(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // Not: orientationKey KULLANILMAZ; böylece telefonu yan/dik çevirirken SurfaceView
-        // yok edilip yeniden oluşturulmaz ve 0 ms'de anında döner!
-        key(holder.slotId) {
-            VideoSurface(
-                player = holder.player,
-                aspect = holder.aspect,
-                videoWpx = holder.videoWpx,
-                videoHpx = holder.videoHpx,
-                mode = holder.scaleMode,
-                modifier = Modifier.fillMaxSize(),
-                zoomProvider = { holder.zoom },
-                panXProvider = { holder.panX },
-                panYProvider = { holder.panY },
-                allowSurfaceView = holder.filters.isDefault,
-                filters = holder.filters,
-                onBaseMetrics = { bw, bh, cw, ch ->
-                    holder.updateBaseMetrics(bw, bh, cw, ch)
+        if (!isCastingActive) {
+            // Not: orientationKey KULLANILMAZ; böylece telefonu yan/dik çevirirken SurfaceView
+            // yok edilip yeniden oluşturulmaz ve 0 ms'de anında döner!
+            key(holder.slotId) {
+                VideoSurface(
+                    player = holder.player,
+                    aspect = holder.aspect,
+                    videoWpx = holder.videoWpx,
+                    videoHpx = holder.videoHpx,
+                    mode = holder.scaleMode,
+                    modifier = Modifier.fillMaxSize(),
+                    zoomProvider = { holder.zoom },
+                    panXProvider = { holder.panX },
+                    panYProvider = { holder.panY },
+                    allowSurfaceView = holder.filters.isDefault,
+                    filters = holder.filters,
+                    onBaseMetrics = { bw, bh, cw, ch ->
+                        holder.updateBaseMetrics(bw, bh, cw, ch)
+                    }
+                )
+            }
+        } else {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF0A0D14))
+                    .padding(bottom = 140.dp, start = 24.dp, end = 24.dp)
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(PlayerTurquoise.copy(alpha = 0.14f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CastConnected,
+                            contentDescription = "TV'ye Yansıtılıyor",
+                            tint = PlayerTurquoise,
+                            modifier = Modifier.size(32.dp)
+                        )
+                    }
+                    Text(
+                        text = if (castPlayback.connectionState == CastConnectionState.CONNECTING) {
+                            "TV'ye bağlanılıyor…"
+                        } else {
+                            castPlayback.activeDevice?.name?.let { "$it cihazında oynatılıyor" } ?: "TV'de oynatılıyor"
+                        },
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center
+                    )
+                    if (castPlayback.mediaTitle.isNotBlank()) {
+                        Text(
+                            text = castPlayback.mediaTitle,
+                            color = Color.White.copy(alpha = 0.65f),
+                            fontSize = 13.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
-            )
+            }
         }
 
         LaunchedEffect(Unit) {
@@ -8111,20 +8368,22 @@ private fun SingleOrFocusedPlayerContent(
             }
         }
 
-        SubtitleOverlay(
-            text = holder.cueText,
-            draggable = true,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = if (controlsVisible) 110.dp else 24.dp)
-        )
+        if (!isCastingActive) {
+            SubtitleOverlay(
+                text = holder.cueText,
+                draggable = true,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = if (controlsVisible) 110.dp else 24.dp)
+            )
+        }
 
         TrackDownloadBanner(
             Modifier
                 .align(Alignment.TopCenter)
                 .padding(top = 56.dp, start = 16.dp, end = 16.dp)
         )
-        if (showRing && holder.buffering && !holder.isScrubbing && !holder.player.isPlaying && holder.errorText == null) {
+        if (!isCastingActive && showRing && holder.buffering && !holder.isScrubbing && !holder.player.isPlaying && holder.errorText == null) {
             LoadingRing(Modifier.align(Alignment.Center))
             val status = holder.cloudStatus
             if (status != null) {
@@ -8142,7 +8401,7 @@ private fun SingleOrFocusedPlayerContent(
             }
         }
 
-        if (holder.errorText != null) {
+        if (!isCastingActive && holder.errorText != null) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
@@ -8163,7 +8422,7 @@ private fun SingleOrFocusedPlayerContent(
             }
         }
 
-        if (controlsVisible && !showFiltersPanel) {
+        if ((controlsVisible || isCastingActive) && !showFiltersPanel) {
             IconButton(
                 onClick = onBackOrUnfocus,
                 modifier = Modifier
@@ -8640,6 +8899,9 @@ private fun SingleOrFocusedPlayerContent(
             onSelectAudioTrack = { trackId ->
                 castManager.selectAudioTrack(trackId)
             },
+            onSelectSubtitleTrack = { trackId ->
+                castManager.selectSubtitleTrack(trackId)
+            },
             onTogglePlayAudioOnPhone = { enabled ->
                 castManager.setPlayAudioOnPhone(enabled)
             },
@@ -8694,7 +8956,13 @@ private fun SingleOrFocusedPlayerContent(
                     holder.youtubeQualities.firstOrNull { it.label == holder.selectedQualityLabel }
                         ?: holder.youtubeQualities.firstOrNull()
                 } else null
-                val targetUri = selectedQ?.videoUrl?.let { Uri.parse(it) } ?: holder.loadedUri
+                val audioUrl = selectedQ?.resolveCastStream()?.second
+                val useYtHlsManifest = selectedQ != null &&
+                    !selectedQ.isMuxed &&
+                    selectedQ.hlsManifestUrl != null &&
+                    audioUrl == null
+                val effectiveYtUrl = if (useYtHlsManifest) selectedQ?.hlsManifestUrl else selectedQ?.videoUrl
+                val targetUri = effectiveYtUrl?.let { Uri.parse(it) } ?: holder.loadedUri
                 if (targetUri != null) {
                     val sync = PlayerSyncRegistry.get(holder.player, context)
                     val extSub = sync.externalSubtitles.lastOrNull()
@@ -8705,7 +8973,61 @@ private fun SingleOrFocusedPlayerContent(
                             "Referer" to "https://www.youtube.com/"
                         )
                     } else emptyMap()
-                    val audioUrl = selectedQ?.resolveCastStream()?.second
+                    val fallbackMuxedUrl = holder.youtubeQualities.firstOrNull { it.isMuxed }?.videoUrl
+                    val initialAudioTracks = buildList {
+                        var idx = 0
+                        holder.tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.forEach { group ->
+                            for (i in 0 until group.length) {
+                                val fmt = group.getTrackFormat(i)
+                                val label = fmt.label?.takeIf { it.isNotBlank() }
+                                    ?: fmt.language?.let {
+                                        Locale.forLanguageTag(it).displayLanguage.takeIf { d -> d.isNotBlank() }
+                                    }
+                                    ?: "Ses ${idx + 1}"
+                                add(
+                                    CastTrackInfo(
+                                        id = idx.toLong(),
+                                        name = label,
+                                        language = fmt.language,
+                                        isSelected = group.isTrackSelected(i)
+                                    )
+                                )
+                                idx++
+                            }
+                        }
+                    }
+                    val initialSubtitleTracks = buildList {
+                        var idx = 0
+                        holder.tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.forEach { group ->
+                            for (i in 0 until group.length) {
+                                val fmt = group.getTrackFormat(i)
+                                val label = fmt.label?.takeIf { it.isNotBlank() }
+                                    ?: fmt.language?.let {
+                                        Locale.forLanguageTag(it).displayLanguage.takeIf { d -> d.isNotBlank() }
+                                    }
+                                    ?: "Altyazı ${idx + 1}"
+                                add(
+                                    CastTrackInfo(
+                                        id = idx.toLong(),
+                                        name = label,
+                                        language = fmt.language,
+                                        isSelected = group.isTrackSelected(i)
+                                    )
+                                )
+                                idx++
+                            }
+                        }
+                        if (extSub != null && none { it.name == extSub.label }) {
+                            add(
+                                CastTrackInfo(
+                                    id = idx.toLong(),
+                                    name = extSub.label,
+                                    language = null,
+                                    isSelected = true
+                                )
+                            )
+                        }
+                    }
                     val startPosMs = holder.currentAccuratePosition().coerceAtLeast(0L)
                     val totalDurMs = holder.durationMs.coerceAtLeast(0L)
                     val mediaTitle = holder.youtubeTitle ?: targetUri.lastPathSegment?.substringAfterLast('/') ?: "MuxMaster"
@@ -8725,13 +9047,16 @@ private fun SingleOrFocusedPlayerContent(
                                 durationMs = totalDurMs,
                                 headers = reqHeaders,
                                 routeThroughPhone = routeThroughPhone,
-                                audioUrl = audioUrl
+                                audioUrl = if (useYtHlsManifest) null else audioUrl,
+                                fallbackMuxedUrl = fallbackMuxedUrl,
+                                initialAudioTracks = initialAudioTracks,
+                                initialSubtitleTracks = initialSubtitleTracks
                             )
                         )
                     }
 
                     when {
-                        selectedQ?.isHls == true -> launchCast("application/x-mpegURL")
+                        selectedQ?.isHls == true || useYtHlsManifest -> launchCast("application/x-mpegURL")
                         !holder.isYouTube && isRemoteHttp -> {
                             val cached = hlsDetectCache[targetUrlStr]
                             when {

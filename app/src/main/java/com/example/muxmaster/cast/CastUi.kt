@@ -453,6 +453,7 @@ fun ActiveCastControlBar(
     onPickSubtitle: () -> Unit = {},
     onRemoveSubtitle: () -> Unit = {},
     onSelectAudioTrack: (Long) -> Unit = {},
+    onSelectSubtitleTrack: (Long?) -> Unit = {},
     onTogglePlayAudioOnPhone: (Boolean) -> Unit = {},
     onPhoneAudioDelayChange: (Long) -> Unit = {},
     onSyncPhoneAudio: () -> Unit = {},
@@ -483,22 +484,25 @@ fun ActiveCastControlBar(
             0f
         }
 
+        val devName = playbackState.activeDevice?.name ?: "TV Cihazı"
+        val isConnecting = playbackState.connectionState == CastConnectionState.CONNECTING
+
         Surface(
-            shape = RoundedCornerShape(18.dp),
-            tonalElevation = 6.dp,
-            shadowElevation = 10.dp,
-            color = CastPanelBg.copy(alpha = 0.96f),
+            shape = RoundedCornerShape(20.dp),
+            tonalElevation = 4.dp,
+            shadowElevation = 8.dp,
+            color = Color(0xFF161A22),
             contentColor = Color.White,
             modifier = Modifier
                 .fillMaxWidth()
-                .border(1.dp, CastBorder, RoundedCornerShape(18.dp))
+                .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(20.dp))
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
-                // 1. Üst Başlık Satırı: Cihaz adı + mod rozeti + sağ üstte canlı aktarım hızı kutucuğu
+                // 1. Başlık + Bağlı TV adı
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
@@ -509,9 +513,8 @@ fun ActiveCastControlBar(
                         tint = CastAccent,
                         modifier = Modifier.size(20.dp)
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        val devName = playbackState.activeDevice?.name ?: "TV Cihazı"
                         Text(
                             text = playbackState.mediaTitle.ifBlank { devName },
                             style = MaterialTheme.typography.bodyMedium,
@@ -520,73 +523,29 @@ fun ActiveCastControlBar(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = devName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = CastMutedText,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            val (modeText, modeColor) = when {
-                                playbackState.connectionState == CastConnectionState.CONNECTING ->
-                                    "Bağlanılıyor..." to CastProxyAmber
-                                playbackState.isDirectUrl ->
-                                    "TV'ye doğrudan bağlı" to CastDirectGreen
-                                else ->
-                                    "Telefon üzerinden aktarılıyor" to CastAccent
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = modeColor.copy(alpha = 0.16f)
-                            ) {
-                                Text(
-                                    text = modeText,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = modeColor,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    // Canlı aktarım hızı kutucuğu (telefon üzerinden aktarılırken veya veri akışı varken)
-                    val showRateBadge = playbackState.connectionState == CastConnectionState.CONNECTED &&
-                        (!playbackState.isDirectUrl || playbackState.transferRateBytesPerSec > 0L)
-                    if (showRateBadge) {
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = CastCardBg,
-                            modifier = Modifier.border(1.dp, CastBorder, RoundedCornerShape(8.dp))
-                        ) {
-                            Text(
-                                text = formatTransferRate(playbackState.transferRateBytesPerSec),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = CastAccent,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
+                        Text(
+                            text = if (isConnecting) "$devName · Bağlanılıyor..." else devName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CastMutedText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
 
-                if (playbackState.connectionState == CastConnectionState.CONNECTING || playbackState.isBuffering) {
+                if (isConnecting || playbackState.isBuffering) {
                     LinearProgressIndicator(
                         color = CastAccent,
-                        trackColor = CastBorder,
+                        trackColor = Color.White.copy(alpha = 0.08f),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 6.dp)
-                            .height(3.dp)
+                            .padding(top = 8.dp)
+                            .height(2.dp)
                     )
                 }
 
-                // 2. Seekbar + sol/sağ zaman
-                Spacer(modifier = Modifier.height(4.dp))
+                // 2. Seek slider + zamanlar
+                Spacer(modifier = Modifier.height(6.dp))
                 Slider(
                     value = sliderValue,
                     enabled = durationMs > 0L,
@@ -601,13 +560,13 @@ fun ActiveCastControlBar(
                         }
                     },
                     colors = SliderDefaults.colors(
-                        thumbColor = CastAccent,
+                        thumbColor = Color.White,
                         activeTrackColor = CastAccent,
-                        inactiveTrackColor = CastBorder
+                        inactiveTrackColor = Color.White.copy(alpha = 0.14f)
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(28.dp)
+                        .height(26.dp)
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -630,108 +589,31 @@ fun ActiveCastControlBar(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
-                // 3. 4 Hızlı Aksiyon Butonu Satırı
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    CastQuickActionButton(
-                        icon = Icons.Rounded.Subtitles,
-                        label = "Altyazılar",
-                        active = playbackState.hasSubtitle,
-                        onClick = { activePopup = CastControlPopup.SUBTITLES },
-                        modifier = Modifier.weight(1f)
-                    )
-                    CastQuickActionButton(
-                        icon = Icons.Rounded.GraphicEq,
-                        label = "Ses Parçaları",
-                        active = playbackState.audioTracks.size > 1,
-                        onClick = { activePopup = CastControlPopup.AUDIO_TRACKS },
-                        modifier = Modifier.weight(1f)
-                    )
-                    CastQuickActionButton(
-                        icon = Icons.Rounded.Headphones,
-                        label = "Telefonda Ses",
-                        active = playbackState.playAudioOnPhone,
-                        onClick = { activePopup = CastControlPopup.PHONE_AUDIO },
-                        modifier = Modifier.weight(1f)
-                    )
-                    CastQuickActionButton(
-                        icon = if (playbackState.isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
-                        label = if (playbackState.isMuted) "Sessiz" else "Ses %${(playbackState.volume * 100).toInt()}",
-                        active = playbackState.isMuted,
-                        onClick = { activePopup = CastControlPopup.VOLUME },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // 4. Orta Atlama Satırı (-15sn / +15sn)
+                // 3. Ortalanmış -10s / Oynat-Duraklat / +10s
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    SeekStepChip(
-                        icon = Icons.Rounded.Replay10,
-                        label = "-15sn",
-                        onClick = {
-                            val target = (currentMs - 15_000L).coerceAtLeast(0L)
-                            onSeekTo(target)
-                        }
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    SeekStepChip(
-                        icon = Icons.Rounded.Forward10,
-                        label = "+15sn",
-                        onClick = {
-                            val maxPos = if (durationMs > 0L) durationMs else Long.MAX_VALUE
-                            val target = (currentMs + 15_000L).coerceAtMost(maxPos)
-                            onSeekTo(target)
-                        }
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // 5. Alt Ana Kontrol Satırı: Hız | Büyük Oynat/Duraklat | Durdur | Tekrarla (Loop)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // Oynatma Hızı seçici
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(CastCardBg)
-                            .border(1.dp, CastBorder, RoundedCornerShape(10.dp))
-                            .clickable { activePopup = CastControlPopup.SPEED }
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    IconButton(
+                        onClick = { onSeekTo((currentMs - 10_000L).coerceAtLeast(0L)) },
+                        modifier = Modifier.size(44.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Speed,
-                            contentDescription = "Oynatma Hızı",
-                            tint = if (playbackState.playbackRate != 1f) CastAccent else CastMutedText,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = formatRateLabel(playbackState.playbackRate),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (playbackState.playbackRate != 1f) CastAccent else Color.White
+                            imageVector = Icons.Rounded.Replay10,
+                            contentDescription = "10 saniye geri",
+                            tint = Color.White.copy(alpha = 0.88f),
+                            modifier = Modifier.size(26.dp)
                         )
                     }
 
-                    // Büyük yuvarlak Oynat / Duraklat
+                    Spacer(modifier = Modifier.width(20.dp))
+
                     Box(
                         modifier = Modifier
-                            .size(50.dp)
+                            .size(52.dp)
                             .clip(CircleShape)
                             .background(CastAccent)
                             .clickable(onClick = onPlayPause),
@@ -740,61 +622,82 @@ fun ActiveCastControlBar(
                         Icon(
                             imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = if (playbackState.isPlaying) "Duraklat" else "Oynat",
-                            tint = CastPanelBg,
+                            tint = Color(0xFF10141C),
                             modifier = Modifier.size(28.dp)
                         )
                     }
 
-                    // Durdur (Stop)
-                    IconButton(
-                        onClick = onStop,
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFFFF6B6B).copy(alpha = 0.16f))
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Stop,
-                            contentDescription = "Durdur",
-                            tint = Color(0xFFFF6B6B),
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                    Spacer(modifier = Modifier.width(20.dp))
 
-                    // Tekrarla (Loop) toggle
                     IconButton(
-                        onClick = onToggleLoop,
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (playbackState.isLooping) CastAccent.copy(alpha = 0.22f)
-                                else CastCardBg
-                            )
-                            .border(
-                                1.dp,
-                                if (playbackState.isLooping) CastAccent else CastBorder,
-                                CircleShape
-                            )
+                        onClick = {
+                            val maxPos = if (durationMs > 0L) durationMs else Long.MAX_VALUE
+                            onSeekTo((currentMs + 10_000L).coerceAtMost(maxPos))
+                        },
+                        modifier = Modifier.size(44.dp)
                     ) {
                         Icon(
-                            imageVector = if (playbackState.isLooping) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
-                            contentDescription = "Tekrarla",
-                            tint = if (playbackState.isLooping) CastAccent else CastMutedText,
-                            modifier = Modifier.size(20.dp)
+                            imageVector = Icons.Rounded.Forward10,
+                            contentDescription = "10 saniye ileri",
+                            tint = Color.White.copy(alpha = 0.88f),
+                            modifier = Modifier.size(26.dp)
                         )
                     }
                 }
+
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // 4. Kompakt alt araç satırı: Ses Parçası | Altyazı | Ses Seviyesi | Durdur
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CastCompactAction(
+                        icon = Icons.Rounded.GraphicEq,
+                        label = "Ses",
+                        tint = if (playbackState.audioTracks.size > 1) CastAccent else CastMutedText,
+                        onClick = { activePopup = CastControlPopup.AUDIO_TRACKS },
+                        modifier = Modifier.weight(1f)
+                    )
+                    CastCompactAction(
+                        icon = Icons.Rounded.Subtitles,
+                        label = "Altyazı",
+                        tint = if (playbackState.hasSubtitle) CastAccent else CastMutedText,
+                        onClick = { activePopup = CastControlPopup.SUBTITLES },
+                        modifier = Modifier.weight(1f)
+                    )
+                    CastCompactAction(
+                        icon = if (playbackState.isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                        label = if (playbackState.isMuted) "Sessiz" else "%${(playbackState.volume * 100).toInt()}",
+                        tint = if (playbackState.isMuted) Color(0xFFE57373) else CastMutedText,
+                        onClick = { activePopup = CastControlPopup.VOLUME },
+                        modifier = Modifier.weight(1f)
+                    )
+                    CastCompactAction(
+                        icon = Icons.Rounded.Stop,
+                        label = "Durdur",
+                        tint = Color(0xFFE57373),
+                        onClick = onStop,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
-
-        // --- Popup Diyaloglar (Hepsi FLAG_DIM_BEHIND temizlenmiş & animasyonsuz) ---
 
         when (activePopup) {
             CastControlPopup.SUBTITLES -> {
                 SubtitleCastDialog(
                     hasSubtitle = playbackState.hasSubtitle,
                     subtitleLabel = playbackState.subtitleLabel,
+                    tracks = playbackState.subtitleTracks,
+                    activeTrackId = playbackState.activeSubtitleTrackId,
+                    onSelectTrack = { id ->
+                        activePopup = CastControlPopup.NONE
+                        onSelectSubtitleTrack(id)
+                    },
                     onPickSubtitle = {
                         activePopup = CastControlPopup.NONE
                         onPickSubtitle()
@@ -819,17 +722,6 @@ fun ActiveCastControlBar(
                 )
             }
 
-            CastControlPopup.PHONE_AUDIO -> {
-                PhoneAudioSyncDialog(
-                    enabled = playbackState.playAudioOnPhone,
-                    delayMs = playbackState.phoneAudioDelayMs,
-                    onToggle = onTogglePlayAudioOnPhone,
-                    onDelayChange = onPhoneAudioDelayChange,
-                    onSync = onSyncPhoneAudio,
-                    onDismiss = { activePopup = CastControlPopup.NONE }
-                )
-            }
-
             CastControlPopup.VOLUME -> {
                 TvVolumeCastDialog(
                     volume = playbackState.volume,
@@ -842,6 +734,17 @@ fun ActiveCastControlBar(
                             onVolumeChange(0f)
                         }
                     },
+                    onDismiss = { activePopup = CastControlPopup.NONE }
+                )
+            }
+
+            CastControlPopup.PHONE_AUDIO -> {
+                PhoneAudioSyncDialog(
+                    enabled = playbackState.playAudioOnPhone,
+                    delayMs = playbackState.phoneAudioDelayMs,
+                    onToggle = onTogglePlayAudioOnPhone,
+                    onDelayChange = onPhoneAudioDelayChange,
+                    onSync = onSyncPhoneAudio,
                     onDismiss = { activePopup = CastControlPopup.NONE }
                 )
             }
@@ -863,72 +766,34 @@ fun ActiveCastControlBar(
 }
 
 @Composable
-private fun CastQuickActionButton(
+private fun CastCompactAction(
     icon: ImageVector,
     label: String,
-    active: Boolean,
+    tint: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val bg = if (active) CastAccent.copy(alpha = 0.18f) else CastCardBg
-    val border = if (active) CastAccent else CastBorder
-    val tint = if (active) CastAccent else Color.White
-
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(bg)
-            .border(1.dp, border, RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 7.dp)
+            .padding(vertical = 6.dp, horizontal = 4.dp)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
             tint = tint,
-            modifier = Modifier.size(18.dp)
+            modifier = Modifier.size(20.dp)
         )
         Spacer(modifier = Modifier.height(3.dp))
         Text(
             text = label,
-            fontSize = 10.sp,
-            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (active) CastAccent else CastMutedText,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = tint,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-@Composable
-private fun SeekStepChip(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit
-) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(CastCardBg)
-            .border(1.dp, CastBorder, RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 6.dp)
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = Color.White,
-            modifier = Modifier.size(16.dp)
-        )
-        Spacer(modifier = Modifier.width(5.dp))
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            color = Color.White
         )
     }
 }
@@ -937,6 +802,9 @@ private fun SeekStepChip(
 private fun SubtitleCastDialog(
     hasSubtitle: Boolean,
     subtitleLabel: String?,
+    tracks: List<CastTrackInfo>,
+    activeTrackId: Long?,
+    onSelectTrack: (Long?) -> Unit,
     onPickSubtitle: () -> Unit,
     onRemoveSubtitle: () -> Unit,
     onDismiss: () -> Unit
@@ -955,7 +823,7 @@ private fun SubtitleCastDialog(
                     Icon(Icons.Rounded.Subtitles, contentDescription = null, tint = CastAccent)
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Altyazı Yönetimi",
+                        text = "Altyazılar",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.weight(1f)
@@ -972,6 +840,61 @@ private fun SubtitleCastDialog(
                         color = CastAccent
                     )
                 }
+                if (tracks.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 200.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        item(key = -1L) {
+                            val offSelected = !hasSubtitle && activeTrackId == null
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (offSelected) CastAccent.copy(alpha = 0.14f) else CastCardBg)
+                                    .clickable { onSelectTrack(null) }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                RadioButton(selected = offSelected, onClick = { onSelectTrack(null) })
+                                Spacer(Modifier.width(6.dp))
+                                Text("Kapalı", style = MaterialTheme.typography.bodySmall, color = Color.White)
+                            }
+                        }
+                        items(tracks, key = { it.id }) { track ->
+                            val selected = track.isSelected || (activeTrackId != null && activeTrackId == track.id)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) CastAccent.copy(alpha = 0.14f) else CastCardBg)
+                                    .clickable { onSelectTrack(track.id) }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                RadioButton(selected = selected, onClick = { onSelectTrack(track.id) })
+                                Spacer(Modifier.width(6.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = track.name.ifBlank { "Altyazı #${track.id}" },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White
+                                    )
+                                    if (!track.language.isNullOrBlank()) {
+                                        Text(
+                                            text = track.language.uppercase(Locale.US),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = CastMutedText
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(12.dp))
                 Button(
                     onClick = onPickSubtitle,
@@ -983,13 +906,13 @@ private fun SubtitleCastDialog(
                 ) {
                     Icon(Icons.Rounded.Subtitles, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Altyazı Seç (.srt/.vtt/.ass)", fontWeight = FontWeight.SemiBold)
+                    Text("Dosyadan Seç (.srt/.vtt/.ass)", fontWeight = FontWeight.SemiBold)
                 }
                 if (hasSubtitle) {
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(
                         onClick = onRemoveSubtitle,
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFF6B6B)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFE57373)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Rounded.SubtitlesOff, contentDescription = null, modifier = Modifier.size(18.dp))

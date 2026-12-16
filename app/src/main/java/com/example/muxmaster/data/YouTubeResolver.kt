@@ -84,7 +84,8 @@ data class YouTubeQuality(
     val m4aAudioUrl: String? = null,
     val m4aAudioCacheKey: String? = null,
     val fallbackPairs: List<YouTubeStreamPair> = emptyList(),
-    val hlsManifestUrl: String? = null
+    val hlsManifestUrl: String? = null,
+    val fallbackMuxedUrl: String? = null
 ) {
     /**
      * TV Cast için (videoUrl, audioUrl) çiftini döner.
@@ -528,14 +529,49 @@ object YouTubeResolver {
             }
         }
 
+        val bestMuxedMp4Url: String? = run {
+            val npMuxed = info?.videoStreams
+                ?.filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
+                ?.sortedWith(
+                    compareBy<VideoStream> { if (containerExtensionForUrl(it.content) == "mp4") 0 else 1 }
+                        .thenByDescending { parseHeight(it.resolution) }
+                        .thenByDescending { it.bitrate }
+                )
+                ?.firstOrNull()
+                ?.content
+            if (npMuxed != null) {
+                npMuxed
+            } else {
+                innertubeClients.asSequence()
+                    .mapNotNull { it.first }
+                    .flatMap { it.formats.asSequence() }
+                    .filter { it.isVideo && it.isMuxed && it.url.isNotBlank() }
+                    .sortedWith(
+                        compareBy<VrRawFormat> { if (containerExtensionForUrl(it.url) == "mp4") 0 else 1 }
+                            .thenByDescending { it.height }
+                            .thenByDescending { it.bitrateBps }
+                    )
+                    .firstOrNull()
+                    ?.url
+            }
+        }
+
         val list = byKey.values
             .map { q ->
+                val resolvedFallbackMuxed = q.fallbackMuxedUrl
+                    ?: if (q.isMuxed && !q.isHls) q.videoUrl else bestMuxedMp4Url
                 if (!hls.isNullOrBlank() && !q.isHls) {
                     q.copy(
                         fallbackPairs = q.fallbackPairs + YouTubeStreamPair(hls, null, isMuxed = true, isHls = true),
-                        hlsManifestUrl = hls
+                        hlsManifestUrl = q.hlsManifestUrl ?: hls,
+                        fallbackMuxedUrl = resolvedFallbackMuxed
                     )
-                } else q.copy(hlsManifestUrl = q.hlsManifestUrl ?: hls)
+                } else {
+                    q.copy(
+                        hlsManifestUrl = q.hlsManifestUrl ?: hls,
+                        fallbackMuxedUrl = resolvedFallbackMuxed
+                    )
+                }
             }
             .sortedWith(
                 compareByDescending<YouTubeQuality> { it.height }

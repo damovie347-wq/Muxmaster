@@ -18,6 +18,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Google Cast, DLNA (SSDP + SOAP) ve AirPlay protokollerini tek bir arayüz arkasında birleştiren
@@ -74,17 +75,34 @@ class UnifiedCastManager(context: Context) {
                 positionMs: Long,
                 durationMs: Long,
                 audioTracks: List<CastTrackInfo>,
-                activeAudioTrackId: Long?
+                activeAudioTrackId: Long?,
+                subtitleTracks: List<CastTrackInfo>,
+                activeSubtitleTrackId: Long?
             ) {
                 if (_playbackState.value.activeDevice?.protocol == CastProtocol.GOOGLE_CAST) {
                     _playbackState.update { state ->
+                        val mergedAudio = when {
+                            audioTracks.size > 1 -> audioTracks
+                            state.audioTracks.isEmpty() && audioTracks.isNotEmpty() -> audioTracks
+                            else -> state.audioTracks
+                        }
+                        val mergedSubtitles = if (subtitleTracks.isEmpty()) {
+                            state.subtitleTracks
+                        } else {
+                            val byId = LinkedHashMap<Long, CastTrackInfo>()
+                            for (t in state.subtitleTracks) byId[t.id] = t
+                            for (t in subtitleTracks) byId[t.id] = t
+                            byId.values.toList()
+                        }
                         state.copy(
                             isPlaying = isPlaying,
                             isBuffering = isBuffering,
                             positionMs = positionMs,
                             durationMs = if (durationMs > 0L) durationMs else state.durationMs,
-                            audioTracks = if (audioTracks.isNotEmpty()) audioTracks else state.audioTracks,
-                            activeAudioTrackId = activeAudioTrackId ?: state.activeAudioTrackId
+                            audioTracks = mergedAudio,
+                            activeAudioTrackId = activeAudioTrackId ?: state.activeAudioTrackId,
+                            subtitleTracks = mergedSubtitles,
+                            activeSubtitleTrackId = activeSubtitleTrackId ?: state.activeSubtitleTrackId
                         )
                     }
                 }
@@ -176,11 +194,31 @@ class UnifiedCastManager(context: Context) {
         val scheme = request.mediaUri.scheme?.lowercase(Locale.US)
         val isHttp = scheme == "http" || scheme == "https"
         val hasSeparateAudio = !request.audioUrl.isNullOrBlank() && isHttp
+        val fallbackMuxed = request.fallbackMuxedUrl?.takeIf { it.isNotBlank() }
+
+        // VP9/AV1 veya Opus DASH akışında fMP4 remux başarısız olacaksa doğrudan muxed MP4 yedeğe geç
+        if (hasSeparateAudio && fallbackMuxed != null &&
+            ZeroCopyCastServer.isRemuxLikelyIncompatible(request.mediaUri.toString(), request.audioUrl)
+        ) {
+            return castMediaInternal(
+                device = device,
+                request = request.copy(
+                    mediaUri = Uri.parse(fallbackMuxed),
+                    audioUrl = null,
+                    fallbackMuxedUrl = null,
+                    mimeType = "video/mp4"
+                )
+            )
+        }
         val isDirectUrl = isHttp &&
             !isLoopbackHost(request.mediaUri) &&
             !request.routeThroughPhone &&
             request.headers.isEmpty() &&
             !hasSeparateAudio
+
+        val seededAudioId = request.initialAudioTracks.firstOrNull { it.isSelected }?.id
+            ?: request.initialAudioTracks.firstOrNull()?.id
+        val seededSubId = request.initialSubtitleTracks.firstOrNull { it.isSelected }?.id
 
         _playbackState.value = CastPlaybackState(
             connectionState = CastConnectionState.CONNECTING,
@@ -189,8 +227,34 @@ class UnifiedCastManager(context: Context) {
             isBuffering = true,
             positionMs = request.startPositionMs,
             durationMs = request.durationMs,
-            isDirectUrl = isDirectUrl
+            isDirectUrl = isDirectUrl,
+            audioTracks = request.initialAudioTracks,
+            activeAudioTrackId = seededAudioId,
+            subtitleTracks = request.initialSubtitleTracks,
+            activeSubtitleTrackId = seededSubId
         )
+
+        val fallbackTriggered = AtomicBoolean(false)
+        fun launchMuxedFallbackIfAvailable(): Boolean {
+            if (fallbackMuxed == null || !fallbackTriggered.compareAndSet(false, true)) return false
+            scope.launch {
+                castMediaInternal(
+                    device = device,
+                    request = request.copy(
+                        mediaUri = Uri.parse(fallbackMuxed),
+                        audioUrl = null,
+                        fallbackMuxedUrl = null,
+                        mimeType = "video/mp4"
+                    )
+                )
+            }
+            return true
+        }
+        server.onRemuxFailed = if (hasSeparateAudio && fallbackMuxed != null) {
+            { launchMuxedFallbackIfAvailable() }
+        } else {
+            null
+        }
 
         val (streamUrl, subtitleUrl) = try {
             withContext(Dispatchers.IO) {
@@ -280,6 +344,21 @@ class UnifiedCastManager(context: Context) {
             }
         }
 
+        if (castResult.isFailure && hasSeparateAudio && fallbackMuxed != null &&
+            fallbackTriggered.compareAndSet(false, true)
+        ) {
+            server.onRemuxFailed = null
+            return castMediaInternal(
+                device = device,
+                request = request.copy(
+                    mediaUri = Uri.parse(fallbackMuxed),
+                    audioUrl = null,
+                    fallbackMuxedUrl = null,
+                    mimeType = "video/mp4"
+                )
+            )
+        }
+
         return castResult.fold(
             onSuccess = {
                 val hasSub = !subtitleUrl.isNullOrBlank()
@@ -305,6 +384,7 @@ class UnifiedCastManager(context: Context) {
                 Result.success(Unit)
             },
             onFailure = { err ->
+                server.onRemuxFailed = null
                 CastForegroundService.stop(appContext)
                 server.clearMedia()
                 _playbackState.update {
@@ -401,18 +481,143 @@ class UnifiedCastManager(context: Context) {
     }
 
     /**
-     * Google Cast oturumunda aktif ses izini değiştirir.
+     * Aktif ses izini değiştirir. Google Cast alıcısı izi doğrudan tanıyorsa alıcıda değiştirir;
+     * DLNA veya dahili çoklu sesli MKV/MP4 akışlarda seçilen ses iziyle canlı remux başlatır.
      */
     fun selectAudioTrack(trackId: Long) {
-        val device = _playbackState.value.activeDevice ?: return
-        if (device.protocol == CastProtocol.GOOGLE_CAST) {
-            googleCastBridge.setActiveAudioTrack(trackId)
-        }
-        _playbackState.update { state ->
-            state.copy(
+        val state = _playbackState.value
+        val device = state.activeDevice ?: return
+
+        _playbackState.update { s ->
+            s.copy(
                 activeAudioTrackId = trackId,
-                audioTracks = state.audioTracks.map { it.copy(isSelected = it.id == trackId) }
+                audioTracks = s.audioTracks.map { it.copy(isSelected = it.id == trackId) }
             )
+        }
+
+        if (device.protocol == CastProtocol.GOOGLE_CAST && googleCastBridge.hasMediaTrack(trackId)) {
+            googleCastBridge.setActiveAudioTrack(trackId)
+            return
+        }
+
+        val req = lastRequest ?: return
+        val audioIndex = state.audioTracks.indexOfFirst { it.id == trackId }
+            .let { if (it >= 0) it else trackId.toInt().coerceAtLeast(0) }
+        val resumePosMs = state.positionMs.coerceAtLeast(0L)
+
+        scope.launch {
+            _playbackState.update { it.copy(isBuffering = true) }
+            val (remuxUrl, subUrl) = withContext(Dispatchers.IO) {
+                server.start()
+                server.registerAudioTrackRemux(req, audioIndex, resumePosMs)
+            }
+            lastMimeType = "video/mp4"
+            CastForegroundService.start(appContext, device.name, state.mediaTitle)
+
+            val result: Result<Unit> = when (device.protocol) {
+                CastProtocol.GOOGLE_CAST -> {
+                    googleCastBridge.castMedia(
+                        device = device,
+                        streamUrl = remuxUrl,
+                        title = state.mediaTitle,
+                        mimeType = "video/mp4",
+                        subtitleUrl = subUrl ?: state.subtitleUrl,
+                        subtitleLanguage = req.subtitleLanguage,
+                        subtitleLabel = state.subtitleLabel ?: req.subtitleLabel,
+                        startPositionMs = 0L
+                    )
+                }
+                CastProtocol.DLNA -> {
+                    val setRes = dlnaController.setAVTransportURIResult(
+                        device = device,
+                        mediaUrl = remuxUrl,
+                        title = state.mediaTitle,
+                        mimeType = "video/mp4",
+                        subtitleUrl = subUrl ?: state.subtitleUrl
+                    )
+                    if (setRes.isFailure) {
+                        setRes
+                    } else {
+                        delay(200L)
+                        dlnaController.playResult(device)
+                    }
+                }
+                CastProtocol.AIRPLAY -> {
+                    airPlayDiscovery.playUrl(device, remuxUrl, 0.0)
+                }
+            }
+
+            result.fold(
+                onSuccess = {
+                    _playbackState.update {
+                        it.copy(
+                            isBuffering = false,
+                            isPlaying = true,
+                            isDirectUrl = false,
+                            streamUrl = remuxUrl
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _playbackState.update {
+                        it.copy(
+                            isBuffering = false,
+                            errorMessage = err.message ?: "Ses izi değiştirilemedi"
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    /**
+     * Aktif altyazı izini seçer veya kapatır (`trackId == null`).
+     * Google Cast alıcı izlerini doğrudan değiştirir; dahili MKV/MP4 altyazılarını ise
+     * FFmpegKit ile WebVTT'ye çıkarıp canlı olarak TV'ye gönderir.
+     */
+    fun selectSubtitleTrack(trackId: Long?) {
+        val state = _playbackState.value
+        val device = state.activeDevice ?: return
+
+        if (trackId == null) {
+            _playbackState.update { s ->
+                s.copy(
+                    activeSubtitleTrackId = null,
+                    subtitleTracks = s.subtitleTracks.map { it.copy(isSelected = false) }
+                )
+            }
+            removeSubtitle()
+            return
+        }
+
+        val track = state.subtitleTracks.firstOrNull { it.id == trackId }
+        _playbackState.update { s ->
+            s.copy(
+                activeSubtitleTrackId = trackId,
+                subtitleTracks = s.subtitleTracks.map { it.copy(isSelected = it.id == trackId) }
+            )
+        }
+
+        if (device.protocol == CastProtocol.GOOGLE_CAST && googleCastBridge.hasMediaTrack(trackId)) {
+            googleCastBridge.setActiveSubtitleTrack(trackId)
+            _playbackState.update {
+                it.copy(
+                    hasSubtitle = true,
+                    subtitleLabel = track?.name ?: "Altyazı"
+                )
+            }
+            return
+        }
+
+        val req = lastRequest ?: return
+        val subIndex = state.subtitleTracks.indexOfFirst { it.id == trackId }
+            .let { if (it >= 0) it else trackId.toInt().coerceAtLeast(0) }
+
+        scope.launch {
+            val vttFile = withContext(Dispatchers.IO) {
+                server.extractSubtitleToVttFile(req.mediaUri, subIndex, req.headers)
+            } ?: return@launch
+            updateSubtitle(Uri.fromFile(vttFile), track?.name ?: "Altyazı #$trackId")
         }
     }
 
@@ -488,7 +693,9 @@ class UnifiedCastManager(context: Context) {
             it.copy(
                 subtitleUrl = null,
                 hasSubtitle = false,
-                subtitleLabel = null
+                subtitleLabel = null,
+                activeSubtitleTrackId = null,
+                subtitleTracks = it.subtitleTracks.map { t -> t.copy(isSelected = false) }
             )
         }
         if (device.protocol == CastProtocol.GOOGLE_CAST) {
@@ -578,6 +785,7 @@ class UnifiedCastManager(context: Context) {
         pollingJob?.cancel()
         pollingJob = null
         lastRequest = null
+        server.onRemuxFailed = null
         CastForegroundService.stop(appContext)
         server.stop()
         _playbackState.value = CastPlaybackState()
