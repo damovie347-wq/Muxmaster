@@ -186,6 +186,7 @@ import com.example.muxmaster.data.PlayerPerf
 import com.example.muxmaster.data.ScrubSeeker
 import com.example.muxmaster.data.YouTubeAudioPreference
 import com.example.muxmaster.data.YouTubeHdrPreference
+import com.example.muxmaster.data.YouTubeAudioTrack
 import com.example.muxmaster.data.YouTubeQuality
 import com.example.muxmaster.data.YouTubeChunkedDataSource
 import androidx.compose.material.icons.filled.Cast
@@ -2833,6 +2834,9 @@ internal fun TrackMenuButtons(
     youtubeAudioUrl: String? = null,
     youtubeOpusUrl: String? = null,
     youtubeM4aUrl: String? = null,
+    youtubeAudioTracks: List<YouTubeAudioTrack> = emptyList(),
+    selectedYoutubeAudioTrackId: String? = null,
+    onSelectYoutubeAudioTrack: ((YouTubeAudioTrack) -> Unit)? = null,
     onMenuState: (Boolean) -> Unit = {}
 ) {
     val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
@@ -2960,6 +2964,28 @@ internal fun TrackMenuButtons(
                 }
             )
             HorizontalDivider()
+            if (youtubeAudioTracks.size > 1 && onSelectYoutubeAudioTrack != null) {
+                youtubeAudioTracks.forEach { ytTrack ->
+                    val isSel = ytTrack.id == selectedYoutubeAudioTrackId
+                    val label = if (ytTrack.isOriginal &&
+                        !ytTrack.displayName.contains("original", ignoreCase = true) &&
+                        !ytTrack.displayName.contains("orijinal", ignoreCase = true)
+                    ) {
+                        "${ytTrack.displayName} (Orijinal)"
+                    } else {
+                        ytTrack.displayName
+                    }
+                    DropdownMenuItem(
+                        text = { Text(label, fontSize = 14.sp) },
+                        leadingIcon = { TickIcon(isSel) },
+                        onClick = {
+                            onSelectYoutubeAudioTrack(ytTrack)
+                            audioMenu = false
+                        }
+                    )
+                }
+                HorizontalDivider()
+            }
             DropdownMenuItem(
                 text = { Text("Kapalı") },
                 leadingIcon = { TickIcon(audioOff) },
@@ -6352,6 +6378,8 @@ internal class SlotPlayerHolder(
     var isYouTube: Boolean by mutableStateOf(false)
     var youtubeTitle: String? by mutableStateOf(null)
     var youtubeQualities: List<YouTubeQuality> by mutableStateOf(emptyList())
+    var youtubeAudioTracks: List<YouTubeAudioTrack> by mutableStateOf(emptyList())
+    var selectedYoutubeAudioTrackId: String? by mutableStateOf(null)
     var selectedQualityLabel: String? by mutableStateOf(null)
     var selectedQualityShort: String? by mutableStateOf(null)
     var showStatsForNerds: Boolean by mutableStateOf(false)
@@ -6864,6 +6892,8 @@ internal class SlotPlayerHolder(
         isYouTube = false
         youtubeTitle = null
         youtubeQualities = emptyList()
+        youtubeAudioTracks = emptyList()
+        selectedYoutubeAudioTrackId = null
         selectedQualityLabel = null
         selectedQualityShort = null
         activeVideoDecoder = "-"
@@ -6895,6 +6925,9 @@ internal class SlotPlayerHolder(
                 if (released || loadedUri != uri) return@launch
                 youtubeTitle = resolved.title
                 youtubeQualities = resolved.qualities
+                youtubeAudioTracks = resolved.audioTracks
+                selectedYoutubeAudioTrackId = resolved.audioTracks.firstOrNull { it.isOriginal }?.id
+                    ?: resolved.audioTracks.firstOrNull()?.id
                 val initial = YouTubeResolver.pickDefaultQuality(resolved.qualities, youtubeHdrPrefState.value)
                 selectedQualityLabel = initial.label
                 selectedQualityShort = initial.shortLabel
@@ -7103,10 +7136,14 @@ internal class SlotPlayerHolder(
         val videoFactory = DefaultMediaSourceFactory(videoDataSourceFactory, extractors)
             .setLoadErrorHandlingPolicy(loadErrorPolicy)
         val videoSource = videoFactory.createMediaSource(MediaItem.fromUri(activeVideoUrl))
-        val audioUrl = if (pairOverride != null) {
-            pairOverride.audioUrl
-        } else {
-            q.resolveAudio(
+        val selectedTrackAudioUrl = if (pairOverride == null && !activeIsMuxed) {
+            youtubeAudioTracks.firstOrNull { it.id == selectedYoutubeAudioTrackId }
+                ?.resolveUrl(youtubeAudioPrefState.value, YouTubeResolver.isOpusSupported())
+        } else null
+        val audioUrl = when {
+            pairOverride != null -> pairOverride.audioUrl
+            selectedTrackAudioUrl != null -> selectedTrackAudioUrl
+            else -> q.resolveAudio(
                 youtubeAudioPrefState.value,
                 YouTubeResolver.isOpusSupported()
             ).first
@@ -7152,6 +7189,19 @@ internal class SlotPlayerHolder(
     fun reloadYouTubeAudioPref(pref: YouTubeAudioPreference) {
         saveYouTubeAudioPref(appContext, pref)
         if (released || !isYouTube) return
+        val current = youtubeQualities.firstOrNull { it.label == selectedQualityLabel } ?: return
+        val resumePos = currentAccuratePosition().coerceAtLeast(0L)
+        val resumePlay = player.playWhenReady
+        buffering = true
+        errorText = null
+        setPlayerSourceWithExternal(appContext, player, resumePos.coerceAtLeast(0L)) { buildYouTubeMediaSource(current) }
+        player.prepare()
+        player.playWhenReady = resumePlay
+    }
+
+    fun selectYouTubeAudioTrack(track: YouTubeAudioTrack) {
+        if (released || !isYouTube || selectedYoutubeAudioTrackId == track.id) return
+        selectedYoutubeAudioTrackId = track.id
         val current = youtubeQualities.firstOrNull { it.label == selectedQualityLabel } ?: return
         val resumePos = currentAccuratePosition().coerceAtLeast(0L)
         val resumePlay = player.playWhenReady
@@ -8852,7 +8902,10 @@ private fun SingleOrFocusedPlayerContent(
                             sourceTitle = holder.youtubeTitle,
                             youtubeAudioUrl = activeYtAudio,
                             youtubeOpusUrl = ytOpus,
-                            youtubeM4aUrl = ytM4a
+                            youtubeM4aUrl = ytM4a,
+                            youtubeAudioTracks = if (holder.isYouTube) holder.youtubeAudioTracks else emptyList(),
+                            selectedYoutubeAudioTrackId = holder.selectedYoutubeAudioTrackId,
+                            onSelectYoutubeAudioTrack = { track -> holder.selectYouTubeAudioTrack(track) }
                         ) { onMenuOpen(it) }
                         IconButton(
                             onClick = {
@@ -9088,7 +9141,13 @@ private fun SingleOrFocusedPlayerContent(
                         it.codec == "H.264" && (!it.isMuxed && it.m4aAudioUrl != null || it.isMuxed)
                     } ?: rawSelectedQ
                 } else rawSelectedQ
-                val audioUrl = selectedQ?.resolveCastStream()?.second
+                val selectedYtAudioTrack = if (holder.isYouTube) {
+                    holder.youtubeAudioTracks.firstOrNull { it.id == holder.selectedYoutubeAudioTrackId }
+                        ?: holder.youtubeAudioTracks.firstOrNull { it.isOriginal }
+                        ?: holder.youtubeAudioTracks.firstOrNull()
+                } else null
+                val castPair = selectedQ?.resolveCastStream(selectedTrack = selectedYtAudioTrack)
+                val audioUrl = castPair?.second
                 val availableHlsManifestUrl = selectedQ?.hlsManifestUrl
                     ?: rawSelectedQ?.hlsManifestUrl
                     ?: holder.youtubeQualities.firstNotNullOfOrNull { it.hlsManifestUrl }
@@ -9096,7 +9155,7 @@ private fun SingleOrFocusedPlayerContent(
                     !selectedQ.isMuxed &&
                     availableHlsManifestUrl != null &&
                     audioUrl == null
-                val effectiveYtUrl = if (useYtHlsManifest) availableHlsManifestUrl else selectedQ?.videoUrl
+                val effectiveYtUrl = if (useYtHlsManifest) availableHlsManifestUrl else (castPair?.first ?: selectedQ?.videoUrl)
                 val targetUri = effectiveYtUrl?.let { Uri.parse(it) } ?: holder.loadedUri
                 if (targetUri != null) {
                     val sync = PlayerSyncRegistry.get(holder.player, context)

@@ -174,22 +174,34 @@ class DlnaController(private val context: Context) {
         // Önceki oturumdan kalan kilidi temizlemek için sessizce Stop dene
         runCatching { stop(device) }
 
-        val didl = buildDidlLiteMetadata(title, mediaUrl, mimeType, subtitleUrl)
-        val body = buildString {
-            append("<u:SetAVTransportURI xmlns:u=\"$AV_TRANSPORT_SERVICE\">")
-            append("<InstanceID>0</InstanceID>")
-            append("<CurrentURI>${escapeXml(mediaUrl)}</CurrentURI>")
-            append("<CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>")
-            append("</u:SetAVTransportURI>")
+        // Vestel PF9090 ve katı UPnP TV'ler için kademeli DIDL-Lite uyumluluk denemeleri:
+        // 1) Tam DLNA bayrakları + altyazı, 2) Basit MIME + altyazısız, 3) Genel wildcard (*), 4) Boş metadata
+        val metadataCandidates = listOf(
+            buildDidlLiteMetadata(title, mediaUrl, mimeType, subtitleUrl, includeDlnaFeatures = true),
+            buildDidlLiteMetadata(title, mediaUrl, mimeType, subtitleUrl = null, includeDlnaFeatures = false),
+            buildDidlLiteMetadata(title, mediaUrl, mimeType = "*", subtitleUrl = null, includeDlnaFeatures = false),
+            ""
+        ).distinct()
+
+        var lastError: String? = null
+        val safeMediaUrl = escapeXml(mediaUrl)
+        for (didl in metadataCandidates) {
+            val body = buildString {
+                append("<u:SetAVTransportURI xmlns:u=\"$AV_TRANSPORT_SERVICE\">")
+                append("<InstanceID>0</InstanceID>")
+                append("<CurrentURI>$safeMediaUrl</CurrentURI>")
+                append("<CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>")
+                append("</u:SetAVTransportURI>")
+            }
+            val res = sendSoapActionDetailed(controlUrl, AV_TRANSPORT_SERVICE, "SetAVTransportURI", body)
+            if (res.success) {
+                return@withContext Result.success(Unit)
+            }
+            lastError = res.errorReason
         }
-        val res = sendSoapActionDetailed(controlUrl, AV_TRANSPORT_SERVICE, "SetAVTransportURI", body)
-        if (res.success) {
-            Result.success(Unit)
-        } else {
-            Result.failure(
-                IllegalStateException("DLNA SetAVTransportURI başarısız: ${res.errorReason ?: "Bilinmeyen SOAP hatası"}")
-            )
-        }
+        Result.failure(
+            IllegalStateException("DLNA SetAVTransportURI başarısız: ${lastError ?: "Bilinmeyen SOAP hatası"}")
+        )
     }
 
     suspend fun play(device: CastDevice): Boolean = playResult(device).isSuccess
@@ -477,12 +489,16 @@ class DlnaController(private val context: Context) {
         title: String,
         mediaUrl: String,
         mimeType: String,
-        subtitleUrl: String?
+        subtitleUrl: String?,
+        includeDlnaFeatures: Boolean = true
     ): String {
         val safeTitle = escapeXml(title)
         val safeUrl = escapeXml(mediaUrl)
-        val subTag = if (!subtitleUrl.isNullOrBlank()) {
-            val safeSub = escapeXml(subtitleUrl)
+        val fourthField = if (includeDlnaFeatures) DLNA_PROTOCOL_FEATURES else "*"
+        val hasSub = !subtitleUrl.isNullOrBlank()
+        val secNs = if (hasSub) "\n                       xmlns:sec=\"http://www.sec.co.kr/\"" else ""
+        val subTag = if (hasSub) {
+            val safeSub = escapeXml(subtitleUrl!!)
             """
             <res protocolInfo="http-get:*:text/vtt:*">$safeSub</res>
             <sec:CaptionInfoEx sec:type="vtt">$safeSub</sec:CaptionInfoEx>
@@ -494,12 +510,11 @@ class DlnaController(private val context: Context) {
         return """
             <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
                        xmlns:dc="http://purl.org/dc/elements/1.1/"
-                       xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"
-                       xmlns:sec="http://www.sec.co.kr/">
+                       xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"$secNs>
                 <item id="0" parentID="-1" restricted="1">
                     <dc:title>$safeTitle</dc:title>
                     <upnp:class>object.item.videoItem</upnp:class>
-                    <res protocolInfo="http-get:*:$mimeType:$DLNA_PROTOCOL_FEATURES">$safeUrl</res>
+                    <res protocolInfo="http-get:*:$mimeType:$fourthField">$safeUrl</res>
                     $subTag
                 </item>
             </DIDL-Lite>

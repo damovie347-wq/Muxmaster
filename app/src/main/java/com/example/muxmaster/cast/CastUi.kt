@@ -653,7 +653,7 @@ fun ActiveCastControlBar(
                 HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // 4. Kompakt alt araç satırı: Ses Parçası | Altyazı | Ses Seviyesi | Durdur
+                // 4. Kompakt alt araç satırı: Ses Parçası | Altyazı | Hız | Ses Seviyesi | Durdur
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
@@ -671,6 +671,13 @@ fun ActiveCastControlBar(
                         label = "Altyazı",
                         tint = if (playbackState.hasSubtitle) CastAccent else CastMutedText,
                         onClick = { activePopup = CastControlPopup.SUBTITLES },
+                        modifier = Modifier.weight(1f)
+                    )
+                    CastCompactAction(
+                        icon = Icons.Rounded.Speed,
+                        label = formatRateLabel(playbackState.playbackRate),
+                        tint = if (kotlin.math.abs(playbackState.playbackRate - 1f) > 0.02f) CastAccent else CastMutedText,
+                        onClick = { activePopup = CastControlPopup.SPEED },
                         modifier = Modifier.weight(1f)
                     )
                     CastCompactAction(

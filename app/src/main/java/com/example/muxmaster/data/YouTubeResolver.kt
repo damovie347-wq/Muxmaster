@@ -16,6 +16,7 @@ import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.VideoStream
 import java.io.ByteArrayOutputStream
@@ -94,16 +95,37 @@ data class YouTubeQuality(
      */
     fun resolveCastStream(
         pref: YouTubeAudioPreference = YouTubeAudioPreference.M4A,
-        opusSupported: Boolean = false
+        opusSupported: Boolean = false,
+        selectedTrack: YouTubeAudioTrack? = null
     ): Pair<String, String?> {
         if (isMuxed || isHls) return videoUrl to null
+        val preferredPair = if (!YouTubeResolver.isAndroidVrStreamUrl(videoUrl) &&
+            !videoUrl.contains("c=IOS", ignoreCase = true)
+        ) {
+            fallbackPairs.firstOrNull {
+                !it.isHls && !it.isMuxed &&
+                    (YouTubeResolver.isAndroidVrStreamUrl(it.videoUrl) ||
+                        it.videoUrl.contains("c=IOS", ignoreCase = true)) &&
+                    (it.m4aAudioUrl != null || it.audioUrl != null)
+            }
+        } else null
+
+        val chosenVideoUrl = preferredPair?.videoUrl ?: videoUrl
+        val trackAudio = selectedTrack?.resolveCastUrl()
+        if (trackAudio != null) {
+            return chosenVideoUrl to trackAudio
+        }
+        if (preferredPair != null) {
+            val pairAudio = preferredPair.m4aAudioUrl ?: preferredPair.audioUrl ?: preferredPair.opusAudioUrl
+            if (pairAudio != null) return chosenVideoUrl to pairAudio
+        }
         val isWebmVideo = codec == "VP9" || codec == "VP8" ||
-            YouTubeResolver.containerExtensionForUrl(videoUrl) == "webm"
+            YouTubeResolver.containerExtensionForUrl(chosenVideoUrl) == "webm"
         if (isWebmVideo && codec != "AV1" && opusAudioUrl != null) {
-            return videoUrl to opusAudioUrl
+            return chosenVideoUrl to opusAudioUrl
         }
         val (resolvedAudio, _, _) = resolveAudio(pref, opusSupported)
-        return videoUrl to (resolvedAudio ?: m4aAudioUrl ?: audioUrl ?: opusAudioUrl)
+        return chosenVideoUrl to (resolvedAudio ?: m4aAudioUrl ?: audioUrl ?: opusAudioUrl)
     }
     fun resolveAudio(
         pref: YouTubeAudioPreference,
@@ -165,10 +187,30 @@ data class YouTubeQuality(
     }
 }
 
+data class YouTubeAudioTrack(
+    val id: String,
+    val displayName: String,
+    val locale: String? = null,
+    val isOriginal: Boolean = false,
+    val m4aUrl: String? = null,
+    val opusUrl: String? = null,
+    val fallbackUrl: String? = null
+) {
+    fun resolveUrl(pref: YouTubeAudioPreference, opusSupported: Boolean): String? = when (pref) {
+        YouTubeAudioPreference.OPUS ->
+            (if (opusSupported) opusUrl else null) ?: m4aUrl ?: fallbackUrl
+        YouTubeAudioPreference.M4A, YouTubeAudioPreference.AUTO ->
+            m4aUrl ?: (if (opusSupported) opusUrl else null) ?: fallbackUrl
+    }
+
+    fun resolveCastUrl(): String? = m4aUrl ?: fallbackUrl ?: opusUrl
+}
+
 data class YouTubeStreamResult(
     val title: String,
     val qualities: List<YouTubeQuality>,
-    val hlsUrl: String?
+    val hlsUrl: String?,
+    val audioTracks: List<YouTubeAudioTrack> = emptyList()
 )
 
 object YouTubeResolver {
@@ -320,7 +362,10 @@ object YouTubeResolver {
         val bitrateBps: Int,
         val codecString: String,
         val mimeType: String,
-        val explicitHdr: Boolean
+        val explicitHdr: Boolean,
+        val audioTrackId: String? = null,
+        val audioTrackName: String? = null,
+        val audioIsDefault: Boolean = false
     )
 
     private data class VrResult(
@@ -382,29 +427,54 @@ object YouTubeResolver {
             ?: parsedId
             ?: normalized.hashCode().toString()
 
+        fun isOriginalVrAudio(f: VrRawFormat): Boolean =
+            f.audioIsDefault ||
+                f.audioTrackName.orEmpty().contains("original", ignoreCase = true) ||
+                f.audioTrackName.orEmpty().contains("orijinal", ignoreCase = true)
+
+        fun originalPriorityVr(f: VrRawFormat): Int = when {
+            isOriginalVrAudio(f) -> 0
+            f.audioTrackId == null && f.audioTrackName == null -> 1
+            else -> 2
+        }
+
         fun pickClientAudios(formats: List<VrRawFormat>): Pair<String?, String?> {
             val audios = formats.filter { it.isAudio && !it.isMuxed }
             val m4a = audios
                 .filter { it.mimeType.contains("mp4", ignoreCase = true) || it.codecString.contains("mp4a", ignoreCase = true) }
-                .maxByOrNull { it.bitrateBps }?.url
+                .minWithOrNull(compareBy<VrRawFormat> { originalPriorityVr(it) }.thenByDescending { it.bitrateBps })
+                ?.url
             val opus = audios
                 .filter { it.mimeType.contains("webm", ignoreCase = true) || it.codecString.contains("opus", ignoreCase = true) }
-                .maxByOrNull { it.bitrateBps }?.url
+                .minWithOrNull(compareBy<VrRawFormat> { originalPriorityVr(it) }.thenByDescending { it.bitrateBps })
+                ?.url
             return m4a to opus
+        }
+
+        fun isOriginalNewPipeAudio(s: AudioStream): Boolean =
+            s.audioTrackType == AudioTrackType.ORIGINAL ||
+                s.audioTrackName.orEmpty().contains("original", ignoreCase = true) ||
+                s.audioTrackName.orEmpty().contains("orijinal", ignoreCase = true)
+
+        fun originalPriorityNewPipe(s: AudioStream): Int = when {
+            isOriginalNewPipeAudio(s) -> 0
+            s.audioTrackType == AudioTrackType.ORIGINAL_OR_DUBBED -> 1
+            s.audioTrackType == null -> 2
+            else -> 3
         }
 
         val validAudio = info?.audioStreams.orEmpty()
             .filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
         val bestM4aNewPipe = validAudio
             .filter { it.format?.name.orEmpty().uppercase(Locale.US) in setOf("M4A", "MP4A") }
-            .maxByOrNull { it.averageBitrate }
+            .minWithOrNull(compareBy<AudioStream> { originalPriorityNewPipe(it) }.thenByDescending { it.averageBitrate })
         val bestOpusNewPipe = validAudio
             .filter {
                 val fmt = it.format?.name.orEmpty().uppercase(Locale.US)
                 val c = it.codec.orEmpty().lowercase(Locale.US)
                 fmt in setOf("WEBMA_OPUS", "OPUS", "WEBM") || c.contains("opus")
             }
-            .maxByOrNull { it.averageBitrate }
+            .minWithOrNull(compareBy<AudioStream> { originalPriorityNewPipe(it) }.thenByDescending { it.averageBitrate })
         val bestFallbackAudio = pickBestAudio(validAudio)
 
         val (vrM4aUrl, vrOpusUrl) = pickClientAudios(vr?.formats.orEmpty())
@@ -643,7 +713,83 @@ object YouTubeResolver {
             throw IllegalStateException("Bu YouTube videosu için oynatılabilir akış bulunamadı.")
         }
 
-        return YouTubeStreamResult(title = title, qualities = list, hlsUrl = hls)
+        val audioTrackMap = LinkedHashMap<String, YouTubeAudioTrack>()
+        fun upsertAudioTrack(
+            rawKey: String,
+            displayName: String,
+            locale: String?,
+            isOriginal: Boolean,
+            url: String,
+            isM4a: Boolean,
+            isOpus: Boolean
+        ) {
+            val prev = audioTrackMap[rawKey]
+            if (prev == null) {
+                audioTrackMap[rawKey] = YouTubeAudioTrack(
+                    id = rawKey,
+                    displayName = displayName,
+                    locale = locale,
+                    isOriginal = isOriginal,
+                    m4aUrl = if (isM4a) url else null,
+                    opusUrl = if (isOpus) url else null,
+                    fallbackUrl = url
+                )
+            } else {
+                audioTrackMap[rawKey] = prev.copy(
+                    displayName = if (isOriginal && !prev.isOriginal) displayName else prev.displayName,
+                    isOriginal = prev.isOriginal || isOriginal,
+                    m4aUrl = prev.m4aUrl ?: (if (isM4a) url else null),
+                    opusUrl = prev.opusUrl ?: (if (isOpus) url else null),
+                    fallbackUrl = prev.fallbackUrl ?: url
+                )
+            }
+        }
+
+        for (s in validAudio.sortedByDescending { it.averageBitrate }) {
+            val isOrig = isOriginalNewPipeAudio(s)
+            val loc = s.audioLocale?.toLanguageTag()?.takeIf { it.isNotBlank() && it != "und" }
+            val baseKey = loc?.lowercase(Locale.US)
+                ?: s.audioTrackId?.substringBefore('.')?.lowercase(Locale.US)
+                ?: if (isOrig) "original" else "default"
+            val key = if (isOrig) "${baseKey}_orig" else baseKey
+            val label = s.audioTrackName?.takeIf { it.isNotBlank() }
+                ?: s.audioLocale?.getDisplayName(Locale("tr"))?.takeIf { it.isNotBlank() }
+                ?: if (isOrig) "Orijinal" else "Varsayılan"
+            val fmt = s.format?.name.orEmpty().uppercase(Locale.US)
+            val c = s.codec.orEmpty().lowercase(Locale.US)
+            val isM4a = fmt in setOf("M4A", "MP4A") || c.contains("mp4a")
+            val isOpus = fmt in setOf("WEBMA_OPUS", "OPUS", "WEBM") || c.contains("opus")
+            upsertAudioTrack(key, label, loc, isOrig, s.content, isM4a, isOpus)
+        }
+
+        for ((res, _, _) in innertubeClients) {
+            if (res == null) continue
+            for (f in res.formats.filter { it.isAudio && !it.isMuxed }.sortedByDescending { it.bitrateBps }) {
+                val isOrig = isOriginalVrAudio(f)
+                val loc = f.audioTrackId?.substringBefore('.')?.takeIf { it.isNotBlank() }
+                val baseKey = loc?.lowercase(Locale.US) ?: if (isOrig) "original" else "default"
+                val key = if (isOrig) "${baseKey}_orig" else baseKey
+                val label = f.audioTrackName?.takeIf { it.isNotBlank() }
+                    ?: loc?.let { Locale.forLanguageTag(it).getDisplayName(Locale("tr")).takeIf { d -> d.isNotBlank() } }
+                    ?: if (isOrig) "Orijinal" else "Varsayılan"
+                val isM4a = f.mimeType.contains("mp4", ignoreCase = true) || f.codecString.contains("mp4a", ignoreCase = true)
+                val isOpus = f.mimeType.contains("webm", ignoreCase = true) || f.codecString.contains("opus", ignoreCase = true)
+                upsertAudioTrack(key, label, loc, isOrig, f.url, isM4a, isOpus)
+            }
+        }
+
+        val resolvedAudioTracks = audioTrackMap.values.sortedWith(
+            compareByDescending<YouTubeAudioTrack> { it.isOriginal }
+                .thenBy { if (it.locale?.startsWith("tr", ignoreCase = true) == true) 0 else 1 }
+                .thenBy { it.displayName.lowercase(Locale("tr")) }
+        )
+
+        return YouTubeStreamResult(
+            title = title,
+            qualities = list,
+            hlsUrl = hls,
+            audioTracks = resolvedAudioTracks
+        )
     }
 
     private fun getOrFetchVisitorData(forceRefresh: Boolean = false): String? {
@@ -786,6 +932,10 @@ object YouTubeResolver {
                         transfer.contains("ARIB_STD_B67", ignoreCase = true) ||
                         transfer.contains("HLG", ignoreCase = true) ||
                         transfer.contains("PQ", ignoreCase = true)
+                    val audioTrackObj = obj.optJSONObject("audioTrack")
+                    val audioTrackId = audioTrackObj?.optString("id")?.takeIf { it.isNotBlank() }
+                    val audioTrackName = audioTrackObj?.optString("displayName")?.takeIf { it.isNotBlank() }
+                    val audioIsDefault = audioTrackObj?.optBoolean("audioIsDefault", false) ?: false
                     list.add(
                         VrRawFormat(
                             url = streamUrl,
@@ -798,7 +948,10 @@ object YouTubeResolver {
                             bitrateBps = bitrate,
                             codecString = codecStr,
                             mimeType = mimeType,
-                            explicitHdr = explicitHdr
+                            explicitHdr = explicitHdr,
+                            audioTrackId = audioTrackId,
+                            audioTrackName = audioTrackName,
+                            audioIsDefault = audioIsDefault
                         )
                     )
                 }
@@ -889,7 +1042,16 @@ object YouTubeResolver {
         return streams
             .filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
             .sortedWith(
-                compareBy<AudioStream> { audioFormatPriority(it.format?.name) }
+                compareBy<AudioStream> {
+                    when {
+                        it.audioTrackType == AudioTrackType.ORIGINAL ||
+                            it.audioTrackName.orEmpty().contains("original", ignoreCase = true) -> 0
+                        it.audioTrackType == AudioTrackType.ORIGINAL_OR_DUBBED -> 1
+                        it.audioTrackType == null -> 2
+                        else -> 3
+                    }
+                }
+                    .thenBy { audioFormatPriority(it.format?.name) }
                     .thenByDescending { it.averageBitrate }
             )
             .firstOrNull()

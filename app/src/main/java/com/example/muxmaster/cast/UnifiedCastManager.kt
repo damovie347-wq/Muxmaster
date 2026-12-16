@@ -321,16 +321,10 @@ class UnifiedCastManager(context: Context) {
             }
             return true
         }
-        activeFallbackHandler = if (fallbackMuxed != null) {
-            { launchMuxedFallbackIfAvailable() }
-        } else {
-            null
-        }
-        server.onRemuxFailed = if (hasSeparateAudio && fallbackMuxed != null) {
-            { launchMuxedFallbackIfAvailable() }
-        } else {
-            null
-        }
+        // İlk yükleme sırasında castResult.isFailure senkron olarak fallback'i tetikleyeceğinden
+        // onRemuxFailed/activeFallbackHandler'ı yarış (race) olmaması için yalnızca başarı sonrası bağlıyoruz.
+        activeFallbackHandler = null
+        server.onRemuxFailed = null
 
         val (streamUrl, subtitleUrl) = try {
             withContext(Dispatchers.IO) {
@@ -455,6 +449,16 @@ class UnifiedCastManager(context: Context) {
         return castResult.fold(
             onSuccess = {
                 if (castGeneration.get() != myGen) return@fold Result.success(Unit)
+                activeFallbackHandler = if (fallbackMuxed != null) {
+                    { launchMuxedFallbackIfAvailable() }
+                } else {
+                    null
+                }
+                server.onRemuxFailed = if (hasSeparateAudio && fallbackMuxed != null) {
+                    { launchMuxedFallbackIfAvailable() }
+                } else {
+                    null
+                }
                 val hasSub = !subtitleUrl.isNullOrBlank()
                 _playbackState.update {
                     it.copy(
