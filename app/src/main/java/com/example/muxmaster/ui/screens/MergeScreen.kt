@@ -39,11 +39,9 @@ private val MERGE_SHAPE_12 = RoundedCornerShape(12.dp)
 private val MERGE_SHAPE_10 = RoundedCornerShape(10.dp)
 private val MERGE_SHAPE_6 = RoundedCornerShape(6.dp)
 private val MERGE_SHAPE_3 = RoundedCornerShape(3.dp)
-private val MERGE_PURPLE_18 = Purple.copy(alpha = 0.18f)
 private val MERGE_RED_15 = Red.copy(alpha = 0.15f)
 private val MERGE_GREEN_15 = Green.copy(alpha = 0.15f)
 private val MERGE_RED_85 = Red.copy(alpha = 0.85f)
-private val MERGE_MUTED_40 = TextMuted.copy(alpha = 0.4f)
 private val MERGE_INPUT_STYLE = TextStyle(fontSize = 13.sp)
 
 private fun formatDurationShort(ms: Long): String {
@@ -326,7 +324,7 @@ private fun MergeItemRow(
             modifier = Modifier
                 .size(22.dp)
                 .clip(MERGE_SHAPE_6)
-                .background(MERGE_PURPLE_18),
+                .background(Purple.copy(alpha = 0.18f)),
             contentAlignment = Alignment.Center
         ) {
             Text("${index + 1}", color = PurpleLight, fontSize = 11.sp, fontWeight = FontWeight.Bold)
@@ -339,21 +337,21 @@ private fun MergeItemRow(
         IconButton(onClick = onMoveUp, enabled = enabled && !isFirst, modifier = Modifier.size(28.dp)) {
             Icon(
                 Icons.Filled.KeyboardArrowUp, "Yukarı taşı",
-                tint = if (enabled && !isFirst) TextSec else MERGE_MUTED_40,
+                tint = if (enabled && !isFirst) TextSec else TextMuted.copy(alpha = 0.4f),
                 modifier = Modifier.size(18.dp)
             )
         }
         IconButton(onClick = onMoveDown, enabled = enabled && !isLast, modifier = Modifier.size(28.dp)) {
             Icon(
                 Icons.Filled.KeyboardArrowDown, "Aşağı taşı",
-                tint = if (enabled && !isLast) TextSec else MERGE_MUTED_40,
+                tint = if (enabled && !isLast) TextSec else TextMuted.copy(alpha = 0.4f),
                 modifier = Modifier.size(18.dp)
             )
         }
         IconButton(onClick = onRemove, enabled = enabled, modifier = Modifier.size(28.dp)) {
             Icon(
                 Icons.Filled.Delete, "Kaldır",
-                tint = if (enabled) MERGE_RED_85 else MERGE_MUTED_40,
+                tint = if (enabled) MERGE_RED_85 else TextMuted.copy(alpha = 0.4f),
                 modifier = Modifier.size(16.dp)
             )
         }

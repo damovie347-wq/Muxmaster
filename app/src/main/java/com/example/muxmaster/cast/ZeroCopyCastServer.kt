@@ -699,8 +699,7 @@ class ZeroCopyCastServer(private val context: Context) {
                 Log.w(
                     TAG,
                     "RemoteRemux failed (firstRead=$firstReadResult, rc=${session.returnCode}). " +
-                        "failStackTrace=${session.failStackTrace}
-logs=${session.allLogsAsString}"
+                        "failStackTrace=${session.failStackTrace}\nlogs=${session.allLogsAsString}"
                 )
                 lastRemuxFailed.set(true)
                 onRemuxFailed?.invoke()
@@ -854,8 +853,7 @@ logs=${session.allLogsAsString}"
                 Log.w(
                     TAG,
                     "SingleSourceAudioRemux failed (firstRead=$firstRead, rc=${session.returnCode}). " +
-                        "failStackTrace=${session.failStackTrace}
-logs=${session.allLogsAsString}"
+                        "failStackTrace=${session.failStackTrace}\nlogs=${session.allLogsAsString}"
                 )
                 if (running.get() && client.isOpen) {
                     sendSimpleStatus(client, 502, "Bad Gateway", false)

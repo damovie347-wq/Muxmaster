@@ -57,7 +57,6 @@ private val SETTINGS_SHAPE_10 = RoundedCornerShape(10.dp)
 private val SETTINGS_SHAPE_8 = RoundedCornerShape(8.dp)
 private val SETTINGS_SHAPE_5 = RoundedCornerShape(5.dp)
 private val SETTINGS_SHAPE_3 = RoundedCornerShape(3.dp)
-private val SETTINGS_PURPLE_10 = Purple.copy(alpha = 0.10f)
 private val SETTINGS_WHITE_14 = Color.White.copy(alpha = 0.14f)
 
 private val YT_AUDIO_OPTIONS = listOf(
@@ -569,7 +568,7 @@ private fun ThemePreviewTile(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
             .clip(SETTINGS_SHAPE_12)
-            .background(if (selected) SETTINGS_PURPLE_10 else SurfaceHigh)
+            .background(if (selected) Purple.copy(alpha = 0.10f) else SurfaceHigh)
             .border(
                 width = if (selected) 1.5.dp else 1.dp,
                 color = if (selected) Purple else Outline,
