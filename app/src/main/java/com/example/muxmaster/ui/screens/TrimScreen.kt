@@ -7174,6 +7174,16 @@ internal class SlotPlayerHolder(
             }
         }
         if (activeIsHls) {
+            val targetLocale = youtubeAudioTracks
+                .firstOrNull { it.id == selectedYoutubeAudioTrackId }
+                ?.locale
+                ?.takeIf { it.isNotBlank() }
+            if (targetLocale != null) {
+                player.trackSelectionParameters = player.trackSelectionParameters
+                    .buildUpon()
+                    .setPreferredAudioLanguage(targetLocale)
+                    .build()
+            }
             return HlsMediaSource.Factory(videoHttpFactory)
                 .setLoadErrorHandlingPolicy(loadErrorPolicy)
                 .createMediaSource(MediaItem.fromUri(activeVideoUrl))

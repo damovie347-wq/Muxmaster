@@ -1177,7 +1177,8 @@ class ZeroCopyCastServer(private val context: Context) {
 
             if (req.method == "HEAD" && status !in 200..299) {
                 conn.disconnect()
-                conn = openRemoteConnection(targetUrl, "GET", "bytes=0-0", customHeaders)
+                val probeRangeHeader = if (isHlsUrl(targetUrl)) null else "bytes=0-0"
+                conn = openRemoteConnection(targetUrl, "GET", probeRangeHeader, customHeaders)
                 finalUrl = conn.url?.toString() ?: targetUrl
                 val probeStatus = conn.responseCode
                 if (probeStatus in 200..299) {

@@ -730,7 +730,15 @@ object YouTubeResolver {
             .map { q ->
                 val resolvedFallbackMuxed = q.fallbackMuxedUrl
                     ?: if (q.isMuxed && !q.isHls) q.videoUrl else (bestMuxedMp4Url ?: hls)
+                val extraHlsPairs = if (!q.isHls) {
+                    hlsCandidates.map { hlsUrl ->
+                        YouTubeStreamPair(hlsUrl, null, isMuxed = true, isHls = true)
+                    }
+                } else {
+                    emptyList()
+                }
                 q.copy(
+                    fallbackPairs = (q.fallbackPairs + extraHlsPairs).distinctBy { it.videoUrl to it.audioUrl },
                     hlsManifestUrl = q.hlsManifestUrl ?: hls,
                     fallbackMuxedUrl = resolvedFallbackMuxed
                 )
@@ -743,8 +751,7 @@ object YouTubeResolver {
             )
             .toMutableList()
 
-        if ((list.isEmpty() || isLiveStream) && hls != null) {
-            if (isLiveStream) list.clear()
+        if (list.isEmpty() && hls != null) {
             val hlsFallbacks = hlsCandidates.drop(1).map { altHls ->
                 YouTubeStreamPair(
                     videoUrl = altHls,
