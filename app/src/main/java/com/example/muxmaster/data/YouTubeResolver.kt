@@ -638,7 +638,18 @@ object YouTubeResolver {
         }
 
         val bestMuxedMp4Url: String? = run {
-            val npMuxed = info?.videoStreams
+            val innertubeMuxed = innertubeClients.asSequence()
+                .mapNotNull { it.first }
+                .flatMap { it.formats.asSequence() }
+                .filter { it.isVideo && it.isMuxed && it.url.isNotBlank() }
+                .sortedWith(
+                    compareBy<VrRawFormat> { if (containerExtensionForUrl(it.url) == "mp4") 0 else 1 }
+                        .thenByDescending { it.height }
+                        .thenByDescending { it.bitrateBps }
+                )
+                .firstOrNull()
+                ?.url
+            innertubeMuxed ?: info?.videoStreams
                 ?.filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
                 ?.sortedWith(
                     compareBy<VideoStream> { if (containerExtensionForUrl(it.content) == "mp4") 0 else 1 }
@@ -647,21 +658,6 @@ object YouTubeResolver {
                 )
                 ?.firstOrNull()
                 ?.content
-            if (npMuxed != null) {
-                npMuxed
-            } else {
-                innertubeClients.asSequence()
-                    .mapNotNull { it.first }
-                    .flatMap { it.formats.asSequence() }
-                    .filter { it.isVideo && it.isMuxed && it.url.isNotBlank() }
-                    .sortedWith(
-                        compareBy<VrRawFormat> { if (containerExtensionForUrl(it.url) == "mp4") 0 else 1 }
-                            .thenByDescending { it.height }
-                            .thenByDescending { it.bitrateBps }
-                    )
-                    .firstOrNull()
-                    ?.url
-            }
         }
 
         val list = byKey.values

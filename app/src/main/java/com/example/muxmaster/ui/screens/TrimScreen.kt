@@ -9151,10 +9151,11 @@ private fun SingleOrFocusedPlayerContent(
                 val availableHlsManifestUrl = selectedQ?.hlsManifestUrl
                     ?: rawSelectedQ?.hlsManifestUrl
                     ?: holder.youtubeQualities.firstNotNullOfOrNull { it.hlsManifestUrl }
+                val isCustomDubSelected = selectedYtAudioTrack != null && !selectedYtAudioTrack.isOriginal
                 val useYtHlsManifest = selectedQ != null &&
-                    !selectedQ.isMuxed &&
                     availableHlsManifestUrl != null &&
-                    audioUrl == null
+                    ((device.protocol == com.example.muxmaster.cast.CastProtocol.GOOGLE_CAST && !isCustomDubSelected) ||
+                        (!selectedQ.isMuxed && audioUrl == null))
                 val effectiveYtUrl = if (useYtHlsManifest) availableHlsManifestUrl else (castPair?.first ?: selectedQ?.videoUrl)
                 val targetUri = effectiveYtUrl?.let { Uri.parse(it) } ?: holder.loadedUri
                 if (targetUri != null) {
