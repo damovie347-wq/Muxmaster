@@ -458,9 +458,8 @@ object YouTubeResolver {
 
         fun originalPriorityNewPipe(s: AudioStream): Int = when {
             isOriginalNewPipeAudio(s) -> 0
-            s.audioTrackType == AudioTrackType.ORIGINAL_OR_DUBBED -> 1
-            s.audioTrackType == null -> 2
-            else -> 3
+            s.audioTrackType == null -> 1
+            else -> 2
         }
 
         val validAudio = info?.audioStreams.orEmpty()
@@ -1046,9 +1045,8 @@ object YouTubeResolver {
                     when {
                         it.audioTrackType == AudioTrackType.ORIGINAL ||
                             it.audioTrackName.orEmpty().contains("original", ignoreCase = true) -> 0
-                        it.audioTrackType == AudioTrackType.ORIGINAL_OR_DUBBED -> 1
-                        it.audioTrackType == null -> 2
-                        else -> 3
+                        it.audioTrackType == null -> 1
+                        else -> 2
                     }
                 }
                     .thenBy { audioFormatPriority(it.format?.name) }
