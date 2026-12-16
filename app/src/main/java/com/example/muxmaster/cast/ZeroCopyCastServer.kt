@@ -61,17 +61,46 @@ class ZeroCopyCastServer(private val context: Context) {
         private const val MAX_HLS_MANIFEST_BYTES = 4 * 1024 * 1024
         private const val PROXY_CONNECT_TIMEOUT_MS = 8_000
         private const val PROXY_READ_TIMEOUT_MS = 20_000
-        private const val REMUX_FIRST_BYTE_TIMEOUT_MS = 6_000L
+        private const val REMUX_FIRST_BYTE_TIMEOUT_MS = 8_000L
 
-        fun isRemuxLikelyIncompatible(videoUrl: String?, audioUrl: String?): Boolean {
+        private fun isWebmVideoUrl(videoUrl: String?): Boolean {
             val v = Uri.decode(videoUrl.orEmpty()).lowercase(Locale.US)
-            val a = Uri.decode(audioUrl.orEmpty()).lowercase(Locale.US)
-            val badVideo = v.contains("mime=video/webm") ||
+            return (v.contains("mime=video/webm") ||
                 v.contains("vp9") ||
                 v.contains("vp09") ||
-                v.contains("av01")
-            val badAudio = a.contains("mime=audio/webm") || a.contains("opus")
-            return badVideo || badAudio
+                v.contains("vp8")) && !v.contains("av01")
+        }
+
+        private fun isWebmAudioUrl(audioUrl: String?): Boolean {
+            val a = Uri.decode(audioUrl.orEmpty()).lowercase(Locale.US)
+            return a.contains("mime=audio/webm") || a.contains("opus") || a.contains("vorbis")
+        }
+
+        fun isWebmRemuxPair(videoUrl: String?, audioUrl: String?): Boolean {
+            return isWebmVideoUrl(videoUrl) && isWebmAudioUrl(audioUrl)
+        }
+
+        fun remuxMimeType(videoUrl: String?, audioUrl: String?): String {
+            return if (isWebmRemuxPair(videoUrl, audioUrl)) "video/webm" else "video/mp4"
+        }
+
+        fun isRemuxLikelyIncompatible(
+            videoUrl: String?,
+            audioUrl: String?,
+            protocol: CastProtocol = CastProtocol.GOOGLE_CAST
+        ): Boolean {
+            val v = Uri.decode(videoUrl.orEmpty()).lowercase(Locale.US)
+            if (v.contains("av01")) return true
+            if (isWebmRemuxPair(videoUrl, audioUrl)) {
+                return protocol == CastProtocol.AIRPLAY
+            }
+            val webmVideo = isWebmVideoUrl(videoUrl)
+            val webmAudio = isWebmAudioUrl(audioUrl)
+            return webmVideo || webmAudio
+        }
+
+        fun isRemuxLikelyIncompatible(videoUrl: String?, audioUrl: String?): Boolean {
+            return isRemuxLikelyIncompatible(videoUrl, audioUrl, CastProtocol.GOOGLE_CAST)
         }
         const val MEDIA_PATH = "/media"
         const val SUBTITLE_PATH = "/subtitle.vtt"
@@ -185,16 +214,19 @@ class ZeroCopyCastServer(private val context: Context) {
         lastRateSampleBytes.set(0L)
         lastRateSampleTimeMs.set(System.currentTimeMillis())
 
+        val normalizedHeaders = YouTubeResolver.buildStreamHeaders(request.mediaUri.toString(), request.headers)
         val mediaPath: String
         if (isRemote && audioUrl != null) {
             val remuxId = remuxIdCounter.incrementAndGet()
-            mediaPath = "$REMUX_PATH_PREFIX$remuxId.mp4"
+            val remuxMime = remuxMimeType(request.mediaUri.toString(), audioUrl)
+            val ext = if (remuxMime == "video/webm") "webm" else "mp4"
+            mediaPath = "$REMUX_PATH_PREFIX$remuxId.$ext"
             currentMedia = MediaSource.RemoteRemux(
                 path = mediaPath,
                 videoUrl = request.mediaUri.toString(),
                 audioUrl = audioUrl,
-                headers = request.headers,
-                mimeType = "video/mp4"
+                headers = normalizedHeaders,
+                mimeType = remuxMime
             )
         } else {
             val mime = request.mimeType ?: guessMimeType(request.mediaUri, context)
@@ -202,7 +234,7 @@ class ZeroCopyCastServer(private val context: Context) {
             currentMedia = when (scheme) {
                 "http", "https" -> MediaSource.RemoteProxy(
                     url = request.mediaUri.toString(),
-                    headers = request.headers,
+                    headers = normalizedHeaders,
                     mimeType = mime
                 )
                 "file" -> {
@@ -241,7 +273,8 @@ class ZeroCopyCastServer(private val context: Context) {
     fun registerAudioTrackRemux(
         request: CastMediaRequest,
         audioStreamIndex: Int,
-        startPositionMs: Long = 0L
+        startPositionMs: Long = 0L,
+        useMatroska: Boolean = true
     ): Pair<String, String?> {
         val port = if (running.get() && boundPort > 0) boundPort else start()
         val ip = getLocalIpv4Address() ?: "127.0.0.1"
@@ -250,14 +283,16 @@ class ZeroCopyCastServer(private val context: Context) {
 
         val inputSpec = resolveFfmpegInputSpec(request.mediaUri)
         val remuxId = remuxIdCounter.incrementAndGet()
-        val mediaPath = "$REMUX_PATH_PREFIX$remuxId.mp4"
+        val ext = if (useMatroska) "mkv" else "mp4"
+        val mime = if (useMatroska) "video/x-matroska" else "video/mp4"
+        val mediaPath = "$REMUX_PATH_PREFIX$remuxId.$ext"
         currentMedia = MediaSource.SingleSourceAudioRemux(
             path = mediaPath,
             inputSpec = inputSpec,
             headers = request.headers,
             audioStreamIndex = audioStreamIndex.coerceAtLeast(0),
             startPositionMs = startPositionMs.coerceAtLeast(0L),
-            mimeType = "video/mp4"
+            mimeType = mime
         )
         val mediaUrl = "http://$ip:$port$mediaPath"
         val subtitleUrl = if (currentSubtitleVtt != null) "http://$ip:$port$SUBTITLE_PATH" else null
@@ -599,32 +634,39 @@ class ZeroCopyCastServer(private val context: Context) {
         val pipePath = FFmpegKitConfig.registerNewFFmpegPipe(context)
         val pipeOpened = AtomicBoolean(false)
 
-        val videoUa = media.headers.entries
+        val videoHeaders = YouTubeResolver.buildStreamHeaders(media.videoUrl, media.headers)
+        val audioHeaders = YouTubeResolver.buildStreamHeaders(media.audioUrl, media.headers)
+        val videoUa = videoHeaders.entries
             .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
             ?: YouTubeResolver.userAgentForStreamUrl(media.videoUrl)
-        val audioUa = YouTubeResolver.userAgentForStreamUrl(media.audioUrl)
+        val audioUa = audioHeaders.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+            ?: YouTubeResolver.userAgentForStreamUrl(media.audioUrl)
 
-        val extraHeaders = buildString {
-            for ((k, v) in media.headers) {
+        fun buildExtraHeaderStr(hdrs: Map<String, String>): String = buildString {
+            for ((k, v) in hdrs) {
                 if (!k.equals("User-Agent", ignoreCase = true)) {
                     append(k).append(": ").append(v).append("\r\n")
                 }
             }
         }
+        val extraVideoHeaders = buildExtraHeaderStr(videoHeaders)
+        val extraAudioHeaders = buildExtraHeaderStr(audioHeaders)
+        val isWebm = media.mimeType.equals("video/webm", ignoreCase = true)
 
         val args = buildList {
             add("-hide_banner")
             add("-loglevel"); add("error")
             add("-nostdin")
             add("-user_agent"); add(videoUa)
-            if (extraHeaders.isNotEmpty()) {
-                add("-headers"); add(extraHeaders)
+            if (extraVideoHeaders.isNotEmpty()) {
+                add("-headers"); add(extraVideoHeaders)
             }
             add("-rw_timeout"); add("15000000")
             add("-i"); add(media.videoUrl)
             add("-user_agent"); add(audioUa)
-            if (extraHeaders.isNotEmpty()) {
-                add("-headers"); add(extraHeaders)
+            if (extraAudioHeaders.isNotEmpty()) {
+                add("-headers"); add(extraAudioHeaders)
             }
             add("-rw_timeout"); add("15000000")
             add("-i"); add(media.audioUrl)
@@ -632,8 +674,12 @@ class ZeroCopyCastServer(private val context: Context) {
             add("-map"); add("1:a:0")
             add("-c:v"); add("copy")
             add("-c:a"); add("copy")
-            add("-f"); add("mp4")
-            add("-movflags"); add("frag_keyframe+empty_moov+default_base_moof")
+            if (isWebm) {
+                add("-f"); add("webm")
+            } else {
+                add("-f"); add("mp4")
+                add("-movflags"); add("frag_keyframe+empty_moov+default_base_moof")
+            }
             add("-y")
             add(pipePath)
         }.toTypedArray()
@@ -772,9 +818,16 @@ class ZeroCopyCastServer(private val context: Context) {
             add("-map"); add("0:v:0")
             add("-map"); add("0:a:${media.audioStreamIndex}")
             add("-c:v"); add("copy")
-            add("-c:a"); add("copy")
-            add("-f"); add("mp4")
-            add("-movflags"); add("frag_keyframe+empty_moov+default_base_moof")
+            if (media.mimeType == "video/x-matroska") {
+                add("-c:a"); add("copy")
+                add("-f"); add("matroska")
+            } else {
+                add("-c:a"); add("aac")
+                add("-b:a"); add("192k")
+                add("-ac"); add("2")
+                add("-f"); add("mp4")
+                add("-movflags"); add("frag_keyframe+empty_moov+default_base_moof")
+            }
             add("-y")
             add(pipePath)
         }.toTypedArray()
@@ -1157,16 +1210,17 @@ class ZeroCopyCastServer(private val context: Context) {
         customHeaders: Map<String, String>,
         redirectDepth: Int = 0
     ): HttpURLConnection {
+        val effectiveHeaders = YouTubeResolver.buildStreamHeaders(targetUrl, customHeaders)
         val url = URL(targetUrl)
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = if (method == "HEAD") "HEAD" else "GET"
             instanceFollowRedirects = false
             connectTimeout = PROXY_CONNECT_TIMEOUT_MS
             readTimeout = PROXY_READ_TIMEOUT_MS
-            for ((k, v) in customHeaders) {
+            for ((k, v) in effectiveHeaders) {
                 setRequestProperty(k, v)
             }
-            if (!customHeaders.keys.any { it.equals("User-Agent", ignoreCase = true) }) {
+            if (!effectiveHeaders.keys.any { it.equals("User-Agent", ignoreCase = true) }) {
                 setRequestProperty("User-Agent", "MuxMaster/1.0 (Android)")
             }
             if (!rangeHeader.isNullOrBlank()) {

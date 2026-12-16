@@ -263,6 +263,9 @@ internal fun isHlsUrlFastPath(url: String): Boolean {
         lower.contains("chunklist")
 }
 
+private const val ANDROID_CHROME_UA =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+
 internal suspend fun detectHlsSource(
     url: String,
     headers: Map<String, String> = emptyMap()
@@ -279,7 +282,7 @@ internal suspend fun detectHlsSource(
     hlsDetectCache[url]?.let { return it }
 
     val (detected, cacheable) = withContext(Dispatchers.IO) {
-        fun probeOnce(withOrigin: Boolean): Pair<Boolean, Int> {
+        fun probeOnce(withOrigin: Boolean, useRange: Boolean): Pair<Boolean, Int> {
             var conn: HttpURLConnection? = null
             return try {
                 val parsed = URL(url)
@@ -288,9 +291,12 @@ internal suspend fun detectHlsSource(
                 conn.connectTimeout = 2500
                 conn.readTimeout = 2500
                 conn.requestMethod = "GET"
-                val ua = headers["User-Agent"] ?: YouTubeResolver.USER_AGENT
+                val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                    ?: YouTubeResolver.USER_AGENT
                 conn.setRequestProperty("User-Agent", ua)
-                conn.setRequestProperty("Range", "bytes=0-511")
+                if (useRange) {
+                    conn.setRequestProperty("Range", "bytes=0-511")
+                }
                 if (withOrigin) {
                     val origin = "${parsed.protocol}://${parsed.authority}"
                     if (!headers.keys.any { it.equals("Referer", ignoreCase = true) }) {
@@ -338,10 +344,10 @@ internal suspend fun detectHlsSource(
             }
         }
 
-        val (firstOk, firstCode) = probeOnce(withOrigin = false)
+        val (firstOk, firstCode) = probeOnce(withOrigin = false, useRange = true)
         if (firstOk) return@withContext true to true
-        if (firstCode == 401 || firstCode == 403) {
-            val (secondOk, secondCode) = probeOnce(withOrigin = true)
+        if (firstCode in setOf(401, 403, 404, 416)) {
+            val (secondOk, secondCode) = probeOnce(withOrigin = true, useRange = false)
             if (secondOk) return@withContext true to true
             return@withContext false to (secondCode in 200..399)
         }
@@ -357,9 +363,12 @@ internal fun buildRemoteHttpDataSourceFactory(
     url: String,
     bandwidthMeter: DefaultBandwidthMeter? = null,
     headers: Map<String, String> = emptyMap(),
-    includeOriginHeaders: Boolean = false
+    includeOriginHeaders: Boolean = false,
+    userAgentOverride: String? = null
 ): DefaultHttpDataSource.Factory {
-    val ua = headers["User-Agent"] ?: YouTubeResolver.USER_AGENT
+    val ua = userAgentOverride
+        ?: headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+        ?: YouTubeResolver.USER_AGENT
     val factory = DefaultHttpDataSource.Factory()
         .setUserAgent(ua)
         .setAllowCrossProtocolRedirects(true)
@@ -374,8 +383,12 @@ internal fun buildRemoteHttpDataSourceFactory(
         runCatching {
             val parsed = URL(url)
             val origin = "${parsed.protocol}://${parsed.authority}"
-            props["Referer"] = "$origin/"
-            props["Origin"] = origin
+            if (!headers.keys.any { it.equals("Referer", ignoreCase = true) }) {
+                props["Referer"] = "$origin/"
+            }
+            if (!headers.keys.any { it.equals("Origin", ignoreCase = true) }) {
+                props["Origin"] = origin
+            }
         }
     }
     for ((k, v) in headers) {
@@ -391,18 +404,31 @@ internal fun buildRemoteHttpDataSourceFactory(
 
 /**
  * Bazı HLS CDN'leri (ör. filmmakinesi.to / .txt / .png / .gif uzantılı segmentler)
- * MPEG-TS segmentlerinin başına sahte resim/metin başlığı ekleyebilir. İlk blokta
- * 3 ardışık 188-baytlık MPEG-TS senkron baytı (0x47) aranır; sahte başlık varsa atlanır.
- * Normal #EXTM3U, fMP4, WebVTT ve standart TS akışlarına hiç dokunmaz.
+ * MPEG-TS segmentlerinin başına sahte resim/metin başlığı ekleyebilir veya alt
+ * playlist/segment URL'lerinde master URL'deki imzalı sorgu (?s=...&e=...&h=...)
+ * parametrelerini düşürebilir.
+ * 1) Alt URL sorgusuz 401/403/404 dönerse master sorgusunu ekleyip yeniden dener.
+ * 2) İlk blokta 3 ardışık 188-baytlık MPEG-TS senkron baytı (0x47) aranır; sahte
+ *    başlık varsa atlanır. Normal #EXTM3U, fMP4, WebVTT ve standart TS'e dokunmaz.
  */
 private class HlsDisguisedSegmentDataSourceFactory(
-    private val upstreamFactory: DataSource.Factory
+    private val upstreamFactory: DataSource.Factory,
+    private val masterQuery: String? = null
 ) : DataSource.Factory {
-    override fun createDataSource(): DataSource = HlsDisguisedSegmentDataSource(upstreamFactory.createDataSource())
+    private val inheritMasterQuery = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    override fun createDataSource(): DataSource = HlsDisguisedSegmentDataSource(
+        upstream = upstreamFactory.createDataSource(),
+        masterQuery = masterQuery,
+        inheritMasterQuery = inheritMasterQuery
+    )
 }
 
 private class HlsDisguisedSegmentDataSource(
-    private val upstream: DataSource
+    private val upstream: DataSource,
+    private val masterQuery: String? = null,
+    private val inheritMasterQuery: java.util.concurrent.atomic.AtomicBoolean =
+        java.util.concurrent.atomic.AtomicBoolean(false)
 ) : DataSource {
     private var peekBuf: ByteArray? = null
     private var peekPos = 0
@@ -412,11 +438,45 @@ private class HlsDisguisedSegmentDataSource(
         upstream.addTransferListener(transferListener)
     }
 
+    private fun appendQueryIfMissing(spec: DataSpec): DataSpec? {
+        val q = masterQuery?.takeIf { it.isNotEmpty() } ?: return null
+        val u = spec.uri
+        if (!u.encodedQuery.isNullOrEmpty()) return null
+        val scheme = u.scheme ?: return null
+        if (!scheme.equals("http", ignoreCase = true) && !scheme.equals("https", ignoreCase = true)) {
+            return null
+        }
+        val base = u.toString()
+        val withQuery = if (base.contains('#')) {
+            base.substringBefore('#') + "?$q#" + base.substringAfter('#')
+        } else {
+            "$base?$q"
+        }
+        return spec.buildUpon().setUri(Uri.parse(withQuery)).build()
+    }
+
     override fun open(dataSpec: DataSpec): Long {
         peekBuf = null
         peekPos = 0
         peekLen = 0
-        val upstreamLen = upstream.open(dataSpec)
+        val proactiveSpec = if (inheritMasterQuery.get()) appendQueryIfMissing(dataSpec) ?: dataSpec else dataSpec
+        val upstreamLen = try {
+            upstream.open(proactiveSpec)
+        } catch (err: HttpDataSource.InvalidResponseCodeException) {
+            val fallbackSpec = if (err.responseCode in setOf(401, 403, 404)) {
+                appendQueryIfMissing(proactiveSpec)
+            } else {
+                null
+            }
+            if (fallbackSpec != null) {
+                runCatching { upstream.close() }
+                val retryLen = upstream.open(fallbackSpec)
+                inheritMasterQuery.set(true)
+                retryLen
+            } else {
+                throw err
+            }
+        }
 
         val buf = ByteArray(2048)
         var filled = 0
@@ -427,7 +487,7 @@ private class HlsDisguisedSegmentDataSource(
         }
         if (filled <= 0) return upstreamLen
 
-        val skip = detectPrependedFakeHeaderOffset(buf, filled)
+        val skip = if (dataSpec.position == 0L) detectPrependedFakeHeaderOffset(buf, filled) else 0
         peekBuf = buf
         peekPos = skip
         peekLen = filled
@@ -488,6 +548,18 @@ private class HlsDisguisedSegmentDataSource(
     }
 }
 
+private val fastFailHttpLoadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
+    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+        val exc = loadErrorInfo.exception
+        if (exc is HttpDataSource.InvalidResponseCodeException &&
+            exc.responseCode in setOf(401, 403, 404, 410)
+        ) {
+            return C.TIME_UNSET
+        }
+        return super.getRetryDelayMsFor(loadErrorInfo)
+    }
+}
+
 internal fun buildRemoteMediaSource(
     url: String,
     uri: Uri,
@@ -495,15 +567,22 @@ internal fun buildRemoteMediaSource(
     bandwidthMeter: DefaultBandwidthMeter? = null,
     useChunkedForDirectHttp: Boolean = false,
     cacheKey: String? = null,
-    includeOriginHeaders: Boolean = false
+    includeOriginHeaders: Boolean = false,
+    headers: Map<String, String> = emptyMap(),
+    userAgentOverride: String? = null
 ): MediaSource {
     val httpFactory = buildRemoteHttpDataSourceFactory(
         url = url,
         bandwidthMeter = bandwidthMeter,
-        includeOriginHeaders = includeOriginHeaders
+        headers = headers,
+        includeOriginHeaders = includeOriginHeaders,
+        userAgentOverride = userAgentOverride
     )
     if (isHls) {
-        val hlsDataSourceFactory = HlsDisguisedSegmentDataSourceFactory(httpFactory)
+        val hlsDataSourceFactory = HlsDisguisedSegmentDataSourceFactory(
+            upstreamFactory = httpFactory,
+            masterQuery = uri.encodedQuery
+        )
         val hlsExtractorFactory = DefaultHlsExtractorFactory(
             DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES,
             true
@@ -514,6 +593,7 @@ internal fun buildRemoteMediaSource(
             .build()
         return HlsMediaSource.Factory(hlsDataSourceFactory)
             .setExtractorFactory(hlsExtractorFactory)
+            .setLoadErrorHandlingPolicy(fastFailHttpLoadErrorPolicy)
             .setAllowChunklessPreparation(false)
             .createMediaSource(hlsItem)
     }
@@ -531,6 +611,7 @@ internal fun buildRemoteMediaSource(
     val itemBuilder = MediaItem.Builder().setUri(uri)
     if (cacheKey != null) itemBuilder.setCustomCacheKey(cacheKey)
     return DefaultMediaSourceFactory(dataSourceFactory, extractors)
+        .setLoadErrorHandlingPolicy(fastFailHttpLoadErrorPolicy)
         .createMediaSource(itemBuilder.build())
 }
 
@@ -6209,7 +6290,8 @@ private fun FullscreenPlayerDialog(
 data class PlayerVideoSlot(
     val id: Long,
     val uri: Uri,
-    val title: String? = null
+    val title: String? = null,
+    val httpHeaders: Map<String, String> = emptyMap()
 )
 
 enum class MultiGridMode(val badge: String) {
@@ -6325,7 +6407,10 @@ internal class SlotPlayerHolder(
     var isHdrContent: Boolean by mutableStateOf(false)
     private var retriedOnceOnError: Boolean = false
     private var remoteRetryCount: Int = 0
+    private var remoteFallbackStage: Int = 0
     private var remoteUseOriginHeaders: Boolean = false
+    private var currentHeaders: Map<String, String> = emptyMap()
+    private var loadJob: Job? = null
     private var youtubeReResolvedOnError: Boolean = false
     private var youtubeFallbackCount: Int = 0
     private var youtubeTriedDirectHttp: Boolean = false
@@ -6629,65 +6714,96 @@ internal class SlotPlayerHolder(
                     }
                 }
             }
-            if (isCloudStream && remoteRetryCount < 2 && loadedUri != null) {
-                remoteRetryCount++
-                retriedOnceOnError = true
-                errorText = null
-                buffering = true
+            if (isCloudStream && loadedUri != null) {
                 val u = loadedUri
                 if (!isYouTube && u != null && (u.scheme == "http" || u.scheme == "https")) {
                     val uStr = u.toString()
                     var rootCause: Throwable? = error.cause
-                    var isHttpForbiddenOrAuth = false
+                    var httpErrCode: Int? = null
                     while (rootCause != null) {
-                        if (rootCause is HttpDataSource.InvalidResponseCodeException &&
-                            (rootCause.responseCode == 403 || rootCause.responseCode == 401)
-                        ) {
-                            isHttpForbiddenOrAuth = true
+                        if (rootCause is HttpDataSource.InvalidResponseCodeException) {
+                            httpErrCode = rootCause.responseCode
                             break
                         }
                         rootCause = rootCause.cause
                     }
-                    if (isHttpForbiddenOrAuth) {
-                        remoteUseOriginHeaders = !remoteUseOriginHeaders
-                    }
-                    val scopeNow = retryScope
-                    val knownHls = isHlsUrlFastPath(uStr) || hlsDetectCache[uStr] == true
-                    if (!knownHls && scopeNow != null) {
-                        scopeNow.launch {
-                            val detectedHls = detectHlsSource(uStr)
-                            if (released || loadedUri != u) return@launch
-                            val ms = buildRemoteMediaSource(
-                                url = uStr,
-                                uri = u,
-                                isHls = detectedHls,
-                                bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext),
-                                useChunkedForDirectHttp = false,
-                                cacheKey = if (detectedHls) null else MediaCache.cacheKeyFor(u),
-                                includeOriginHeaders = remoteUseOriginHeaders
-                            )
-                            setPlayerSourceWithExternal(appContext, player, resumePos) { ms }
-                            player.prepare()
-                            player.play()
+                    val isHttpAccessOrNotFound = httpErrCode in setOf(401, 403, 404)
+                    val canFallbackHeaders = isHttpAccessOrNotFound && remoteFallbackStage < 3
+                    val canTransientRetry = !isHttpAccessOrNotFound && remoteRetryCount < 2
+                    if (canFallbackHeaders || canTransientRetry) {
+                        var uaOverride: String? = null
+                        if (canFallbackHeaders) {
+                            remoteFallbackStage++
+                            when (remoteFallbackStage) {
+                                1 -> {
+                                    remoteUseOriginHeaders = true
+                                    uaOverride = null
+                                }
+                                2 -> {
+                                    remoteUseOriginHeaders = true
+                                    uaOverride = ANDROID_CHROME_UA
+                                }
+                                else -> {
+                                    remoteUseOriginHeaders = false
+                                    uaOverride = ANDROID_CHROME_UA
+                                }
+                            }
+                        } else {
+                            remoteRetryCount++
                         }
+                        retriedOnceOnError = true
+                        errorText = null
+                        buffering = true
+                        val scopeNow = retryScope
+                        val knownHls = isHlsUrlFastPath(uStr) || hlsDetectCache[uStr] == true
+                        if (!knownHls && scopeNow != null) {
+                            loadJob?.cancel()
+                            loadJob = scopeNow.launch {
+                                val detectedHls = detectHlsSource(uStr, currentHeaders)
+                                if (released || loadedUri != u) return@launch
+                                val ms = buildRemoteMediaSource(
+                                    url = uStr,
+                                    uri = u,
+                                    isHls = detectedHls,
+                                    bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext),
+                                    useChunkedForDirectHttp = false,
+                                    cacheKey = if (detectedHls) null else MediaCache.cacheKeyFor(u),
+                                    includeOriginHeaders = remoteUseOriginHeaders,
+                                    headers = currentHeaders,
+                                    userAgentOverride = uaOverride
+                                )
+                                setPlayerSourceWithExternal(appContext, player, resumePos) { ms }
+                                player.prepare()
+                                player.play()
+                            }
+                            return
+                        }
+                        val ms = buildRemoteMediaSource(
+                            url = uStr,
+                            uri = u,
+                            isHls = knownHls,
+                            bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext),
+                            useChunkedForDirectHttp = false,
+                            cacheKey = if (knownHls) null else MediaCache.cacheKeyFor(u),
+                            includeOriginHeaders = remoteUseOriginHeaders,
+                            headers = currentHeaders,
+                            userAgentOverride = uaOverride
+                        )
+                        setPlayerSourceWithExternal(appContext, player, resumePos) { ms }
+                        player.prepare()
+                        player.play()
                         return
                     }
-                    val ms = buildRemoteMediaSource(
-                        url = uStr,
-                        uri = u,
-                        isHls = knownHls,
-                        bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext),
-                        useChunkedForDirectHttp = false,
-                        cacheKey = if (knownHls) null else MediaCache.cacheKeyFor(u),
-                        includeOriginHeaders = remoteUseOriginHeaders
-                    )
-                    setPlayerSourceWithExternal(appContext, player, resumePos) { ms }
-                } else {
+                } else if (remoteRetryCount < 2) {
+                    remoteRetryCount++
+                    retriedOnceOnError = true
+                    errorText = null
+                    buffering = true
                     player.seekTo(resumePos)
+                    player.prepare()
+                    player.play()
+                    return
                 }
-                player.prepare()
-                player.play()
-                return
             }
             buffering = false
             var cause: Throwable? = error.cause
@@ -6737,10 +6853,12 @@ internal class SlotPlayerHolder(
 
     private var retryScope: CoroutineScope? = null
 
-    fun loadIfNeeded(uri: Uri, scope: CoroutineScope) {
+    fun loadIfNeeded(uri: Uri, scope: CoroutineScope, httpHeaders: Map<String, String> = emptyMap()) {
         retryScope = scope
-        if (loadedUri == uri) return
+        if (loadedUri == uri && currentHeaders == httpHeaders) return
+        loadJob?.cancel()
         loadedUri = uri
+        currentHeaders = httpHeaders
         errorText = null
         buffering = true
         runCatching {
@@ -6750,6 +6868,7 @@ internal class SlotPlayerHolder(
         isHdrContent = false
         retriedOnceOnError = false
         remoteRetryCount = 0
+        remoteFallbackStage = 0
         remoteUseOriginHeaders = false
         youtubeReResolvedOnError = false
         youtubeFallbackCount = 0
@@ -6768,7 +6887,7 @@ internal class SlotPlayerHolder(
         droppedVideoFrames = 0
         renderedVideoFrames = 0
 
-        scope.launch {
+        loadJob = scope.launch {
             val urlStr = uri.toString()
             if ((uri.scheme == "http" || uri.scheme == "https") && YouTubeResolver.isYouTubeUrl(urlStr)) {
                 loadYouTubeAudioPref(appContext)
@@ -6890,7 +7009,7 @@ internal class SlotPlayerHolder(
             val finalUrlStr = finalUri.toString()
             val isRemoteHttp = finalUri.scheme.equals("http", ignoreCase = true) ||
                 finalUri.scheme.equals("https", ignoreCase = true)
-            val isHls = isRemoteHttp && detectHlsSource(finalUrlStr)
+            val isHls = isRemoteHttp && detectHlsSource(finalUrlStr, currentHeaders)
             if (released || loadedUri != uri) return@launch
             val isDirectHttpVideo = isRemoteHttp && !isHls &&
                 !finalUrlStr.contains(".mpd", ignoreCase = true)
@@ -6901,7 +7020,8 @@ internal class SlotPlayerHolder(
                         url = finalUrlStr,
                         uri = finalUri,
                         isHls = true,
-                        bandwidthMeter = bandwidthMeter
+                        bandwidthMeter = bandwidthMeter,
+                        headers = currentHeaders
                     )
                 }
             } else if (isDirectHttpVideo) {
@@ -6912,7 +7032,8 @@ internal class SlotPlayerHolder(
                         uri = finalUri,
                         isHls = false,
                         bandwidthMeter = bandwidthMeter,
-                        useChunkedForDirectHttp = finalUrlStr.contains("googlevideo.com", ignoreCase = true)
+                        useChunkedForDirectHttp = finalUrlStr.contains("googlevideo.com", ignoreCase = true),
+                        headers = currentHeaders
                     )
                 }
             } else {
@@ -6922,8 +7043,9 @@ internal class SlotPlayerHolder(
                 setPlayerSourceWithExternal(appContext, player, 0L) {
                     val factory = if (isRemoteHttp) {
                         buildRemoteHttpDataSourceFactory(
-                            finalUrlStr,
-                            DefaultBandwidthMeter.getSingletonInstance(appContext)
+                            url = finalUrlStr,
+                            bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(appContext),
+                            headers = currentHeaders
                         )
                     } else {
                         DriveStreamResolver.buildDataSourceFactory(appContext)
@@ -7067,11 +7189,14 @@ internal class SlotPlayerHolder(
         youtubeTriedDirectHttp = false
         youtubePairTryIndex = 0
         retriedOnceOnError = false
+        remoteRetryCount = 0
+        remoteFallbackStage = 0
+        remoteUseOriginHeaders = false
         if ((isYouTube && hadError) || (player.mediaItemCount == 0 && player.playbackState == Player.STATE_IDLE)) {
             // Hata sonrası veya oturum açılamadıysa bağlantıyı tazeleyerek baştan yükle
             DriveStreamResolver.releaseSession(u)
             loadedUri = null
-            retryScope?.let { loadIfNeeded(u, it) }
+            retryScope?.let { loadIfNeeded(u, it, currentHeaders) }
             return
         }
         player.prepare()
@@ -7260,6 +7385,8 @@ internal class SlotPlayerHolder(
 
     fun release() {
         released = true
+        loadJob?.cancel()
+        loadJob = null
         cloudStatus = null
         scrubEngine.release()
         player.removeListener(listener)
@@ -7337,7 +7464,7 @@ fun StreamPlayerScreen(
         val holder = holders.getOrPut(slot.id) {
             SlotPlayerHolder(slot.id, context, isMultiView = slots.size > 1)
         }
-        holder.loadIfNeeded(slot.uri, scope)
+        holder.loadIfNeeded(slot.uri, scope, slot.httpHeaders)
     }
     LaunchedEffect(slotIds) {
         val removedIds = holders.keys.filter { it !in slotIds }
@@ -7787,7 +7914,7 @@ private fun SingleOrFocusedPlayerContent(
     val scope = rememberCoroutineScope()
     var showRing by remember { mutableStateOf(false) }
     var showFiltersPanel by remember { mutableStateOf(false) }
-    val castManager = remember(context) { UnifiedCastManager(context.applicationContext) }
+    val castManager = remember(context) { UnifiedCastManager.getInstance(context.applicationContext) }
     val castDevices by castManager.devices.collectAsState()
     val castDiscovering by castManager.isDiscovering.collectAsState()
     val castPlayback by castManager.playbackState.collectAsState()
@@ -7808,7 +7935,7 @@ private fun SingleOrFocusedPlayerContent(
     }
 
     DisposableEffect(castManager) {
-        onDispose { castManager.release() }
+        onDispose { castManager.stopDiscovery() }
     }
 
     // Cast aktifken yerel ExoPlayer'ı duraklat ve sesini kapat; Telefonda Ses Çal açıksa senkronize çal.

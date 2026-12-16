@@ -97,6 +97,11 @@ data class YouTubeQuality(
         opusSupported: Boolean = false
     ): Pair<String, String?> {
         if (isMuxed || isHls) return videoUrl to null
+        val isWebmVideo = codec == "VP9" || codec == "VP8" ||
+            YouTubeResolver.containerExtensionForUrl(videoUrl) == "webm"
+        if (isWebmVideo && codec != "AV1" && opusAudioUrl != null) {
+            return videoUrl to opusAudioUrl
+        }
         val (resolvedAudio, _, _) = resolveAudio(pref, opusSupported)
         return videoUrl to (resolvedAudio ?: m4aAudioUrl ?: audioUrl ?: opusAudioUrl)
     }
@@ -187,24 +192,56 @@ object YouTubeResolver {
         "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip"
 
     fun isAndroidVrStreamUrl(url: String?): Boolean =
-        url != null && url.contains("c=ANDROID_VR", ignoreCase = true)
+        url != null && (url.contains("c=ANDROID_VR", ignoreCase = true) ||
+            url.contains("/c/ANDROID_VR", ignoreCase = true))
 
     fun isMobileClientStreamUrl(url: String?): Boolean {
         if (url == null) return false
-        return url.contains("c=ANDROID_VR", ignoreCase = true) ||
+        return isAndroidVrStreamUrl(url) ||
             url.contains("c=IOS", ignoreCase = true) ||
-            url.contains("c=ANDROID", ignoreCase = true)
+            url.contains("/c/IOS", ignoreCase = true) ||
+            url.contains("c=ANDROID", ignoreCase = true) ||
+            url.contains("/c/ANDROID", ignoreCase = true)
     }
 
     fun userAgentForStreamUrl(url: String?): String = when {
         url == null -> USER_AGENT
-        url.contains("c=ANDROID_VR", ignoreCase = true) -> ANDROID_VR_UA
-        url.contains("c=IOS", ignoreCase = true) -> IOS_UA
-        url.contains("c=ANDROID", ignoreCase = true) -> ANDROID_UA
+        isAndroidVrStreamUrl(url) -> ANDROID_VR_UA
+        url.contains("c=IOS", ignoreCase = true) || url.contains("/c/IOS", ignoreCase = true) -> IOS_UA
+        url.contains("c=ANDROID", ignoreCase = true) || url.contains("/c/ANDROID", ignoreCase = true) -> ANDROID_UA
         else -> USER_AGENT
     }
 
     fun needsYoutubeReferer(url: String?): Boolean = !isMobileClientStreamUrl(url)
+
+    fun isYouTubeStreamUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val host = runCatching { Uri.parse(url).host?.lowercase(Locale.US) }.getOrNull() ?: return false
+        return host == "googlevideo.com" ||
+            host.endsWith(".googlevideo.com") ||
+            host == "youtube.com" ||
+            host.endsWith(".youtube.com") ||
+            host == "youtu.be" ||
+            host == "youtube-nocookie.com" ||
+            host.endsWith(".youtube-nocookie.com")
+    }
+
+    fun buildStreamHeaders(url: String?, existingHeaders: Map<String, String> = emptyMap()): Map<String, String> {
+        if (!isYouTubeStreamUrl(url)) return existingHeaders
+        val merged = LinkedHashMap<String, String>()
+        for ((k, v) in existingHeaders) {
+            if (!k.equals("User-Agent", ignoreCase = true) &&
+                !k.equals("Referer", ignoreCase = true) &&
+                !k.equals("Origin", ignoreCase = true)
+            ) {
+                merged[k] = v
+            }
+        }
+        merged["User-Agent"] = userAgentForStreamUrl(url)
+        merged["Referer"] = "https://www.youtube.com/"
+        merged["Origin"] = "https://www.youtube.com"
+        return merged
+    }
 
     fun containerExtensionForUrl(url: String?, fallback: String = "bin"): String {
         if (url.isNullOrBlank()) return fallback

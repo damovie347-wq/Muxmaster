@@ -1337,3 +1337,92 @@ private fun formatCastTime(ms: Long): String {
         String.format(Locale.US, "%02d:%02d", m, s)
     }
 }
+
+/**
+ * Uygulama içindeki diğer ekranlarda (Ana Ekran, Oynatıcı seçici vb.) aktif bir Cast oturumu
+ * sürerken altta gösterilen kompakt kontrol çubuğu. Tıklandığında tam Cast kontrol ekranını açar.
+ */
+@Composable
+fun MiniCastControlBar(
+    playbackState: CastPlaybackState,
+    onOpenControls: () -> Unit,
+    onPlayPause: () -> Unit,
+    onStop: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val devName = playbackState.activeDevice?.name ?: "TV Cihazı"
+    val isConnecting = playbackState.connectionState == CastConnectionState.CONNECTING
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        tonalElevation = 6.dp,
+        shadowElevation = 10.dp,
+        color = CastPanelBg,
+        contentColor = Color.White,
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, CastAccent.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+            .clickable(onClick = onOpenControls)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(CastAccent.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CastConnected,
+                    contentDescription = null,
+                    tint = CastAccent,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = playbackState.mediaTitle.ifBlank { devName },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (isConnecting) "$devName · Bağlanılıyor..." else "$devName · Kontroller için dokun",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CastAccent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onPlayPause,
+                modifier = Modifier.size(40.dp)
+            ) {
+                Icon(
+                    imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = if (playbackState.isPlaying) "Duraklat" else "Oynat",
+                    tint = Color.White,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+            IconButton(
+                onClick = onStop,
+                modifier = Modifier.size(40.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Stop,
+                    contentDescription = "Yayını Durdur",
+                    tint = Color(0xFFF87171),
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+    }
+}

@@ -20,8 +20,27 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.CastConnected
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
+import com.example.muxmaster.cast.ActiveCastControlBar
+import com.example.muxmaster.cast.CastConnectionState
+import com.example.muxmaster.cast.CastForegroundService
+import com.example.muxmaster.cast.MiniCastControlBar
+import com.example.muxmaster.cast.UnifiedCastManager
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CallMerge
 import androidx.compose.material.icons.filled.ContentCut
@@ -89,8 +108,14 @@ class MainActivity : AppCompatActivity() {
     /** Sistem seçicisinden yeni video ekleme mi yapılıyor, yoksa tekli video mu açılıyor? */
     private var pickingToAddSlot = false
 
+    private data class PendingExternalOpen(
+        val uri: Uri,
+        val title: String,
+        val httpHeaders: Map<String, String> = emptyMap()
+    )
+
     /** "Birlikte aç" ile gelen video: kullanıcıya ne yapmak istediği sorulur. */
-    private val pendingOpen = mutableStateOf<Pair<Uri, String>?>(null)
+    private val pendingOpen = mutableStateOf<PendingExternalOpen?>(null)
 
     /** Uygulama içinden zaten video oynarken yeni bir video seçildiğinde tekli mi çoklu mu sorulur. */
     private val pendingSingleOrMulti = mutableStateOf<Pair<Uri, String?>?>(null)
@@ -98,26 +123,36 @@ class MainActivity : AppCompatActivity() {
     /** Video başka bir uygulamadan (dosya yöneticisi vb.) mı açıldı? Öyleyse geri = o uygulamaya dön. */
     private val playFromExternal = mutableStateOf(false)
 
-    private fun openSingleInPlayer(uri: Uri, title: String? = null, fromExternal: Boolean = false) {
+    private fun openSingleInPlayer(
+        uri: Uri,
+        title: String? = null,
+        fromExternal: Boolean = false,
+        httpHeaders: Map<String, String> = emptyMap()
+    ) {
         rememberRecent(uri, title)
         playFromExternal.value = fromExternal
         DriveStreamResolver.releaseAllSessions()
         playSlots.clear()
-        playSlots.add(PlayerVideoSlot(nextSlotId++, uri, title))
+        playSlots.add(PlayerVideoSlot(nextSlotId++, uri, title, httpHeaders))
         screenState?.value = 5
     }
 
-    private fun addSlotInPlayer(uri: Uri, title: String? = null, fromExternal: Boolean? = null) {
+    private fun addSlotInPlayer(
+        uri: Uri,
+        title: String? = null,
+        fromExternal: Boolean? = null,
+        httpHeaders: Map<String, String> = emptyMap()
+    ) {
         rememberRecent(uri, title)
         if (fromExternal != null && playSlots.isEmpty()) {
             playFromExternal.value = fromExternal
         }
         if (playSlots.size < 4) {
-            playSlots.add(PlayerVideoSlot(nextSlotId++, uri, title))
+            playSlots.add(PlayerVideoSlot(nextSlotId++, uri, title, httpHeaders))
         } else {
             val removed = playSlots.lastOrNull()
             DriveStreamResolver.releaseSession(removed?.uri)
-            playSlots[playSlots.lastIndex] = PlayerVideoSlot(nextSlotId++, uri, title)
+            playSlots[playSlots.lastIndex] = PlayerVideoSlot(nextSlotId++, uri, title, httpHeaders)
         }
         screenState?.value = 5
     }
@@ -202,14 +237,17 @@ class MainActivity : AppCompatActivity() {
     private fun exitPlayer() {
         val external = playFromExternal.value
         playFromExternal.value = false
-        DriveStreamResolver.releaseAllSessions()
-        if (external) {
+        val castActive = UnifiedCastManager.getInstance(applicationContext).isCastActive()
+        if (!castActive) {
+            DriveStreamResolver.releaseAllSessions()
+        }
+        if (external && !castActive) {
             finish()
             overridePendingTransition(0, 0)
             return
         }
         playSlots.clear()
-        screenState?.value = 6
+        screenState?.value = if (castActive) HOME_SCREEN else 6
     }
 
     /** Depolama (Tüm dosyalara erişim) izni sorulsun mu? */
@@ -386,17 +424,20 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
 
-                pendingOpen.value?.let { (uri, name) ->
+                pendingOpen.value?.let { pending ->
+                    val uri = pending.uri
+                    val name = pending.title
+                    val headers = pending.httpHeaders
                     OpenWithChooser(
                         fileName = name,
                         onDismiss = { pendingOpen.value = null },
                         onPlaySingle = {
                             pendingOpen.value = null
-                            openSingleInPlayer(uri, name, fromExternal = true)
+                            openSingleInPlayer(uri, name, fromExternal = true, httpHeaders = headers)
                         },
                         onPlayMulti = {
                             pendingOpen.value = null
-                            addSlotInPlayer(uri, name, fromExternal = true)
+                            addSlotInPlayer(uri, name, fromExternal = true, httpHeaders = headers)
                         },
                         onMux = { pendingOpen.value = null; muxViewModel.onVideoSelected(uri, name); screen = 0 },
                         onTrim = { pendingOpen.value = null; trimViewModel.onVideoSelected(uri, name); screen = 2 },
@@ -422,6 +463,11 @@ class MainActivity : AppCompatActivity() {
                         rotationScrim.animateTo(0f, animationSpec = tween(220, easing = LinearOutSlowInEasing))
                     }
                 }
+
+                val castManager = remember { UnifiedCastManager.getInstance(applicationContext) }
+                val castPlayback by castManager.playbackState.collectAsState()
+                val isCastActive = castPlayback.connectionState == CastConnectionState.CONNECTED ||
+                    castPlayback.connectionState == CastConnectionState.CONNECTING
 
                 Box(modifier = Modifier.fillMaxSize()) {
                 when (screen) {
@@ -524,6 +570,69 @@ class MainActivity : AppCompatActivity() {
                         },
                         onShowAllFiles = { screen = 6 }
                     )
+                    8 -> {
+                        BackHandler { screen = HOME_SCREEN }
+                        LaunchedEffect(isCastActive) {
+                            if (!isCastActive) screen = HOME_SCREEN
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xFF0C0F16))
+                                .statusBarsPadding()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 12.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                IconButton(onClick = { screen = HOME_SCREEN }) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = "Geri",
+                                        tint = Color.White
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Icon(
+                                    imageVector = Icons.Rounded.CastConnected,
+                                    contentDescription = null,
+                                    tint = Color(0xFF66C2B4),
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = "TV Yayını Kontrolleri",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.weight(1f))
+                            ActiveCastControlBar(
+                                playbackState = castPlayback,
+                                onPlayPause = { castManager.togglePlayPause() },
+                                onSeekTo = { castManager.seekTo(it) },
+                                onVolumeChange = { castManager.setVolume(it) },
+                                onToggleMute = { castManager.toggleMute() },
+                                onRateChange = { castManager.setPlaybackRate(it) },
+                                onToggleLoop = { castManager.toggleLoop() },
+                                onSelectAudio = { castManager.selectAudioTrack(it) },
+                                onSelectSubtitle = { castManager.selectSubtitleTrack(it) },
+                                onPickExternalSubtitle = { },
+                                onTogglePhoneAudio = { castManager.setPlayAudioOnPhone(it) },
+                                onStop = {
+                                    castManager.stop()
+                                    DriveStreamResolver.releaseAllSessions()
+                                    screen = HOME_SCREEN
+                                }
+                            )
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
                     else -> SettingsScreen(
                         outputFolderUri = muxViewModel.outputFolderUri,
                         onPickOutputFolder = { pickDefaultOutputFolderLauncher.launch(null) },
@@ -553,6 +662,24 @@ class MainActivity : AppCompatActivity() {
                 // `background` önce yazılırsa siyah dikdörtgen katmanın DIŞINDA kalır ve
                 // alpha=0 olsa bile tam opak çizilir -> uygulama tamamen siyah görünür.
                 // Doğru sıra: önce `graphicsLayer`, sonra `background` (alpha artık zemine de uygulanır).
+                if (isCastActive && screen != 5 && screen != 8) {
+                    MiniCastControlBar(
+                        playbackState = castPlayback,
+                        onOpenControls = {
+                            screen = if (playSlots.isNotEmpty()) 5 else 8
+                        },
+                        onPlayPause = { castManager.togglePlayPause() },
+                        onStop = {
+                            castManager.stop()
+                            DriveStreamResolver.releaseAllSessions()
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                    )
+                }
+
                 if (rotationScrim.value > 0.001f) {
                     Box(
                         modifier = Modifier
@@ -574,6 +701,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.action == CastForegroundService.ACTION_OPEN_CAST_CONTROLS) {
+            if (UnifiedCastManager.getInstance(applicationContext).isCastActive()) {
+                screenState?.value = if (playSlots.isNotEmpty()) 5 else 8
+            }
+            intent.action = null
+            return
+        }
         val uri = when (intent.action) {
             Intent.ACTION_VIEW -> intent.data
             Intent.ACTION_SEND -> intent.getStreamUriCompat() ?: extractSharedUrl(intent.getStringExtra(Intent.EXTRA_TEXT))
@@ -582,10 +716,18 @@ class MainActivity : AppCompatActivity() {
 
         val scheme = uri.scheme?.lowercase()
         if (scheme == "http" || scheme == "https") {
+            val httpHeaders = extractHttpHeaders(intent)
+            val title = intent.getStringExtra("title")
+                ?: intent.getStringExtra(Intent.EXTRA_TITLE)
+                ?: intent.getStringExtra(Intent.EXTRA_SUBJECT)
             if (com.example.muxmaster.data.YouTubeResolver.isYouTubeUrl(uri.toString()) || playSlots.isEmpty()) {
-                openSingleInPlayer(uri, fromExternal = true)
+                openSingleInPlayer(uri, title = title, fromExternal = true, httpHeaders = httpHeaders)
             } else {
-                pendingOpen.value = uri to (uri.lastPathSegment ?: uri.toString())
+                pendingOpen.value = PendingExternalOpen(
+                    uri = uri,
+                    title = title ?: uri.lastPathSegment ?: uri.toString(),
+                    httpHeaders = httpHeaders
+                )
             }
             intent.action = null
             return
@@ -602,7 +744,7 @@ class MainActivity : AppCompatActivity() {
         when {
             mimeType.startsWith("video/") || displayName.substringAfterLast('.', "").lowercase() in
                 setOf("mkv", "mp4", "avi", "mov", "webm", "ts", "m2ts", "m4v", "3gp", "flv", "wmv") -> {
-                pendingOpen.value = uri to displayName
+                pendingOpen.value = PendingExternalOpen(uri = uri, title = displayName)
             }
             mimeType.startsWith("audio/") -> {
                 converterViewModel.onAudioFilesSelected(listOf(uri to displayName))
@@ -627,6 +769,114 @@ class MainActivity : AppCompatActivity() {
     companion object {
         /** Ana ekran (kart menüsü) ekran numarası. */
         private const val HOME_SCREEN = 7
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractHttpHeaders(intent: Intent): Map<String, String> {
+        val result = linkedMapOf<String, String>()
+        val canonicalKeys = linkedMapOf<String, String>()
+
+        fun putHeader(rawKey: String?, rawValue: String?) {
+            val key = rawKey?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            val value = rawValue?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            val lower = key.lowercase(java.util.Locale.US)
+            val canonical = when (lower) {
+                "user-agent", "user_agent", "ua" -> "User-Agent"
+                "referer", "referrer" -> "Referer"
+                "origin" -> "Origin"
+                "cookie", "cookies" -> "Cookie"
+                "authorization" -> "Authorization"
+                else -> canonicalKeys[lower] ?: key
+            }
+            canonicalKeys[lower] = canonical
+            result[canonical] = value
+        }
+
+        fun parseHeaderStringArray(arr: List<String>?) {
+            if (arr.isNullOrEmpty()) return
+            var i = 0
+            while (i < arr.size) {
+                val item = arr[i].trim()
+                if (i + 1 < arr.size && !item.contains(':')) {
+                    putHeader(item, arr[i + 1])
+                    i += 2
+                } else {
+                    val colon = item.indexOf(':')
+                    if (colon > 0) {
+                        putHeader(item.substring(0, colon), item.substring(colon + 1))
+                    }
+                    i += 1
+                }
+            }
+        }
+
+        fun parseBundle(bundle: Bundle?) {
+            if (bundle == null) return
+            for (k in bundle.keySet()) {
+                val v = bundle.getString(k) ?: bundle.get(k)?.toString()
+                putHeader(k, v)
+            }
+        }
+
+        fun parseHeaderBlock(raw: String?) {
+            if (raw.isNullOrBlank()) return
+            raw.split('\n', '\r').forEach { line ->
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    putHeader(line.substring(0, colon), line.substring(colon + 1))
+                }
+            }
+        }
+
+        val arrayExtraKeys = listOf(
+            "headers",
+            "android.media.intent.extra.HTTP_HEADERS",
+            "http_headers",
+            "extra_headers"
+        )
+        for (extraKey in arrayExtraKeys) {
+            runCatching { intent.getStringArrayExtra(extraKey)?.toList() }.getOrNull()?.let { parseHeaderStringArray(it) }
+            runCatching { intent.getStringArrayListExtra(extraKey) }.getOrNull()?.let { parseHeaderStringArray(it) }
+            runCatching { intent.getBundleExtra(extraKey) }.getOrNull()?.let { parseBundle(it) }
+            runCatching { intent.getStringExtra(extraKey) }.getOrNull()?.let { parseHeaderBlock(it) }
+            runCatching { intent.getSerializableExtra(extraKey) as? Map<*, *> }.getOrNull()?.forEach { (k, v) ->
+                putHeader(k?.toString(), v?.toString())
+            }
+        }
+
+        listOf("User-Agent", "user-agent", "user_agent", "ua").forEach { k ->
+            runCatching { intent.getStringExtra(k) }.getOrNull()?.let { putHeader("User-Agent", it) }
+        }
+        listOf("Referer", "referer", "referrer", Intent.EXTRA_REFERRER_NAME).forEach { k ->
+            runCatching { intent.getStringExtra(k) }.getOrNull()?.let { putHeader("Referer", it) }
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_REFERRER, Uri::class.java)
+            else intent.getParcelableExtra(Intent.EXTRA_REFERRER)
+        }.getOrNull()?.toString()?.takeIf {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        }?.let { putHeader("Referer", it) }
+
+        listOf("Origin", "origin").forEach { k ->
+            runCatching { intent.getStringExtra(k) }.getOrNull()?.let { putHeader("Origin", it) }
+        }
+        listOf("Cookie", "cookie", "cookies").forEach { k ->
+            runCatching { intent.getStringExtra(k) }.getOrNull()?.let { putHeader("Cookie", it) }
+        }
+        listOf("Authorization", "authorization").forEach { k ->
+            runCatching { intent.getStringExtra(k) }.getOrNull()?.let { putHeader("Authorization", it) }
+        }
+
+        val ref = result["Referer"]
+        if (ref != null && !result.containsKey("Origin")) {
+            runCatching {
+                val u = java.net.URL(ref)
+                if (u.protocol.equals("http", ignoreCase = true) || u.protocol.equals("https", ignoreCase = true)) {
+                    putHeader("Origin", "${u.protocol}://${u.authority}")
+                }
+            }
+        }
+        return result
     }
 
     @Suppress("DEPRECATION")

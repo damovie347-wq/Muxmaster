@@ -3,6 +3,7 @@ package com.example.muxmaster.cast
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.mediarouter.media.MediaRouteSelector
 import androidx.mediarouter.media.MediaRouter
 import com.google.android.gms.cast.CastMediaControlIntent
@@ -10,6 +11,7 @@ import com.google.android.gms.cast.MediaInfo
 import com.google.android.gms.cast.MediaLoadRequestData
 import com.google.android.gms.cast.MediaMetadata
 import com.google.android.gms.cast.MediaSeekOptions
+import com.google.android.gms.cast.MediaStatus
 import com.google.android.gms.cast.MediaTrack
 import com.google.android.gms.cast.framework.CastContext
 import com.google.android.gms.cast.framework.CastOptions
@@ -69,6 +71,7 @@ class GoogleCastBridge(private val context: Context) {
             subtitleTracks: List<CastTrackInfo> = emptyList(),
             activeSubtitleTrackId: Long? = null
         )
+        fun onMediaError(message: String)
         fun onError(message: String)
     }
 
@@ -82,6 +85,8 @@ class GoogleCastBridge(private val context: Context) {
 
     private var pendingSessionDeferred: CompletableDeferred<CastSession?>? = null
     private var callbacks: PlaybackCallbacks? = null
+    @Volatile
+    private var ignoreIdleErrorUntilLoad = false
 
     private val _devices = MutableStateFlow<List<CastDevice>>(emptyList())
     val devices: StateFlow<List<CastDevice>> = _devices.asStateFlow()
@@ -89,7 +94,20 @@ class GoogleCastBridge(private val context: Context) {
     private val remoteMediaCallback = object : RemoteMediaClient.Callback() {
         override fun onStatusUpdated() {
             val client = currentRemoteMediaClient() ?: return
-            val activeIds = client.mediaStatus?.activeTrackIds?.toSet().orEmpty()
+            val status = client.mediaStatus
+            if (status != null &&
+                status.playerState == MediaStatus.PLAYER_STATE_IDLE &&
+                status.idleReason == MediaStatus.IDLE_REASON_ERROR &&
+                !ignoreIdleErrorUntilLoad
+            ) {
+                Log.w(
+                    "GoogleCastBridge",
+                    "Receiver reported IDLE_REASON_ERROR for content=${client.mediaInfo?.contentId} mime=${client.mediaInfo?.contentType}"
+                )
+                callbacks?.onMediaError("Chromecast medya akışını oynatamadı")
+                return
+            }
+            val activeIds = status?.activeTrackIds?.toSet().orEmpty()
             val audioTracks = client.mediaInfo?.mediaTracks
                 .orEmpty()
                 .filter { it.type == MediaTrack.TYPE_AUDIO }
@@ -226,6 +244,7 @@ class GoogleCastBridge(private val context: Context) {
         val session: CastSession? = if (route.isSelected && ctx.sessionManager.currentCastSession?.isConnected == true) {
             ctx.sessionManager.currentCastSession
         } else {
+            pendingSessionDeferred?.cancel()
             val deferred = CompletableDeferred<CastSession?>()
             pendingSessionDeferred = deferred
             router.selectRoute(route)
@@ -239,6 +258,8 @@ class GoogleCastBridge(private val context: Context) {
 
         val remoteClient = session.remoteMediaClient
             ?: return@withContext Result.failure(IllegalStateException("RemoteMediaClient hazır değil"))
+        remoteClient.unregisterCallback(remoteMediaCallback)
+        remoteClient.registerCallback(remoteMediaCallback)
 
         val loadRequest = buildLoadRequest(
             streamUrl = streamUrl,
@@ -250,12 +271,15 @@ class GoogleCastBridge(private val context: Context) {
             startPositionMs = startPositionMs
         )
 
+        ignoreIdleErrorUntilLoad = true
         val loadDeferred = CompletableDeferred<Result<Unit>>()
         remoteClient.load(loadRequest).setResultCallback { result ->
+            ignoreIdleErrorUntilLoad = false
             if (result.status.isSuccess) {
                 loadDeferred.complete(Result.success(Unit))
             } else {
                 val msg = result.status.statusMessage?.takeIf { it.isNotBlank() } ?: "Medya yüklenemedi"
+                Log.w("GoogleCastBridge", "Cast load failed (${result.status.statusCode}): $msg")
                 loadDeferred.complete(
                     Result.failure(
                         IllegalStateException("Google Cast medya hatası (${result.status.statusCode}): $msg")
@@ -264,8 +288,9 @@ class GoogleCastBridge(private val context: Context) {
             }
         }
 
-        withTimeoutOrNull(12_000L) { loadDeferred.await() }
-            ?: Result.success(Unit)
+        val loadResult = withTimeoutOrNull(12_000L) { loadDeferred.await() }
+        ignoreIdleErrorUntilLoad = false
+        loadResult ?: Result.failure(IllegalStateException("Google Cast medya yükleme zaman aşımı"))
     }
 
     /**

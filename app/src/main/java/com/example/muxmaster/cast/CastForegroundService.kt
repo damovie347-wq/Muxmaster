@@ -140,7 +140,8 @@ class CastForegroundService : Service() {
 
     private fun buildNotification(title: String, text: String): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            action = ACTION_OPEN_CAST_CONTROLS
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val contentPendingIntent = PendingIntent.getActivity(this, 10, openIntent, piFlags)
@@ -186,6 +187,7 @@ class CastForegroundService : Service() {
     }
 
     companion object {
+        const val ACTION_OPEN_CAST_CONTROLS = "com.example.muxmaster.cast.ACTION_OPEN_CAST_CONTROLS"
         private const val CHANNEL_ID = "cast_playback_channel"
         private const val NOTIF_ID = 4243
         private const val ACTION_START = "com.example.muxmaster.cast.ACTION_START"
