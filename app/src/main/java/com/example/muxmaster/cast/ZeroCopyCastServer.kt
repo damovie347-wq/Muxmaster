@@ -9,8 +9,6 @@ import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.FFmpegSession
 import com.arthenica.ffmpegkit.ReturnCode
-import androidx.media3.common.C
-import com.example.muxmaster.data.DriveStreamResolver
 import com.example.muxmaster.data.YouTubeResolver
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -235,8 +233,7 @@ class ZeroCopyCastServer(private val context: Context) {
             )
         } else {
             val mime = request.mimeType ?: guessMimeType(request.mediaUri, context)
-            val ext = extensionForMimeType(mime, request.mediaUri)
-            mediaPath = if (ext != null) "$MEDIA_PATH.$ext" else MEDIA_PATH
+            mediaPath = MEDIA_PATH
             currentMedia = when (scheme) {
                 "http", "https" -> MediaSource.RemoteProxy(
                     url = request.mediaUri.toString(),
@@ -395,14 +392,6 @@ class ZeroCopyCastServer(private val context: Context) {
         return (deltaBytes * 1000L) / elapsedMs
     }
 
-    fun getCurrentMediaSizeBytes(): Long? {
-        return when (val m = currentMedia) {
-            is MediaSource.LocalFile -> m.file.length().takeIf { it > 0L }
-            is MediaSource.ContentUri -> m.sizeBytes.takeIf { it > 0L }
-            else -> null
-        }
-    }
-
     fun clearMedia() {
         cancelAllRemuxSessions()
         lastRemuxFailed.set(false)
@@ -466,7 +455,7 @@ class ZeroCopyCastServer(private val context: Context) {
                         val canKeepAlive = serveHlsProxy(client, req, keepAlive)
                         if (!canKeepAlive) break
                     }
-                    req.path == MEDIA_PATH || req.path.startsWith("$MEDIA_PATH.") || req.path.startsWith("$MEDIA_PATH/") || req.path.startsWith(REMUX_PATH_PREFIX) -> {
+                    req.path == MEDIA_PATH || req.path.startsWith(REMUX_PATH_PREFIX) -> {
                         val canKeepAlive = serveMedia(client, req, keepAlive)
                         if (!canKeepAlive) break
                     }
@@ -726,17 +715,15 @@ class ZeroCopyCastServer(private val context: Context) {
                 append("Content-Type: ${media.mimeType}\r\n")
                 appendCorsHeaders()
                 append("Accept-Ranges: none\r\n")
-                append("Transfer-Encoding: chunked\r\n")
                 append("transferMode.dlna.org: Streaming\r\n")
                 append("contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
                 append("Connection: close\r\n\r\n")
             }
             writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
 
-            writeHttpChunk(client, firstBuf, 0, firstRead)
+            writeAll(client, firstBuf, 0, firstRead)
             totalBytesTransferred.addAndGet(firstRead.toLong())
-            pipeIn?.let { streamChunkedWithBuffer(it, client) }
-            writeHttpChunkEnd(client)
+            pipeIn?.let { streamWithBuffer(it, client, Long.MAX_VALUE) }
         } finally {
             if (sessionId >= 0L) {
                 activeRemuxSessions.remove(sessionId)
@@ -879,16 +866,14 @@ class ZeroCopyCastServer(private val context: Context) {
                 append("Content-Type: ${media.mimeType}\r\n")
                 appendCorsHeaders()
                 append("Accept-Ranges: none\r\n")
-                append("Transfer-Encoding: chunked\r\n")
                 append("transferMode.dlna.org: Streaming\r\n")
                 append("contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
                 append("Connection: close\r\n\r\n")
             }
             writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
-            writeHttpChunk(client, firstBuf, 0, firstRead)
+            writeAll(client, firstBuf, 0, firstRead)
             totalBytesTransferred.addAndGet(firstRead.toLong())
-            pipeIn?.let { streamChunkedWithBuffer(it, client) }
-            writeHttpChunkEnd(client)
+            pipeIn?.let { streamWithBuffer(it, client, Long.MAX_VALUE) }
         } finally {
             if (sessionId >= 0L) {
                 activeRemuxSessions.remove(sessionId)
@@ -996,57 +981,6 @@ class ZeroCopyCastServer(private val context: Context) {
         media: MediaSource.ContentUri,
         keepAlive: Boolean
     ): Boolean {
-        if (DriveStreamResolver.isCloudSafUri(media.uri)) {
-            val cloudServed = runCatching {
-                val session = DriveStreamResolver.session(context, media.uri)
-                session.ensureOpen()
-                val total = session.totalLength.takeIf { it > 0L } ?: media.sizeBytes
-                if (total > 0L) {
-                    val range = parseRangeHeader(req.rangeHeader, total)
-                    if (req.rangeHeader != null && range == null) {
-                        send416(client, total, keepAlive)
-                        return keepAlive
-                    }
-                    val start = range?.first ?: 0L
-                    val end = range?.second ?: (total - 1L)
-                    val contentLength = end - start + 1L
-                    val isPartial = range != null
-                    sendMediaHeaders(
-                        client = client,
-                        isPartial = isPartial,
-                        mimeType = media.mimeType,
-                        contentLength = contentLength,
-                        start = start,
-                        end = end,
-                        total = total,
-                        keepAlive = keepAlive
-                    )
-                    if (req.method != "HEAD" && contentLength > 0L) {
-                        val buf = ByteArray(TRANSFER_BUFFER_SIZE)
-                        var pos = start
-                        var remaining = contentLength
-                        while (remaining > 0L && running.get() && client.isOpen) {
-                            val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                            val n = session.readAt(pos, buf, 0, toRead)
-                            if (n == C.RESULT_END_OF_INPUT || n <= 0) break
-                            writeAll(client, buf, 0, n)
-                            pos += n
-                            remaining -= n
-                            totalBytesTransferred.addAndGet(n.toLong())
-                        }
-                    }
-                    true
-                } else {
-                    false
-                }
-            }.getOrElse { e ->
-                if (e is IOException && !running.get()) throw e
-                Log.w(TAG, "CloudSAF stream fallback for ${media.uri}: ${e.message}")
-                false
-            }
-            if (cloudServed) return keepAlive
-        }
-
         val pfd: ParcelFileDescriptor? = runCatching {
             context.contentResolver.openFileDescriptor(media.uri, "r")
         }.getOrNull()
@@ -1057,9 +991,8 @@ class ZeroCopyCastServer(private val context: Context) {
                     val fc = fis.channel
                     val detectedSize = runCatching { fc.size() }.getOrElse { -1L }
                     val total = if (detectedSize > 0L) detectedSize else media.sizeBytes
-                    val isSeekableChannel = detectedSize > 0L && runCatching { fc.position(0L); true }.getOrDefault(false)
 
-                    if (total > 0L && isSeekableChannel) {
+                    if (total > 0L) {
                         val range = parseRangeHeader(req.rangeHeader, total)
                         if (req.rangeHeader != null && range == null) {
                             send416(client, total, keepAlive)
@@ -1121,23 +1054,15 @@ class ZeroCopyCastServer(private val context: Context) {
                 }
                 return keepAlive
             } else {
-                val isHead = req.method == "HEAD"
                 val headerStr = buildString {
                     append("HTTP/1.1 200 OK\r\n")
                     append("Content-Type: ${media.mimeType}\r\n")
                     appendCorsHeaders()
-                    append("Accept-Ranges: none\r\n")
-                    if (!isHead) {
-                        append("Transfer-Encoding: chunked\r\n")
-                    }
-                    append("transferMode.dlna.org: Streaming\r\n")
-                    append("contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
                     append("Connection: close\r\n\r\n")
                 }
                 writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
-                if (!isHead) {
-                    streamChunkedWithBuffer(stream, client)
-                    writeHttpChunkEnd(client)
+                if (req.method != "HEAD") {
+                    streamWithBuffer(stream, client, Long.MAX_VALUE)
                 }
                 return false
             }
@@ -1158,18 +1083,6 @@ class ZeroCopyCastServer(private val context: Context) {
             conn = openRemoteConnection(targetUrl, req.method, req.rangeHeader, customHeaders)
             var finalUrl = conn.url?.toString() ?: targetUrl
             var status = conn.responseCode
-            if (status == 403 && YouTubeResolver.isYouTubeStreamUrl(targetUrl)) {
-                conn.disconnect()
-                val stripped = customHeaders.filterKeys {
-                    !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true)
-                }
-                conn = openRemoteConnection(targetUrl, req.method, req.rangeHeader, stripped)
-                finalUrl = conn.url?.toString() ?: targetUrl
-                status = conn.responseCode
-            }
-            if (status !in 200..299) {
-                Log.w(TAG, "serveRemoteUrl ${req.method} upstream HTTP $status for ${targetUrl.take(120)}")
-            }
             var rawContentType = conn.contentType ?: fallbackMimeType
             var contentLength = conn.contentLengthLong
             var contentRange = conn.getHeaderField("Content-Range")
@@ -1177,18 +1090,16 @@ class ZeroCopyCastServer(private val context: Context) {
 
             if (req.method == "HEAD" && status !in 200..299) {
                 conn.disconnect()
-                val probeRangeHeader = if (isHlsUrl(targetUrl)) null else "bytes=0-0"
-                conn = openRemoteConnection(targetUrl, "GET", probeRangeHeader, customHeaders)
+                conn = openRemoteConnection(targetUrl, "GET", "bytes=0-0", customHeaders)
                 finalUrl = conn.url?.toString() ?: targetUrl
                 val probeStatus = conn.responseCode
                 if (probeStatus in 200..299) {
                     status = 200
                     rawContentType = conn.contentType ?: fallbackMimeType
-                    val probeRange = conn.getHeaderField("Content-Range")
+                    contentRange = conn.getHeaderField("Content-Range")
                     acceptRanges = conn.getHeaderField("Accept-Ranges") ?: "bytes"
-                    val totalFromRange = probeRange?.substringAfterLast('/')?.trim()?.toLongOrNull()
+                    val totalFromRange = contentRange?.substringAfterLast('/')?.trim()?.toLongOrNull()
                     contentLength = totalFromRange ?: conn.contentLengthLong
-                    contentRange = null
                 } else {
                     status = probeStatus
                 }
@@ -1465,30 +1376,6 @@ class ZeroCopyCastServer(private val context: Context) {
         }
     }
 
-    private fun writeHttpChunk(dest: SocketChannel, data: ByteArray, offset: Int, length: Int) {
-        if (length <= 0) return
-        val sizeLine = (Integer.toHexString(length) + "\r\n").toByteArray(StandardCharsets.ISO_8859_1)
-        writeAll(dest, sizeLine)
-        writeAll(dest, data, offset, length)
-        writeAll(dest, byteArrayOf('\r'.code.toByte(), '\n'.code.toByte()))
-    }
-
-    private fun writeHttpChunkEnd(dest: SocketChannel) {
-        runCatching {
-            writeAll(dest, "0\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
-        }
-    }
-
-    private fun streamChunkedWithBuffer(input: InputStream, dest: SocketChannel) {
-        val rawBuf = ByteArray(TRANSFER_BUFFER_SIZE)
-        while (running.get() && dest.isOpen) {
-            val read = input.read(rawBuf, 0, rawBuf.size)
-            if (read <= 0) break
-            writeHttpChunk(dest, rawBuf, 0, read)
-            totalBytesTransferred.addAndGet(read.toLong())
-        }
-    }
-
     private fun streamWithBuffer(input: InputStream, dest: SocketChannel, maxBytes: Long) {
         val rawBuf = ByteArray(TRANSFER_BUFFER_SIZE)
         var remaining = maxBytes
@@ -1559,13 +1446,6 @@ class ZeroCopyCastServer(private val context: Context) {
     }
 
     private fun queryContentLength(uri: Uri): Long {
-        if (DriveStreamResolver.isCloudSafUri(uri)) {
-            runCatching {
-                val s = DriveStreamResolver.session(context, uri)
-                s.ensureOpen()
-                if (s.totalLength > 0L) return s.totalLength
-            }
-        }
         runCatching {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
                 if (c.moveToFirst()) {
@@ -1580,24 +1460,9 @@ class ZeroCopyCastServer(private val context: Context) {
         runCatching {
             context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
                 if (pfd.statSize > 0L) return pfd.statSize
-                FileInputStream(pfd.fileDescriptor).use { fis ->
-                    val fcSize = runCatching { fis.channel.size() }.getOrElse { -1L }
-                    if (fcSize > 0L) return fcSize
-                }
             }
         }
         return -1L
-    }
-
-    private fun queryDisplayName(uri: Uri): String? {
-        return runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0 && !c.isNull(idx)) c.getString(idx) else null
-                } else null
-            }
-        }.getOrNull()
     }
 
     private fun isHlsUrl(url: String): Boolean {
@@ -1605,19 +1470,20 @@ class ZeroCopyCastServer(private val context: Context) {
         val pathOnly = lower.substringBefore('?').substringBefore('#')
         return pathOnly.contains(".m3u8") ||
             lower.contains("/hls/") ||
-            lower.contains("hls_variant") ||
-            lower.contains("hls_playlist") ||
-            lower.contains("manifest.googlevideo.com") ||
             lower.contains("master.txt") ||
             lower.contains("playlist.txt") ||
             lower.contains("index.txt") ||
             lower.contains("chunklist")
     }
 
-    private fun guessMimeFromName(nameOrPath: String): String? {
-        val pathOnly = nameOrPath.lowercase(Locale.US).substringBefore('?').substringBefore('#')
+    private fun guessMimeType(uri: Uri, context: Context): String {
+        if (uri.scheme == "content") {
+            context.contentResolver.getType(uri)?.let { if (it.isNotBlank()) return it }
+        }
+        val raw = uri.toString()
+        if (isHlsUrl(raw)) return "application/x-mpegURL"
+        val pathOnly = raw.lowercase(Locale.US).substringBefore('?').substringBefore('#')
         return when {
-            pathOnly.contains(".m3u8") -> "application/x-mpegURL"
             pathOnly.contains(".mkv") -> "video/x-matroska"
             pathOnly.contains(".webm") -> "video/webm"
             pathOnly.endsWith(".ts") -> "video/mp2t"
@@ -1625,50 +1491,8 @@ class ZeroCopyCastServer(private val context: Context) {
             pathOnly.contains(".avi") -> "video/x-msvideo"
             pathOnly.contains(".mp3") -> "audio/mpeg"
             pathOnly.contains(".aac") -> "audio/aac"
-            pathOnly.contains(".m4a") -> "audio/mp4"
             pathOnly.contains(".flac") -> "audio/flac"
-            pathOnly.contains(".mp4") -> "video/mp4"
-            else -> null
-        }
-    }
-
-    private fun guessMimeType(uri: Uri, context: Context): String {
-        if (uri.scheme == "content") {
-            val resolverMime = context.contentResolver.getType(uri)?.trim()
-            if (!resolverMime.isNullOrBlank() &&
-                !resolverMime.equals("application/octet-stream", ignoreCase = true) &&
-                !resolverMime.equals("*/*", ignoreCase = true)
-            ) {
-                return if (resolverMime.equals("application/x-matroska", ignoreCase = true)) {
-                    "video/x-matroska"
-                } else {
-                    resolverMime
-                }
-            }
-            queryDisplayName(uri)?.let { name ->
-                guessMimeFromName(name)?.let { return it }
-            }
-        }
-        val raw = uri.toString()
-        if (isHlsUrl(raw)) return "application/x-mpegURL"
-        return guessMimeFromName(raw) ?: "video/mp4"
-    }
-
-    private fun extensionForMimeType(mimeType: String, uri: Uri): String? {
-        val lower = mimeType.lowercase(Locale.US)
-        return when {
-            lower.contains("matroska") -> "mkv"
-            lower.contains("webm") -> "webm"
-            lower.contains("mpegurl") -> "m3u8"
-            lower.contains("mp2t") -> "ts"
-            lower.contains("quicktime") -> "mov"
-            lower.contains("x-msvideo") -> "avi"
-            lower.contains("audio/mpeg") -> "mp3"
-            lower.contains("audio/aac") -> "aac"
-            lower.contains("audio/flac") -> "flac"
-            lower.contains("audio/mp4") -> "m4a"
-            lower.contains("mp4") -> "mp4"
-            else -> queryDisplayName(uri)?.substringAfterLast('.', "")?.lowercase(Locale.US)?.takeIf { it.length in 2..5 }
+            else -> "video/mp4"
         }
     }
 

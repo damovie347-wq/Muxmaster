@@ -2,7 +2,6 @@ package com.example.muxmaster.cast
 
 import android.content.Context
 import android.net.Uri
-import com.example.muxmaster.data.DriveStreamResolver
 import com.example.muxmaster.data.YouTubeResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -391,19 +390,12 @@ class UnifiedCastManager(context: Context) {
             }
 
             CastProtocol.DLNA -> {
-                if (DriveStreamResolver.isCloudSafUri(effectiveRequest.mediaUri)) {
-                    withContext(Dispatchers.IO) {
-                        val seekable = runCatching { DriveStreamResolver.prepareSession(appContext, effectiveRequest.mediaUri) }.getOrDefault(false)
-                        if (seekable) DriveStreamResolver.warmIndex(effectiveRequest.mediaUri)
-                    }
-                }
                 val setResult = dlnaController.setAVTransportURIResult(
                     device = device,
                     mediaUrl = streamUrl,
                     title = effectiveRequest.title,
                     mimeType = mimeType,
-                    subtitleUrl = subtitleUrl,
-                    mediaSizeBytes = server.getCurrentMediaSizeBytes()
+                    subtitleUrl = subtitleUrl
                 )
                 if (setResult.isFailure) {
                     setResult
@@ -610,7 +602,11 @@ class UnifiedCastManager(context: Context) {
             )
         }
 
+        val isMkvOrWebm = lastMimeType.contains("matroska", ignoreCase = true) ||
+            lastMimeType.contains("webm", ignoreCase = true) ||
+            lastRequest?.mediaUri?.toString()?.contains(".mkv", ignoreCase = true) == true
         if (device.protocol == CastProtocol.GOOGLE_CAST &&
+            !isMkvOrWebm &&
             activeAudioRemuxIndex == null &&
             googleCastBridge.hasMediaTrack(trackId)
         ) {

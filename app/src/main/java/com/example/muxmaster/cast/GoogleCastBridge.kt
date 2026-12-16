@@ -115,9 +115,9 @@ class GoogleCastBridge(private val context: Context) {
                 }
                 Log.w(
                     "GoogleCastBridge",
-                    "Receiver reported IDLE_REASON_ERROR for content=$statusContentId mime=${client.mediaInfo?.contentType} streamType=${client.mediaInfo?.streamType}"
+                    "Receiver reported IDLE_REASON_ERROR for content=$statusContentId mime=${client.mediaInfo?.contentType}"
                 )
-                callbacks?.onMediaError("Chromecast medya akışını oynatamadı (${client.mediaInfo?.contentType ?: "bilinmeyen format"})")
+                callbacks?.onMediaError("Chromecast medya akışını oynatamadı")
                 return
             }
             val activeIds = status?.activeTrackIds?.toSet().orEmpty()
@@ -476,9 +476,8 @@ class GoogleCastBridge(private val context: Context) {
             emptyList()
         }
 
-        val isLiveRemux = streamUrl.contains(ZeroCopyCastServer.REMUX_PATH_PREFIX)
         val mediaInfoBuilder = MediaInfo.Builder(streamUrl)
-            .setStreamType(if (isLiveRemux) MediaInfo.STREAM_TYPE_LIVE else MediaInfo.STREAM_TYPE_BUFFERED)
+            .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
             .setContentType(mimeType)
             .setMetadata(metadata)
 

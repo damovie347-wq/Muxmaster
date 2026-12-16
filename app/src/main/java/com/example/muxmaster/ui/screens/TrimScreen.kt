@@ -2964,9 +2964,7 @@ internal fun TrackMenuButtons(
                 }
             )
             HorizontalDivider()
-            if (youtubeAudioTracks.isNotEmpty() && onSelectYoutubeAudioTrack != null) {
-                val ytPref = youtubeAudioPrefState.value
-                val opusOk = YouTubeResolver.isOpusSupported()
+            if (youtubeAudioTracks.size > 1 && onSelectYoutubeAudioTrack != null) {
                 youtubeAudioTracks.forEach { ytTrack ->
                     val isSel = ytTrack.id == selectedYoutubeAudioTrackId
                     val label = if (ytTrack.isOriginal &&
@@ -2977,53 +2975,14 @@ internal fun TrackMenuButtons(
                     } else {
                         ytTrack.displayName
                     }
-                    val detail = ytTrack.formatSpecSummary(ytPref, opusOk)
-                    val dlSpec = ytTrack.resolveDownloadSpec(ytPref, opusOk)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                onSelectYoutubeAudioTrack(ytTrack)
-                                audioMenu = false
-                            }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                    ) {
-                        TickIcon(isSel)
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(label, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(detail, fontSize = 11.sp, color = TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    DropdownMenuItem(
+                        text = { Text(label, fontSize = 14.sp) },
+                        leadingIcon = { TickIcon(isSel) },
+                        onClick = {
+                            onSelectYoutubeAudioTrack(ytTrack)
+                            audioMenu = false
                         }
-                        if (dlSpec != null) {
-                            Spacer(Modifier.width(8.dp))
-                            IconButton(
-                                onClick = {
-                                    audioMenu = false
-                                    TrackDownloadManager.start(
-                                        ctx = ctx,
-                                        sourceUri = effectiveUri,
-                                        sourceTitle = sourceTitle,
-                                        youtubeAudioUrl = dlSpec.first,
-                                        format = null,
-                                        streamIndex = 0,
-                                        trackDisplayLabel = "${ytTrack.displayName} (${dlSpec.second.uppercase()})",
-                                        isSubtitle = false,
-                                        totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L,
-                                        forcedExt = dlSpec.second,
-                                        forcedMimeType = dlSpec.third
-                                    )
-                                },
-                                modifier = Modifier.size(30.dp)
-                            ) {
-                                Icon(
-                                    Icons.Filled.Download,
-                                    "Sesi indir (${dlSpec.second})",
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    }
+                    )
                 }
                 HorizontalDivider()
             }
@@ -3041,9 +3000,8 @@ internal fun TrackMenuButtons(
                 leadingIcon = { TickIcon(audioAuto) },
                 onClick = { auto(C.TRACK_TYPE_AUDIO); audioMenu = false }
             )
-            val hideSingleYtGroup = youtubeAudioTracks.isNotEmpty() && syncState.externalAudios.isEmpty()
             var n = 0
-            if (!hideSingleYtGroup) audioGroups.forEach { g ->
+            audioGroups.forEach { g ->
                 for (i in 0 until g.length) {
                     val streamIdx = n++
                     val fmt = g.getTrackFormat(i)
@@ -6456,8 +6414,6 @@ internal class SlotPlayerHolder(
     var tracks: Tracks by mutableStateOf(Tracks.EMPTY)
     var cueText: String by mutableStateOf("")
     var buffering: Boolean by mutableStateOf(true)
-    @Volatile
-    var trackSwitchGraceUntilMs: Long = 0L
     var errorText: String? by mutableStateOf(null)
     var isHdrContent: Boolean by mutableStateOf(false)
     private var retriedOnceOnError: Boolean = false
@@ -6470,7 +6426,6 @@ internal class SlotPlayerHolder(
     private var youtubeFallbackCount: Int = 0
     private var youtubeTriedDirectHttp: Boolean = false
     private var youtubePairTryIndex: Int = 0
-    private var youtubeUserSelectedQuality: Boolean = false
 
     /**
      * Videonun GERÇEK kare zamanlaması (konteynerdeki Format.frameRate'ten okunur).
@@ -6613,12 +6568,8 @@ internal class SlotPlayerHolder(
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             isPlaying = playWhenReady && player.playbackState != Player.STATE_ENDED
         }
-        override fun onTrackSelectionParametersChanged(parameters: androidx.media3.common.TrackSelectionParameters) {
-            trackSwitchGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1800L
-        }
         override fun onPlaybackStateChanged(playbackState: Int) {
-            val inTrackGrace = android.os.SystemClock.elapsedRealtime() < trackSwitchGraceUntilMs
-            buffering = playbackState == Player.STATE_BUFFERING && !player.isPlaying && !isScrubbing && !inTrackGrace
+            buffering = playbackState == Player.STATE_BUFFERING && !player.isPlaying && !isScrubbing
             if (playbackState == Player.STATE_READY) {
                 buffering = false
                 cloudStatus = null
@@ -6647,7 +6598,7 @@ internal class SlotPlayerHolder(
                     PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
                     PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
                 )
-                if (isDecoderErr && !youtubeUserSelectedQuality && youtubeFallbackCount < 3) {
+                if (isDecoderErr && youtubeFallbackCount < 3) {
                     val current = youtubeQualities.firstOrNull { it.label == selectedQualityLabel }
                     val curHeight = current?.height ?: 2160
                     val fallback = youtubeQualities.firstOrNull { q ->
@@ -6682,7 +6633,7 @@ internal class SlotPlayerHolder(
                     }
                 }
                 val curQuality = youtubeQualities.firstOrNull { it.label == selectedQualityLabel }
-                if (curQuality != null && (!isDecoderErr || youtubeUserSelectedQuality)) {
+                if (!isDecoderErr && curQuality != null) {
                     if (youtubePairTryIndex < curQuality.fallbackPairs.size) {
                         val pair = curQuality.fallbackPairs[youtubePairTryIndex++]
                         errorText = null
@@ -6731,14 +6682,8 @@ internal class SlotPlayerHolder(
                         }
                         youtubeQualities = refreshed.qualities
                         val picked = refreshed.qualities.firstOrNull { it.height == prevHeight && it.codec == prevCodec }
-                            ?: if (youtubeUserSelectedQuality) {
-                                refreshed.qualities.firstOrNull { it.height == prevHeight }
-                                    ?: refreshed.qualities.minByOrNull { kotlin.math.abs(it.height - prevHeight) }
-                                    ?: YouTubeResolver.pickDefaultQuality(refreshed.qualities, youtubeHdrPrefState.value)
-                            } else {
-                                refreshed.qualities.firstOrNull { it.height == prevHeight && it.hwSupported }
-                                    ?: YouTubeResolver.pickDefaultQuality(refreshed.qualities, youtubeHdrPrefState.value)
-                            }
+                            ?: refreshed.qualities.firstOrNull { it.height == prevHeight && it.hwSupported }
+                            ?: YouTubeResolver.pickDefaultQuality(refreshed.qualities, youtubeHdrPrefState.value)
                         youtubePairTryIndex = 0
                         youtubeTriedDirectHttp = false
                         selectedQualityLabel = picked.label
@@ -6752,7 +6697,7 @@ internal class SlotPlayerHolder(
                     return
                 }
                 // Yeniden çözmeye rağmen aynı akış yine Source/IO hatası verirse bir alt uyumlu kaliteye düş
-                if (!youtubeUserSelectedQuality && youtubeFallbackCount < 3) {
+                if (youtubeFallbackCount < 3) {
                     val current = youtubeQualities.firstOrNull { it.label == selectedQualityLabel }
                     val curHeight = current?.height ?: 4320
                     val lowerFallback = youtubeQualities.firstOrNull { q ->
@@ -6940,7 +6885,6 @@ internal class SlotPlayerHolder(
         youtubeFallbackCount = 0
         youtubeTriedDirectHttp = false
         youtubePairTryIndex = 0
-        youtubeUserSelectedQuality = false
         loadStartedAt = android.os.SystemClock.elapsedRealtime()
 
         resetZoom()
@@ -7174,16 +7118,6 @@ internal class SlotPlayerHolder(
             }
         }
         if (activeIsHls) {
-            val targetLocale = youtubeAudioTracks
-                .firstOrNull { it.id == selectedYoutubeAudioTrackId }
-                ?.locale
-                ?.takeIf { it.isNotBlank() }
-            if (targetLocale != null) {
-                player.trackSelectionParameters = player.trackSelectionParameters
-                    .buildUpon()
-                    .setPreferredAudioLanguage(targetLocale)
-                    .build()
-            }
             return HlsMediaSource.Factory(videoHttpFactory)
                 .setLoadErrorHandlingPolicy(loadErrorPolicy)
                 .createMediaSource(MediaItem.fromUri(activeVideoUrl))
@@ -7238,7 +7172,6 @@ internal class SlotPlayerHolder(
         if (released || selectedQualityLabel == q.label) return
         val resumePos = currentAccuratePosition().coerceAtLeast(0L)
         val resumePlay = player.playWhenReady
-        youtubeUserSelectedQuality = true
         selectedQualityLabel = q.label
         selectedQualityShort = q.shortLabel
         buffering = true
@@ -8074,9 +8007,6 @@ private fun SingleOrFocusedPlayerContent(
             }
         } else if (wasCastActive) {
             wasCastActive = false
-            if (castPlayback.connectionState == CastConnectionState.ERROR && !castPlayback.errorMessage.isNullOrBlank()) {
-                castPickerOpen = true
-            }
             if (holder.player.playbackState == Player.STATE_IDLE) {
                 holder.player.prepare()
             }
@@ -9240,17 +9170,14 @@ private fun SingleOrFocusedPlayerContent(
                         )
                     } else emptyMap()
                     val bestMuxedUrl = if (holder.isYouTube) {
-                        selectedQ?.fallbackMuxedUrl?.takeIf { !it.contains("manifest.googlevideo.com", ignoreCase = true) }
-                            ?: rawSelectedQ?.fallbackMuxedUrl?.takeIf { !it.contains("manifest.googlevideo.com", ignoreCase = true) }
-                            ?: holder.youtubeQualities
-                                .filter { it.isMuxed && !it.isHls && it.videoUrl.isNotBlank() }
-                                .sortedWith(
-                                    compareByDescending<YouTubeQuality> { it.codec == "H.264" }
-                                        .thenByDescending { YouTubeResolver.isMobileClientStreamUrl(it.videoUrl) }
-                                        .thenByDescending { it.height }
-                                        .thenByDescending { it.bitrateBps }
-                                )
-                                .firstOrNull()?.videoUrl
+                        holder.youtubeQualities
+                            .filter { it.isMuxed && it.videoUrl.isNotBlank() }
+                            .sortedWith(
+                                compareByDescending<YouTubeQuality> { it.codec == "H.264" }
+                                    .thenByDescending { it.height }
+                                    .thenByDescending { it.bitrateBps }
+                            )
+                            .firstOrNull()?.videoUrl
                             ?: selectedQ?.fallbackMuxedUrl
                             ?: rawSelectedQ?.fallbackMuxedUrl
                     } else null
