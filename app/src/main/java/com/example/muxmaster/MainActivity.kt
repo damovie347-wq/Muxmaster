@@ -614,21 +614,23 @@ class MainActivity : AppCompatActivity() {
                             Spacer(modifier = Modifier.weight(1f))
                             ActiveCastControlBar(
                                 playbackState = castPlayback,
-                                onPlayPause = { castManager.togglePlayPause() },
-                                onSeekTo = { castManager.seekTo(it) },
-                                onVolumeChange = { castManager.setVolume(it) },
-                                onToggleMute = { castManager.toggleMute() },
-                                onRateChange = { castManager.setPlaybackRate(it) },
-                                onToggleLoop = { castManager.toggleLoop() },
-                                onSelectAudio = { castManager.selectAudioTrack(it) },
-                                onSelectSubtitle = { castManager.selectSubtitleTrack(it) },
-                                onPickExternalSubtitle = { },
-                                onTogglePhoneAudio = { castManager.setPlayAudioOnPhone(it) },
+                                onPlayPause = {
+                                    if (castPlayback.isPlaying) castManager.pause() else castManager.play()
+                                },
+                                onSeekTo = { posMs -> castManager.seekTo(posMs) },
+                                onVolumeChange = { vol -> castManager.setVolume(vol) },
                                 onStop = {
                                     castManager.stop()
                                     DriveStreamResolver.releaseAllSessions()
                                     screen = HOME_SCREEN
-                                }
+                                },
+                                onRemoveSubtitle = { castManager.removeSubtitle() },
+                                onSelectAudioTrack = { trackId -> castManager.selectAudioTrack(trackId) },
+                                onSelectSubtitleTrack = { trackId -> castManager.selectSubtitleTrack(trackId) },
+                                onTogglePlayAudioOnPhone = { enabled -> castManager.setPlayAudioOnPhone(enabled) },
+                                onPhoneAudioDelayChange = { delayMs -> castManager.setPhoneAudioDelayMs(delayMs) },
+                                onPlaybackRateChange = { rate -> castManager.setPlaybackRate(rate) },
+                                onToggleLoop = { castManager.toggleLoop() }
                             )
                             Spacer(modifier = Modifier.weight(1f))
                         }
@@ -668,7 +670,9 @@ class MainActivity : AppCompatActivity() {
                         onOpenControls = {
                             screen = if (playSlots.isNotEmpty()) 5 else 8
                         },
-                        onPlayPause = { castManager.togglePlayPause() },
+                        onPlayPause = {
+                            if (castPlayback.isPlaying) castManager.pause() else castManager.play()
+                        },
                         onStop = {
                             castManager.stop()
                             DriveStreamResolver.releaseAllSessions()
