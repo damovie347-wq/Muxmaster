@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.util.Log
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.FFmpegSession
@@ -54,14 +55,15 @@ import java.util.concurrent.atomic.AtomicLong
 class ZeroCopyCastServer(private val context: Context) {
 
     companion object {
-        private const val TRANSFER_BUFFER_SIZE = 1024 * 1024 // 1 MB
-        private const val SOCKET_BUFFER_SIZE = 1024 * 1024   // 1 MB
+        private const val TAG = "ZeroCopyCastServer"
+        private const val TRANSFER_BUFFER_SIZE = 512 * 1024 // 512 KB pure-RAM buffer
+        private const val SOCKET_BUFFER_SIZE = 512 * 1024   // 512 KB
         private const val TRANSFER_CHUNK_SIZE = 8L * 1024L * 1024L // 8 MB per transferTo slice
         private const val MAX_HEADER_BYTES = 32 * 1024
         private const val MAX_HLS_MANIFEST_BYTES = 4 * 1024 * 1024
         private const val PROXY_CONNECT_TIMEOUT_MS = 8_000
         private const val PROXY_READ_TIMEOUT_MS = 20_000
-        private const val REMUX_FIRST_BYTE_TIMEOUT_MS = 8_000L
+        private const val REMUX_FIRST_BYTE_TIMEOUT_MS = 15_000L
 
         private fun isWebmVideoUrl(videoUrl: String?): Boolean {
             val v = Uri.decode(videoUrl.orEmpty()).lowercase(Locale.US)
@@ -81,7 +83,7 @@ class ZeroCopyCastServer(private val context: Context) {
         }
 
         fun remuxMimeType(videoUrl: String?, audioUrl: String?): String {
-            return if (isWebmRemuxPair(videoUrl, audioUrl)) "video/webm" else "video/mp4"
+            return if (isWebmRemuxPair(videoUrl, audioUrl)) "video/x-matroska" else "video/mp4"
         }
 
         fun isRemuxLikelyIncompatible(
@@ -105,6 +107,7 @@ class ZeroCopyCastServer(private val context: Context) {
         const val MEDIA_PATH = "/media"
         const val SUBTITLE_PATH = "/subtitle.vtt"
         const val REMUX_PATH_PREFIX = "/remux/"
+        const val REMUX_INPUT_PATH = "/remux-input"
         const val HLS_PROXY_PATH = "/hls-proxy"
         private val URI_ATTR_REGEX = Regex("""URI="([^"]+)"""")
     }
@@ -219,7 +222,7 @@ class ZeroCopyCastServer(private val context: Context) {
         if (isRemote && audioUrl != null) {
             val remuxId = remuxIdCounter.incrementAndGet()
             val remuxMime = remuxMimeType(request.mediaUri.toString(), audioUrl)
-            val ext = if (remuxMime == "video/webm") "webm" else "mp4"
+            val ext = if (remuxMime == "video/x-matroska" || remuxMime == "video/webm") "mkv" else "mp4"
             mediaPath = "$REMUX_PATH_PREFIX$remuxId.$ext"
             currentMedia = MediaSource.RemoteRemux(
                 path = mediaPath,
@@ -444,6 +447,10 @@ class ZeroCopyCastServer(private val context: Context) {
                     req.path == SUBTITLE_PATH -> {
                         serveSubtitle(client, req, keepAlive)
                     }
+                    req.path == REMUX_INPUT_PATH -> {
+                        val canKeepAlive = serveRemuxInput(client, req, keepAlive)
+                        if (!canKeepAlive) break
+                    }
                     req.path == HLS_PROXY_PATH -> {
                         val canKeepAlive = serveHlsProxy(client, req, keepAlive)
                         if (!canKeepAlive) break
@@ -634,48 +641,35 @@ class ZeroCopyCastServer(private val context: Context) {
         val pipePath = FFmpegKitConfig.registerNewFFmpegPipe(context)
         val pipeOpened = AtomicBoolean(false)
 
-        val videoHeaders = YouTubeResolver.buildStreamHeaders(media.videoUrl, media.headers)
-        val audioHeaders = YouTubeResolver.buildStreamHeaders(media.audioUrl, media.headers)
-        val videoUa = videoHeaders.entries
-            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
-            ?: YouTubeResolver.userAgentForStreamUrl(media.videoUrl)
-        val audioUa = audioHeaders.entries
-            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
-            ?: YouTubeResolver.userAgentForStreamUrl(media.audioUrl)
-
-        fun buildExtraHeaderStr(hdrs: Map<String, String>): String = buildString {
-            for ((k, v) in hdrs) {
-                if (!k.equals("User-Agent", ignoreCase = true)) {
-                    append(k).append(": ").append(v).append("\r\n")
-                }
-            }
-        }
-        val extraVideoHeaders = buildExtraHeaderStr(videoHeaders)
-        val extraAudioHeaders = buildExtraHeaderStr(audioHeaders)
-        val isWebm = media.mimeType.equals("video/webm", ignoreCase = true)
+        val port = boundPort
+        val localVideoUrl = "http://127.0.0.1:$port$REMUX_INPUT_PATH?u=${URLEncoder.encode(media.videoUrl, StandardCharsets.UTF_8.name())}"
+        val localAudioUrl = "http://127.0.0.1:$port$REMUX_INPUT_PATH?u=${URLEncoder.encode(media.audioUrl, StandardCharsets.UTF_8.name())}"
+        val isWebm = media.mimeType.equals("video/webm", ignoreCase = true) || media.mimeType.equals("video/x-matroska", ignoreCase = true)
 
         val args = buildList {
             add("-hide_banner")
-            add("-loglevel"); add("error")
+            add("-loglevel"); add("warning")
             add("-nostdin")
-            add("-user_agent"); add(videoUa)
-            if (extraVideoHeaders.isNotEmpty()) {
-                add("-headers"); add(extraVideoHeaders)
-            }
+            add("-threads"); add("2")
+            add("-analyzeduration"); add("1500000")
+            add("-probesize"); add("1500000")
+            add("-reconnect"); add("1")
+            add("-reconnect_streamed"); add("1")
+            add("-reconnect_delay_max"); add("2")
             add("-rw_timeout"); add("15000000")
-            add("-i"); add(media.videoUrl)
-            add("-user_agent"); add(audioUa)
-            if (extraAudioHeaders.isNotEmpty()) {
-                add("-headers"); add(extraAudioHeaders)
-            }
+            add("-i"); add(localVideoUrl)
+            add("-reconnect"); add("1")
+            add("-reconnect_streamed"); add("1")
+            add("-reconnect_delay_max"); add("2")
             add("-rw_timeout"); add("15000000")
-            add("-i"); add(media.audioUrl)
+            add("-i"); add(localAudioUrl)
             add("-map"); add("0:v:0")
             add("-map"); add("1:a:0")
             add("-c:v"); add("copy")
             add("-c:a"); add("copy")
             if (isWebm) {
-                add("-f"); add("webm")
+                add("-fflags"); add("+genpts")
+                add("-f"); add("matroska")
             } else {
                 add("-f"); add("mp4")
                 add("-movflags"); add("frag_keyframe+empty_moov+default_base_moof")
@@ -702,6 +696,12 @@ class ZeroCopyCastServer(private val context: Context) {
                 pipeIn = openedStream
             }
             if (firstReadResult <= 0) {
+                Log.w(
+                    TAG,
+                    "RemoteRemux failed (firstRead=$firstReadResult, rc=${session.returnCode}). " +
+                        "failStackTrace=${session.failStackTrace}
+logs=${session.allLogsAsString}"
+                )
                 lastRemuxFailed.set(true)
                 onRemuxFailed?.invoke()
                 if (running.get() && client.isOpen) {
@@ -791,30 +791,32 @@ class ZeroCopyCastServer(private val context: Context) {
         val pipePath = FFmpegKitConfig.registerNewFFmpegPipe(context)
         val pipeOpened = AtomicBoolean(false)
 
+        val isRemoteInput = media.inputSpec.startsWith("http", ignoreCase = true)
+        val effectiveInputSpec = if (isRemoteInput) {
+            "http://127.0.0.1:$boundPort$REMUX_INPUT_PATH?u=${URLEncoder.encode(media.inputSpec, StandardCharsets.UTF_8.name())}"
+        } else {
+            media.inputSpec
+        }
         val args = buildList {
             add("-hide_banner")
-            add("-loglevel"); add("error")
+            add("-loglevel"); add("warning")
             add("-nostdin")
+            if (media.mimeType == "video/x-matroska") {
+                add("-threads"); add("2")
+            }
+            add("-fflags"); add("+fastseek+genpts")
+            add("-analyzeduration"); add("1500000")
+            add("-probesize"); add("1500000")
             if (media.startPositionMs > 500L) {
                 add("-ss"); add(String.format(Locale.US, "%.3f", media.startPositionMs / 1000.0))
             }
-            if (media.inputSpec.startsWith("http", ignoreCase = true)) {
-                val ua = media.headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
-                    ?: YouTubeResolver.userAgentForStreamUrl(media.inputSpec)
-                add("-user_agent"); add(ua)
-                val extraHeaders = buildString {
-                    for ((k, v) in media.headers) {
-                        if (!k.equals("User-Agent", ignoreCase = true)) {
-                            append(k).append(": ").append(v).append("\r\n")
-                        }
-                    }
-                }
-                if (extraHeaders.isNotEmpty()) {
-                    add("-headers"); add(extraHeaders)
-                }
+            if (isRemoteInput) {
+                add("-reconnect"); add("1")
+                add("-reconnect_streamed"); add("1")
+                add("-reconnect_delay_max"); add("2")
                 add("-rw_timeout"); add("15000000")
             }
-            add("-i"); add(media.inputSpec)
+            add("-i"); add(effectiveInputSpec)
             add("-map"); add("0:v:0")
             add("-map"); add("0:a:${media.audioStreamIndex}")
             add("-c:v"); add("copy")
@@ -849,6 +851,12 @@ class ZeroCopyCastServer(private val context: Context) {
                 pipeIn = openedStream
             }
             if (firstRead <= 0) {
+                Log.w(
+                    TAG,
+                    "SingleSourceAudioRemux failed (firstRead=$firstRead, rc=${session.returnCode}). " +
+                        "failStackTrace=${session.failStackTrace}
+logs=${session.allLogsAsString}"
+                )
                 if (running.get() && client.isOpen) {
                     sendSimpleStatus(client, 502, "Bad Gateway", false)
                 }
@@ -877,6 +885,36 @@ class ZeroCopyCastServer(private val context: Context) {
             runCatching { FFmpegKitConfig.closeFFmpegPipe(pipePath) }
         }
         return false
+    }
+
+    private fun serveRemuxInput(client: SocketChannel, req: HttpRequest, keepAlive: Boolean): Boolean {
+        val encodedTarget = parseQueryParam(req.query, "u")
+        if (encodedTarget.isNullOrBlank()) {
+            sendSimpleStatus(client, 400, "Bad Request", keepAlive)
+            return keepAlive
+        }
+        val targetUrl = runCatching {
+            URLDecoder.decode(encodedTarget, StandardCharsets.UTF_8.name())
+        }.getOrNull()
+        if (targetUrl.isNullOrBlank() || (!targetUrl.startsWith("http://", true) && !targetUrl.startsWith("https://", true))) {
+            sendSimpleStatus(client, 400, "Bad Request", keepAlive)
+            return keepAlive
+        }
+        val headers = when (val m = currentMedia) {
+            is MediaSource.RemoteRemux -> m.headers
+            is MediaSource.SingleSourceAudioRemux -> m.headers
+            is MediaSource.RemoteProxy -> m.headers
+            else -> emptyMap()
+        }
+        return serveRemoteUrl(
+            client = client,
+            req = req,
+            targetUrl = targetUrl,
+            customHeaders = headers,
+            fallbackMimeType = "application/octet-stream",
+            keepAlive = keepAlive,
+            checkHlsManifest = false
+        )
     }
 
     private fun serveHlsProxy(client: SocketChannel, req: HttpRequest, keepAlive: Boolean): Boolean {
@@ -1039,17 +1077,47 @@ class ZeroCopyCastServer(private val context: Context) {
         targetUrl: String,
         customHeaders: Map<String, String>,
         fallbackMimeType: String,
-        keepAlive: Boolean
+        keepAlive: Boolean,
+        checkHlsManifest: Boolean = true
     ): Boolean {
         var conn: HttpURLConnection? = null
         try {
             conn = openRemoteConnection(targetUrl, req.method, req.rangeHeader, customHeaders)
-            val finalUrl = conn.url?.toString() ?: targetUrl
-            val status = conn.responseCode
-            val rawContentType = conn.contentType ?: fallbackMimeType
-            val contentLength = conn.contentLengthLong
-            val contentRange = conn.getHeaderField("Content-Range")
-            val acceptRanges = conn.getHeaderField("Accept-Ranges") ?: "bytes"
+            var finalUrl = conn.url?.toString() ?: targetUrl
+            var status = conn.responseCode
+            var rawContentType = conn.contentType ?: fallbackMimeType
+            var contentLength = conn.contentLengthLong
+            var contentRange = conn.getHeaderField("Content-Range")
+            var acceptRanges = conn.getHeaderField("Accept-Ranges") ?: "bytes"
+
+            if (req.method == "HEAD" && status !in 200..299) {
+                conn.disconnect()
+                conn = openRemoteConnection(targetUrl, "GET", "bytes=0-0", customHeaders)
+                finalUrl = conn.url?.toString() ?: targetUrl
+                val probeStatus = conn.responseCode
+                if (probeStatus in 200..299) {
+                    status = 200
+                    rawContentType = conn.contentType ?: fallbackMimeType
+                    contentRange = conn.getHeaderField("Content-Range")
+                    acceptRanges = conn.getHeaderField("Accept-Ranges") ?: "bytes"
+                    val totalFromRange = contentRange?.substringAfterLast('/')?.trim()?.toLongOrNull()
+                    contentLength = totalFromRange ?: conn.contentLengthLong
+                } else {
+                    status = probeStatus
+                }
+            }
+
+            if (status == 206 && contentLength < 0L && !contentRange.isNullOrBlank()) {
+                val rangeBounds = contentRange.substringAfter("bytes ", "").substringBefore('/').trim()
+                val dash = rangeBounds.indexOf('-')
+                if (dash > 0) {
+                    val s = rangeBounds.substring(0, dash).toLongOrNull()
+                    val e = rangeBounds.substring(dash + 1).toLongOrNull()
+                    if (s != null && e != null && e >= s) {
+                        contentLength = e - s + 1L
+                    }
+                }
+            }
 
             if (req.method == "HEAD" || status !in 200..299) {
                 val isErrorStatus = status !in 200..299
@@ -1079,10 +1147,12 @@ class ZeroCopyCastServer(private val context: Context) {
                 return useKeepAlive
             }
 
-            val shouldCheckHls = isHlsUrl(finalUrl) ||
-                rawContentType.contains("mpegurl", ignoreCase = true) ||
-                rawContentType.startsWith("text/", ignoreCase = true) ||
-                (contentLength in 1L..MAX_HLS_MANIFEST_BYTES.toLong())
+            val shouldCheckHls = checkHlsManifest && (
+                isHlsUrl(finalUrl) ||
+                    rawContentType.contains("mpegurl", ignoreCase = true) ||
+                    rawContentType.startsWith("text/", ignoreCase = true) ||
+                    (contentLength in 1L..MAX_HLS_MANIFEST_BYTES.toLong())
+                )
 
             val pushback = PushbackInputStream(conn.inputStream, 32)
             var isManifest = false
@@ -1223,6 +1293,9 @@ class ZeroCopyCastServer(private val context: Context) {
             if (!effectiveHeaders.keys.any { it.equals("User-Agent", ignoreCase = true) }) {
                 setRequestProperty("User-Agent", "MuxMaster/1.0 (Android)")
             }
+            if (!effectiveHeaders.keys.any { it.equals("Accept-Encoding", ignoreCase = true) }) {
+                setRequestProperty("Accept-Encoding", "identity")
+            }
             if (!rangeHeader.isNullOrBlank()) {
                 setRequestProperty("Range", rangeHeader)
             }
@@ -1323,7 +1396,10 @@ class ZeroCopyCastServer(private val context: Context) {
     private fun writeAll(dest: SocketChannel, data: ByteArray, offset: Int = 0, length: Int = data.size) {
         val buf = ByteBuffer.wrap(data, offset, length)
         while (buf.hasRemaining()) {
-            dest.write(buf)
+            val written = dest.write(buf)
+            if (written == 0) {
+                Thread.sleep(1)
+            }
         }
     }
 

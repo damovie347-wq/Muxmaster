@@ -12,13 +12,14 @@ import java.io.File
 import java.io.InputStreamReader
 import kotlin.coroutines.coroutineContext
 
-// mkvmerge / mkvextract (MKVToolNix), exhale (gerçek ISO/IEC 23003-3 USAC / xHE-AAC mp4a-40-42
-// kodlayıcı) ve opusenc (Termux resmi libopus tabanlı temiz Ogg/Opus kodlayıcı) ikilileri
-// APK içine "native library" olarak gömülüdür (app/src/main/jniLibs/arm64-v8a/ - CI derleme
-// sırasında scripts/fetch_mkvtoolnix_assets.py tarafından yerleştirilir).
+// mkvmerge / mkvextract (MKVToolNix), exhale (ISO/IEC 23003-3 USAC / xHE-AAC mp4a-40-42)
+// ve opusenc (libopus Ogg/Opus) ikilileri APK içine "native library" olarak gömülüdür.
 object NativeTools {
 
     private val PROGRESS_REGEX = Regex("progress\\s+(\\d+)%")
+    private const val READER_BUFFER_BYTES = 32 * 1024
+    private const val OUTPUT_HIGH_WATER = 16 * 1024
+    private const val OUTPUT_KEEP_TAIL = 4000
 
     data class ExecResult(val exitCode: Int, val output: String)
 
@@ -74,15 +75,18 @@ object NativeTools {
             val callerTid = AndroidProcess.myTid()
             val previousPriority = runCatching { AndroidProcess.getThreadPriority(callerTid) }
                 .getOrDefault(AndroidProcess.THREAD_PRIORITY_DEFAULT)
-            runCatching { AndroidProcess.setThreadPriority(callerTid, AndroidProcess.THREAD_PRIORITY_URGENT_AUDIO) }
+            // THREAD_PRIORITY_MORE_FAVORABLE (-1): arka plan kısılmasını önlerken
+            // -19 (URGENT_AUDIO) kaynaklı gereksiz DVFS tepe frekansı ve ısınmayı engeller.
+            runCatching { AndroidProcess.setThreadPriority(callerTid, AndroidProcess.THREAD_PRIORITY_MORE_FAVORABLE) }
             MuxForegroundService.boostAllProcessThreads()
 
-            val fullCommand = mutableListOf(binaryPath)
+            val fullCommand = ArrayList<String>(1 + args.size)
+            fullCommand.add(binaryPath)
             fullCommand.addAll(args)
 
             val pb = ProcessBuilder(fullCommand)
             pb.directory(context.filesDir)
-            pb.environment().put("LD_LIBRARY_PATH", dir.absolutePath)
+            pb.environment()["LD_LIBRARY_PATH"] = dir.absolutePath
             pb.redirectErrorStream(true)
 
             val p = try {
@@ -113,19 +117,16 @@ object NativeTools {
             val output = StringBuilder(4096)
             var lastProgress = -1
 
-            val reader = BufferedReader(InputStreamReader(p.inputStream))
+            val reader = BufferedReader(InputStreamReader(p.inputStream), READER_BUFFER_BYTES)
             reader.use { r ->
-                var line: String?
                 while (true) {
-                    line = r.readLine()
-                    if (line == null) break
-                    val l = line
-                    output.append(l).append('\n')
-                    if (output.length > 8192) {
-                        output.delete(0, output.length - 4000)
+                    val line = r.readLine() ?: break
+                    output.append(line).append('\n')
+                    if (output.length > OUTPUT_HIGH_WATER) {
+                        output.delete(0, output.length - OUTPUT_KEEP_TAIL)
                     }
                     if (onProgress != null) {
-                        val m = PROGRESS_REGEX.find(l)
+                        val m = PROGRESS_REGEX.find(line)
                         val pct = m?.groupValues?.get(1)?.toIntOrNull()
                         if (pct != null && pct != lastProgress) {
                             lastProgress = pct
@@ -135,7 +136,7 @@ object NativeTools {
                 }
             }
             val code = p.waitFor()
-            ExecResult(code, output.toString().takeLast(4000))
+            ExecResult(code, output.toString().takeLast(OUTPUT_KEEP_TAIL))
         } catch (e: Exception) {
             ExecResult(-1, e.message ?: "islem baslatilamadi")
         } finally {

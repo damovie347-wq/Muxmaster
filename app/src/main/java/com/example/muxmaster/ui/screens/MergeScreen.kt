@@ -20,6 +20,8 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,11 +34,27 @@ import com.example.muxmaster.ui.theme.*
 import com.example.muxmaster.viewmodel.MergeViewModel
 import java.util.Locale
 
+private val MERGE_SHAPE_14 = RoundedCornerShape(14.dp)
+private val MERGE_SHAPE_12 = RoundedCornerShape(12.dp)
+private val MERGE_SHAPE_10 = RoundedCornerShape(10.dp)
+private val MERGE_SHAPE_6 = RoundedCornerShape(6.dp)
+private val MERGE_SHAPE_3 = RoundedCornerShape(3.dp)
+private val MERGE_PURPLE_18 = Purple.copy(alpha = 0.18f)
+private val MERGE_RED_15 = Red.copy(alpha = 0.15f)
+private val MERGE_GREEN_15 = Green.copy(alpha = 0.15f)
+private val MERGE_RED_85 = Red.copy(alpha = 0.85f)
+private val MERGE_MUTED_40 = TextMuted.copy(alpha = 0.4f)
+private val MERGE_INPUT_STYLE = TextStyle(fontSize = 13.sp)
+
 private fun formatDurationShort(ms: Long): String {
-    val totalSec = ms / 1000
+    val totalSec = (ms / 1000).coerceAtLeast(0L)
     val m = totalSec / 60
     val s = totalSec % 60
-    return String.format(Locale.US, "%d:%02d", m, s)
+    return buildString(6) {
+        append(m).append(':')
+        if (s < 10) append('0')
+        append(s)
+    }
 }
 
 private fun formatSizeShort(mb: Float): String =
@@ -44,11 +62,6 @@ private fun formatSizeShort(mb: Float): String =
 
 /**
  * Video Birleştirme (Merge) ekranı.
- *
- * Kullanıcı birden çok video seçer, sırasını yukarı/aşağı okları ile ayarlar ve
- * "Birleştirmeye Başla"ya basar. Birleştirme kayıpsızdır (bkz. MergeViewModel);
- * videolar uyumsuzsa (farklı codec/çözünürlük/ses) işlem başlamadan önce açık bir
- * uyarı gösterilir.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -83,7 +96,7 @@ fun MergeScreen(
             // ── 1) VİDEOLAR (sıralı liste) ────────────────────────────────────
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    "Videolar" + if (viewModel.items.isNotEmpty()) " (${viewModel.items.size})" else "",
+                    if (viewModel.items.isNotEmpty()) "Videolar (${viewModel.items.size})" else "Videolar",
                     color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.SemiBold
                 )
                 Spacer(Modifier.weight(1f))
@@ -98,7 +111,7 @@ fun MergeScreen(
             Card(
                 colors = CardDefaults.cardColors(containerColor = Surface),
                 border = BorderStroke(1.dp, Outline),
-                shape = RoundedCornerShape(14.dp),
+                shape = MERGE_SHAPE_14,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(14.dp)) {
@@ -113,18 +126,24 @@ fun MergeScreen(
                         }
                         Spacer(Modifier.height(12.dp))
                     } else {
+                        val itemCount = viewModel.items.size
                         viewModel.items.forEachIndexed { index, item ->
-                            if (index > 0) Divider(color = Outline, thickness = 0.5.dp)
-                            MergeItemRow(
-                                index = index,
-                                item = item,
-                                isFirst = index == 0,
-                                isLast = index == viewModel.items.size - 1,
-                                enabled = !viewModel.isMerging,
-                                onMoveUp = { viewModel.moveUp(item.id) },
-                                onMoveDown = { viewModel.moveDown(item.id) },
-                                onRemove = { viewModel.removeItem(item.id) }
-                            )
+                            key(item.id) {
+                                if (index > 0) Divider(color = Outline, thickness = 0.5.dp)
+                                val onMoveUp = remember(item.id) { { viewModel.moveUp(item.id) } }
+                                val onMoveDown = remember(item.id) { { viewModel.moveDown(item.id) } }
+                                val onRemove = remember(item.id) { { viewModel.removeItem(item.id) } }
+                                MergeItemRow(
+                                    index = index,
+                                    item = item,
+                                    isFirst = index == 0,
+                                    isLast = index == itemCount - 1,
+                                    enabled = !viewModel.isMerging,
+                                    onMoveUp = onMoveUp,
+                                    onMoveDown = onMoveDown,
+                                    onRemove = onRemove
+                                )
+                            }
                         }
                         if (viewModel.isLoading) {
                             if (viewModel.items.isNotEmpty()) Divider(color = Outline, thickness = 0.5.dp)
@@ -164,7 +183,7 @@ fun MergeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Surface, RoundedCornerShape(10.dp))
+                    .background(Surface, MERGE_SHAPE_10)
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
                 Icon(Icons.Filled.Folder, null, tint = Amber, modifier = Modifier.size(18.dp))
@@ -187,7 +206,7 @@ fun MergeScreen(
                 label = { Text("Çıktı dosya adı", fontSize = 11.sp) },
                 singleLine = true,
                 enabled = !viewModel.isMerging,
-                textStyle = TextStyle(fontSize = 13.sp),
+                textStyle = MERGE_INPUT_STYLE,
                 modifier = Modifier.fillMaxWidth(),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = Purple, unfocusedBorderColor = Outline,
@@ -204,13 +223,13 @@ fun MergeScreen(
 
             // ── 3) SONUÇ ────────────────────────────────────────────────────────
             if (viewModel.resultMessage != null && !viewModel.isMerging) {
-                val bg = if (viewModel.isSuccess) Green.copy(alpha = 0.15f) else Red.copy(alpha = 0.15f)
+                val bg = if (viewModel.isSuccess) MERGE_GREEN_15 else MERGE_RED_15
                 val fg = if (viewModel.isSuccess) Green else Red
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(bg, RoundedCornerShape(10.dp))
+                        .background(bg, MERGE_SHAPE_10)
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     Icon(if (viewModel.isSuccess) Icons.Filled.CheckCircle else Icons.Filled.ErrorOutline, null, tint = fg, modifier = Modifier.size(18.dp))
@@ -226,54 +245,60 @@ fun MergeScreen(
                 Spacer(Modifier.height(12.dp))
             }
 
-            // ── 4) BİRLEŞTİR / İPTAL ──────────────────────────────────────────
-            if (viewModel.isMerging) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    LinearProgressIndicator(
-                        progress = { viewModel.mergeProgress / 100f },
-                        modifier = Modifier.weight(1f).height(6.dp).clip(RoundedCornerShape(3.dp)),
-                        color = Purple, trackColor = SurfaceHigh
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text("%" + viewModel.mergeProgress, color = TextSec, fontSize = 12.sp)
-                }
-                Spacer(Modifier.height(10.dp))
-                Row(modifier = Modifier.fillMaxWidth().height(50.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {}, enabled = false,
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(disabledContainerColor = SurfaceHigh)
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = PurpleLight)
-                        Spacer(Modifier.width(10.dp))
-                        Text("Birleştiriliyor… %" + viewModel.mergeProgress, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                    }
-                    IconButton(
-                        onClick = viewModel::cancelMerge,
-                        modifier = Modifier
-                            .size(50.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Red.copy(alpha = 0.15f))
-                    ) {
-                        Icon(Icons.Filled.Close, "İptal", tint = Red, modifier = Modifier.size(22.dp))
-                    }
-                }
-            } else {
-                Button(
-                    onClick = viewModel::startMerge,
-                    enabled = viewModel.items.size >= 2 && viewModel.outputFolderUri != null,
-                    modifier = Modifier.fillMaxWidth().height(50.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Purple, disabledContainerColor = SurfaceHigh)
-                ) {
-                    Icon(Icons.Filled.CallMerge, null, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("BİRLEŞTİRMEYE BAŞLA", fontWeight = FontWeight.Bold)
-                }
-            }
+            // ── 4) BİRLEŞTİR / İPTAL (progress izole) ─────────────────────────
+            MergeActionSection(viewModel = viewModel)
 
             Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun MergeActionSection(viewModel: MergeViewModel) {
+    if (viewModel.isMerging) {
+        val progress = viewModel.mergeProgress
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            LinearProgressIndicator(
+                progress = { progress / 100f },
+                modifier = Modifier.weight(1f).height(6.dp).clip(MERGE_SHAPE_3),
+                color = Purple, trackColor = SurfaceHigh
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("%$progress", color = TextSec, fontSize = 12.sp)
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(modifier = Modifier.fillMaxWidth().height(50.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = {}, enabled = false,
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+                shape = MERGE_SHAPE_12,
+                colors = ButtonDefaults.buttonColors(disabledContainerColor = SurfaceHigh)
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = PurpleLight)
+                Spacer(Modifier.width(10.dp))
+                Text("Birleştiriliyor… %$progress", fontWeight = FontWeight.SemiBold, color = TextPrimary)
+            }
+            IconButton(
+                onClick = viewModel::cancelMerge,
+                modifier = Modifier
+                    .size(50.dp)
+                    .clip(MERGE_SHAPE_12)
+                    .background(MERGE_RED_15)
+            ) {
+                Icon(Icons.Filled.Close, "İptal", tint = Red, modifier = Modifier.size(22.dp))
+            }
+        }
+    } else {
+        Button(
+            onClick = viewModel::startMerge,
+            enabled = viewModel.items.size >= 2 && viewModel.outputFolderUri != null,
+            modifier = Modifier.fillMaxWidth().height(50.dp),
+            shape = MERGE_SHAPE_12,
+            colors = ButtonDefaults.buttonColors(containerColor = Purple, disabledContainerColor = SurfaceHigh)
+        ) {
+            Icon(Icons.Filled.CallMerge, null, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("BİRLEŞTİRMEYE BAŞLA", fontWeight = FontWeight.Bold)
         }
     }
 }
@@ -289,6 +314,10 @@ private fun MergeItemRow(
     onMoveDown: () -> Unit,
     onRemove: () -> Unit
 ) {
+    val subtitle = remember(item.videoCodec, item.resolution, item.hasAudio, item.audioCodec, item.durationMs, item.fileSizeMb) {
+        val audioLabel = if (item.hasAudio) item.audioCodec.uppercase(Locale.US) else "sessiz"
+        "${item.videoCodec} • ${item.resolution} • $audioLabel • ${formatDurationShort(item.durationMs)} • ${formatSizeShort(item.fileSizeMb)}"
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
@@ -296,8 +325,8 @@ private fun MergeItemRow(
         Box(
             modifier = Modifier
                 .size(22.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(Purple.copy(alpha = 0.18f)),
+                .clip(MERGE_SHAPE_6)
+                .background(MERGE_PURPLE_18),
             contentAlignment = Alignment.Center
         ) {
             Text("${index + 1}", color = PurpleLight, fontSize = 11.sp, fontWeight = FontWeight.Bold)
@@ -305,30 +334,26 @@ private fun MergeItemRow(
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text(item.displayName, color = TextPrimary, fontSize = 13.sp, maxLines = 1, fontWeight = FontWeight.Medium)
-            val audioLabel = if (item.hasAudio) item.audioCodec.uppercase() else "sessiz"
-            Text(
-                "${item.videoCodec} • ${item.resolution} • $audioLabel • ${formatDurationShort(item.durationMs)} • ${formatSizeShort(item.fileSizeMb)}",
-                color = TextSec, fontSize = 10.sp, maxLines = 1
-            )
+            Text(subtitle, color = TextSec, fontSize = 10.sp, maxLines = 1)
         }
         IconButton(onClick = onMoveUp, enabled = enabled && !isFirst, modifier = Modifier.size(28.dp)) {
             Icon(
                 Icons.Filled.KeyboardArrowUp, "Yukarı taşı",
-                tint = if (enabled && !isFirst) TextSec else TextMuted.copy(alpha = 0.4f),
+                tint = if (enabled && !isFirst) TextSec else MERGE_MUTED_40,
                 modifier = Modifier.size(18.dp)
             )
         }
         IconButton(onClick = onMoveDown, enabled = enabled && !isLast, modifier = Modifier.size(28.dp)) {
             Icon(
                 Icons.Filled.KeyboardArrowDown, "Aşağı taşı",
-                tint = if (enabled && !isLast) TextSec else TextMuted.copy(alpha = 0.4f),
+                tint = if (enabled && !isLast) TextSec else MERGE_MUTED_40,
                 modifier = Modifier.size(18.dp)
             )
         }
         IconButton(onClick = onRemove, enabled = enabled, modifier = Modifier.size(28.dp)) {
             Icon(
                 Icons.Filled.Delete, "Kaldır",
-                tint = if (enabled) Red.copy(alpha = 0.85f) else TextMuted.copy(alpha = 0.4f),
+                tint = if (enabled) MERGE_RED_85 else MERGE_MUTED_40,
                 modifier = Modifier.size(16.dp)
             )
         }

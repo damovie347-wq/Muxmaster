@@ -77,6 +77,10 @@ private val INPLACE_OPUS_PRESETS = listOf(16, 24, 32, 64, 96, 128, 192)
 private val INPLACE_XHE_PRESETS = listOf(12, 16, 24, 32, 48, 64, 96)
 private val INPLACE_HE_PRESETS = listOf(16, 24, 32, 48, 64, 96, 128)
 private val INPLACE_MP3_PRESETS = listOf(32, 64, 96, 128, 192, 256, 320)
+private val OUTPUT_FORMAT_ROWS = OutputFormat.entries.chunked(3)
+private val TRACK_LIST_PADDING = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 220.dp)
+private val SHAPE_10 = RoundedCornerShape(10.dp)
+private val SHAPE_8 = RoundedCornerShape(8.dp)
 
 private val INPLACE_SIZE_PRESETS = listOf(
     Triple("500 KB", "500", FileSizeUnit.KB),
@@ -108,10 +112,9 @@ fun MuxScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     var isBottomBarVisible by remember { mutableStateOf(true) }
-    val audioScrollState = rememberScrollState()
-    val subtitleScrollState = rememberScrollState()
+    val audioListState = rememberLazyListState()
+    val subtitleListState = rememberLazyListState()
 
-    // Yerinde "Sesi Dönüştür" diyalogu için seçilen ses parçası:
     var trackToConvert by remember { mutableStateOf<AudioTrackItem?>(null) }
 
     LaunchedEffect(viewModel.videoFile, viewModel.isMuxing, viewModel.resultMessage) {
@@ -120,7 +123,6 @@ fun MuxScreen(
         }
     }
 
-    // Histerezis ve soğuma süreli (cooldown) kaydırma algılayıcı: asla titreme yapmaz
     val nestedScrollConnection = remember(viewModel.videoFile, viewModel.isMuxing) {
         object : NestedScrollConnection {
             private var accY = 0f
@@ -155,6 +157,13 @@ fun MuxScreen(
         if (msg != null) {
             snackbarHostState.showSnackbar(msg)
             viewModel.clearExportResult()
+        }
+    }
+
+    val onSelectPage = remember(scope, pagerState) {
+        { target: Int ->
+            scope.launch { pagerState.animateScrollToPage(target) }
+            Unit
         }
     }
 
@@ -219,14 +228,13 @@ fun MuxScreen(
                         .fillMaxSize()
                         .nestedScroll(nestedScrollConnection)
                 ) {
-                    // Arka planda yerinde ses dönüştürme sürerken üstte ince durum bandı
                     if (viewModel.isConvertingTrack && trackToConvert == null) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 4.dp)
-                                .background(SurfaceHigh, RoundedCornerShape(10.dp))
+                                .background(SurfaceHigh, SHAPE_10)
                                 .padding(horizontal = 12.dp, vertical = 8.dp)
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = PurpleLight)
@@ -254,126 +262,143 @@ fun MuxScreen(
                         if (page == 0) {
                             val allAudioSel = viewModel.allAudioSelected
                             val selAudioCnt = viewModel.selectedAudioCount
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(audioScrollState)
-                                    .padding(
-                                        start = 16.dp,
-                                        end = 16.dp,
-                                        top = 8.dp,
-                                        bottom = 220.dp
-                                    )
+                            val audioTracks = viewModel.audioTracks
+                            LazyColumn(
+                                state = audioListState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = TRACK_LIST_PADDING
                             ) {
-                                TopVideoAndFolderSection(
-                                    viewModel = viewModel,
-                                    busy = busy,
-                                    onPickFolder = onPickFolder,
-                                    onPickVideo = onPickVideo
-                                )
-                                Spacer(Modifier.height(12.dp))
-                                TrackTabsAndAddRow(
-                                    currentPage = pagerState.currentPage,
-                                    audioCount = viewModel.audioTracks.size,
-                                    subtitleCount = viewModel.subtitleTracks.size,
-                                    totalInTab = viewModel.audioTracks.size,
-                                    selectedInTab = selAudioCnt,
-                                    allSelectedInTab = allAudioSel,
-                                    isExporting = viewModel.isExporting,
-                                    onToggleSelectAll = viewModel::toggleSelectAllAudio,
-                                    onExportSelected = viewModel::exportSelectedAudioTracks,
-                                    onSelectPage = { target -> scope.launch { pagerState.animateScrollToPage(target) } },
-                                    onAddClick = onPickAudio
-                                )
-                                if (viewModel.audioTracks.isEmpty()) {
-                                    EmptyHint(stringResource(R.string.empty_audio_hint))
+                                item(key = "audio_top_video", contentType = "top_video") {
+                                    TopVideoAndFolderSection(
+                                        viewModel = viewModel,
+                                        busy = busy,
+                                        onPickFolder = onPickFolder,
+                                        onPickVideo = onPickVideo
+                                    )
+                                    Spacer(Modifier.height(12.dp))
+                                }
+                                item(key = "audio_tabs_row", contentType = "tabs_row") {
+                                    TrackTabsAndAddRow(
+                                        currentPage = pagerState.currentPage,
+                                        audioCount = audioTracks.size,
+                                        subtitleCount = viewModel.subtitleTracks.size,
+                                        totalInTab = audioTracks.size,
+                                        selectedInTab = selAudioCnt,
+                                        allSelectedInTab = allAudioSel,
+                                        isExporting = viewModel.isExporting,
+                                        onToggleSelectAll = viewModel::toggleSelectAllAudio,
+                                        onExportSelected = viewModel::exportSelectedAudioTracks,
+                                        onSelectPage = onSelectPage,
+                                        onAddClick = onPickAudio
+                                    )
+                                }
+                                if (audioTracks.isEmpty()) {
+                                    item(key = "audio_empty", contentType = "empty_hint") {
+                                        EmptyHint(stringResource(R.string.empty_audio_hint))
+                                    }
                                 } else {
-                                    viewModel.audioTracks.forEachIndexed { idx, track ->
-                                        key("audio_${track.id}") {
-                                            val isExpanded = viewModel.expandedAudioIds[track.id] ?: false
-                                            AudioTrackCard(
-                                                track = track,
-                                                selectionModeActive = !allAudioSel,
-                                                selectedCount = selAudioCnt,
-                                                canMoveUp = idx > 0,
-                                                canMoveDown = idx < viewModel.audioTracks.size - 1,
-                                                expanded = isExpanded,
-                                                onToggleExpand = {
-                                                    viewModel.expandedAudioIds[track.id] = !isExpanded
-                                                },
-                                                onUpdate = viewModel::updateAudio,
-                                                onRemove = { viewModel.removeAudio(track.id) },
-                                                onMoveUp = { viewModel.moveAudioUp(track.id) },
-                                                onMoveDown = { viewModel.moveAudioDown(track.id) },
-                                                onExport = { viewModel.exportAudioTrack(track) },
-                                                onExportSelected = viewModel::exportSelectedAudioTracks,
-                                                onConvertAudio = { trackToConvert = track },
-                                                isConvertingThisTrack = viewModel.isConvertingTrack && viewModel.convertingTrackId == track.id,
-                                                convertingProgress = viewModel.convertingTrackProgress,
-                                                onCancelConvert = viewModel::cancelTrackConvert
-                                            )
+                                    itemsIndexed(
+                                        items = audioTracks,
+                                        key = { _, track -> "audio_${track.id}" },
+                                        contentType = { _, _ -> "audio_track" }
+                                    ) { idx, track ->
+                                        val isExpanded = viewModel.expandedAudioIds[track.id] ?: false
+                                        val onToggleExpand = remember(track.id, isExpanded) {
+                                            { viewModel.expandedAudioIds[track.id] = !isExpanded }
                                         }
+                                        val onRemove = remember(track.id) { { viewModel.removeAudio(track.id) } }
+                                        val onMoveUp = remember(track.id) { { viewModel.moveAudioUp(track.id) } }
+                                        val onMoveDown = remember(track.id) { { viewModel.moveAudioDown(track.id) } }
+                                        val onExport = remember(track) { { viewModel.exportAudioTrack(track) } }
+                                        val onConvertAudio = remember(track) { { trackToConvert = track } }
+                                        AudioTrackCard(
+                                            track = track,
+                                            selectionModeActive = !allAudioSel,
+                                            selectedCount = selAudioCnt,
+                                            canMoveUp = idx > 0,
+                                            canMoveDown = idx < audioTracks.size - 1,
+                                            expanded = isExpanded,
+                                            onToggleExpand = onToggleExpand,
+                                            onUpdate = viewModel::updateAudio,
+                                            onRemove = onRemove,
+                                            onMoveUp = onMoveUp,
+                                            onMoveDown = onMoveDown,
+                                            onExport = onExport,
+                                            onExportSelected = viewModel::exportSelectedAudioTracks,
+                                            onConvertAudio = onConvertAudio,
+                                            isConvertingThisTrack = viewModel.isConvertingTrack && viewModel.convertingTrackId == track.id,
+                                            convertingProgress = viewModel.convertingTrackProgress,
+                                            onCancelConvert = viewModel::cancelTrackConvert
+                                        )
                                     }
                                 }
                             }
                         } else {
                             val allSubSel = viewModel.allSubtitlesSelected
                             val selSubCnt = viewModel.selectedSubtitleCount
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(subtitleScrollState)
-                                    .padding(
-                                        start = 16.dp,
-                                        end = 16.dp,
-                                        top = 8.dp,
-                                        bottom = 220.dp
-                                    )
+                            val subtitleTracks = viewModel.subtitleTracks
+                            LazyColumn(
+                                state = subtitleListState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = TRACK_LIST_PADDING
                             ) {
-                                TopVideoAndFolderSection(
-                                    viewModel = viewModel,
-                                    busy = busy,
-                                    onPickFolder = onPickFolder,
-                                    onPickVideo = onPickVideo
-                                )
-                                Spacer(Modifier.height(12.dp))
-                                TrackTabsAndAddRow(
-                                    currentPage = pagerState.currentPage,
-                                    audioCount = viewModel.audioTracks.size,
-                                    subtitleCount = viewModel.subtitleTracks.size,
-                                    totalInTab = viewModel.subtitleTracks.size,
-                                    selectedInTab = selSubCnt,
-                                    allSelectedInTab = allSubSel,
-                                    isExporting = viewModel.isExporting,
-                                    onToggleSelectAll = viewModel::toggleSelectAllSubtitles,
-                                    onExportSelected = viewModel::exportSelectedSubtitleTracks,
-                                    onSelectPage = { target -> scope.launch { pagerState.animateScrollToPage(target) } },
-                                    onAddClick = onPickSubtitle
-                                )
-                                if (viewModel.subtitleTracks.isEmpty()) {
-                                    EmptyHint(stringResource(R.string.empty_subtitle_hint))
+                                item(key = "sub_top_video", contentType = "top_video") {
+                                    TopVideoAndFolderSection(
+                                        viewModel = viewModel,
+                                        busy = busy,
+                                        onPickFolder = onPickFolder,
+                                        onPickVideo = onPickVideo
+                                    )
+                                    Spacer(Modifier.height(12.dp))
+                                }
+                                item(key = "sub_tabs_row", contentType = "tabs_row") {
+                                    TrackTabsAndAddRow(
+                                        currentPage = pagerState.currentPage,
+                                        audioCount = viewModel.audioTracks.size,
+                                        subtitleCount = subtitleTracks.size,
+                                        totalInTab = subtitleTracks.size,
+                                        selectedInTab = selSubCnt,
+                                        allSelectedInTab = allSubSel,
+                                        isExporting = viewModel.isExporting,
+                                        onToggleSelectAll = viewModel::toggleSelectAllSubtitles,
+                                        onExportSelected = viewModel::exportSelectedSubtitleTracks,
+                                        onSelectPage = onSelectPage,
+                                        onAddClick = onPickSubtitle
+                                    )
+                                }
+                                if (subtitleTracks.isEmpty()) {
+                                    item(key = "sub_empty", contentType = "empty_hint") {
+                                        EmptyHint(stringResource(R.string.empty_subtitle_hint))
+                                    }
                                 } else {
-                                    viewModel.subtitleTracks.forEachIndexed { idx, track ->
-                                        key("sub_${track.id}") {
-                                            val isExpanded = viewModel.expandedSubtitleIds[track.id] ?: false
-                                            SubtitleTrackCard(
-                                                track = track,
-                                                selectionModeActive = !allSubSel,
-                                                selectedCount = selSubCnt,
-                                                canMoveUp = idx > 0,
-                                                canMoveDown = idx < viewModel.subtitleTracks.size - 1,
-                                                expanded = isExpanded,
-                                                onToggleExpand = {
-                                                    viewModel.expandedSubtitleIds[track.id] = !isExpanded
-                                                },
-                                                onUpdate = viewModel::updateSubtitle,
-                                                onRemove = { viewModel.removeSubtitle(track.id) },
-                                                onMoveUp = { viewModel.moveSubtitleUp(track.id) },
-                                                onMoveDown = { viewModel.moveSubtitleDown(track.id) },
-                                                onExport = { viewModel.exportSubtitleTrack(track) },
-                                                onExportSelected = viewModel::exportSelectedSubtitleTracks
-                                            )
+                                    itemsIndexed(
+                                        items = subtitleTracks,
+                                        key = { _, track -> "sub_${track.id}" },
+                                        contentType = { _, _ -> "subtitle_track" }
+                                    ) { idx, track ->
+                                        val isExpanded = viewModel.expandedSubtitleIds[track.id] ?: false
+                                        val onToggleExpand = remember(track.id, isExpanded) {
+                                            { viewModel.expandedSubtitleIds[track.id] = !isExpanded }
                                         }
+                                        val onRemove = remember(track.id) { { viewModel.removeSubtitle(track.id) } }
+                                        val onMoveUp = remember(track.id) { { viewModel.moveSubtitleUp(track.id) } }
+                                        val onMoveDown = remember(track.id) { { viewModel.moveSubtitleDown(track.id) } }
+                                        val onExport = remember(track) { { viewModel.exportSubtitleTrack(track) } }
+                                        SubtitleTrackCard(
+                                            track = track,
+                                            selectionModeActive = !allSubSel,
+                                            selectedCount = selSubCnt,
+                                            canMoveUp = idx > 0,
+                                            canMoveDown = idx < subtitleTracks.size - 1,
+                                            expanded = isExpanded,
+                                            onToggleExpand = onToggleExpand,
+                                            onUpdate = viewModel::updateSubtitle,
+                                            onRemove = onRemove,
+                                            onMoveUp = onMoveUp,
+                                            onMoveDown = onMoveDown,
+                                            onExport = onExport,
+                                            onExportSelected = viewModel::exportSelectedSubtitleTracks
+                                        )
                                     }
                                 }
                             }
@@ -382,7 +407,6 @@ fun MuxScreen(
                 }
             }
 
-            // Alt panel: Düzeni (layout yüksekliğini) hiç değiştirmeden GPU katmanı olarak açılır/kapanır
             AnimatedVisibility(
                 visible = showBottomBar,
                 enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
@@ -407,7 +431,6 @@ fun MuxScreen(
                 )
             }
 
-            // Alt panel gizliyken sağ altta tek dokunuşla geri açma hapı
             AnimatedVisibility(
                 visible = !showBottomBar && viewModel.videoFile != null,
                 enter = fadeIn() + slideInVertically(initialOffsetY = { it }),
@@ -440,7 +463,6 @@ fun MuxScreen(
         }
     }
 
-    // ── YERİNDE "SESİ DÖNÜŞTÜR" DİYALOĞU (Gizle / Arka Plana At destekli) ─────
     val activeTrack = trackToConvert
     if (activeTrack != null) {
         val isConvertingThis = viewModel.isConvertingTrack && viewModel.convertingTrackId == activeTrack.id
@@ -493,7 +515,7 @@ private fun TopVideoAndFolderSection(
         OutlinedButton(
             onClick = onPickFolder,
             enabled = !busy,
-            shape = RoundedCornerShape(10.dp),
+            shape = SHAPE_10,
             border = BorderStroke(1.dp, Purple)
         ) {
             Icon(Icons.Filled.FolderOpen, null, tint = PurpleLight, modifier = Modifier.size(18.dp))
@@ -505,7 +527,7 @@ private fun TopVideoAndFolderSection(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .weight(1f)
-                    .background(Surface, RoundedCornerShape(10.dp))
+                    .background(Surface, SHAPE_10)
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 Icon(Icons.Filled.Folder, null, tint = PurpleLight, modifier = Modifier.size(16.dp))
@@ -522,7 +544,7 @@ private fun TopVideoAndFolderSection(
                     )
                 }
                 IconButton(
-                    onClick = { viewModel.prevInQueue() },
+                    onClick = viewModel::prevInQueue,
                     enabled = viewModel.hasPrevInQueue && !busy,
                     modifier = Modifier.size(30.dp)
                 ) {
@@ -533,7 +555,7 @@ private fun TopVideoAndFolderSection(
                     )
                 }
                 IconButton(
-                    onClick = { viewModel.nextInQueue() },
+                    onClick = viewModel::nextInQueue,
                     enabled = viewModel.hasNextInQueue && !busy,
                     modifier = Modifier.size(30.dp)
                 ) {
@@ -544,7 +566,7 @@ private fun TopVideoAndFolderSection(
                     )
                 }
                 IconButton(
-                    onClick = { viewModel.clearFolderQueue() },
+                    onClick = viewModel::clearFolderQueue,
                     enabled = !busy,
                     modifier = Modifier.size(28.dp)
                 ) {
@@ -604,13 +626,12 @@ private fun TrackTabsAndAddRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                // "Tümünü Seç" (hepsi seçiliyse tekrar basınca tüm seçimleri kaldırır)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(SHAPE_8)
                         .background(if (allSelectedInTab) Purple.copy(alpha = 0.18f) else SurfaceHigh)
-                        .border(1.dp, if (allSelectedInTab) Purple else Outline, RoundedCornerShape(8.dp))
+                        .border(1.dp, if (allSelectedInTab) Purple else Outline, SHAPE_8)
                         .clickable(onClick = onToggleSelectAll)
                         .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
@@ -634,14 +655,13 @@ private fun TrackTabsAndAddRow(
                     )
                 }
 
-                // Yalnızca seçili kutucukları dışa aktarma butonu
                 if (selectedInTab > 0) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(SHAPE_8)
                             .background(Amber.copy(alpha = 0.16f))
-                            .border(1.dp, Amber.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                            .border(1.dp, Amber.copy(alpha = 0.5f), SHAPE_8)
                             .clickable(enabled = !isExporting, onClick = onExportSelected)
                             .padding(horizontal = 9.dp, vertical = 6.dp)
                     ) {
@@ -709,15 +729,14 @@ private fun InPlaceAudioConvertDialog(
     var targetSizeUnit by remember { mutableStateOf(FileSizeUnit.MB) }
     var channelMode by remember { mutableStateOf(ChannelMode.AUTO) }
 
-    val trackName = track.title.ifBlank {
-        if (track.source == TrackSource.EXISTING) {
-            stringResource(R.string.audio_track_fallback_title, track.existingStreamIndex)
-        } else {
-            track.fileDisplayName
+    val fallbackTitle = stringResource(R.string.audio_track_fallback_title, track.existingStreamIndex)
+    val trackName = remember(track.title, track.source, track.fileDisplayName, fallbackTitle) {
+        track.title.ifBlank {
+            if (track.source == TrackSource.EXISTING) fallbackTitle else track.fileDisplayName
         }
     }
 
-    val parsedBitrate = bitrateText.toIntOrNull()
+    val parsedBitrate = remember(bitrateText) { bitrateText.toIntOrNull() }
     val parsedTargetBytes: Long? = remember(targetSizeText, targetSizeUnit) {
         val v = targetSizeText.replace(',', '.').toDoubleOrNull()
         if (v != null && v > 0.0) {
@@ -726,11 +745,18 @@ private fun InPlaceAudioConvertDialog(
         } else null
     }
 
-    val isInputValid = if (targetMode == TargetMode.BITRATE) {
-        parsedBitrate != null && parsedBitrate in 6..512
-    } else {
-        parsedTargetBytes != null
+    val isInputValid = remember(targetMode, parsedBitrate, parsedTargetBytes) {
+        if (targetMode == TargetMode.BITRATE) {
+            parsedBitrate != null && parsedBitrate in 6..512
+        } else {
+            parsedTargetBytes != null
+        }
     }
+
+    val chipColors = FilterChipDefaults.filterChipColors(
+        selectedContainerColor = Purple, selectedLabelColor = Color.White,
+        containerColor = SurfaceHigh, labelColor = TextSec
+    )
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -774,10 +800,9 @@ private fun InPlaceAudioConvertDialog(
 
                 Spacer(Modifier.height(12.dp))
 
-                // 1) Hedef Format
                 Text(stringResource(R.string.target_format_title), color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(6.dp))
-                OutputFormat.entries.chunked(3).forEach { rowFormats ->
+                OUTPUT_FORMAT_ROWS.forEach { rowFormats ->
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -789,10 +814,7 @@ private fun InPlaceAudioConvertDialog(
                                 enabled = !isConverting,
                                 label = { Text(fmt.label, fontSize = 11.sp) },
                                 modifier = Modifier.weight(1f),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Purple, selectedLabelColor = Color.White,
-                                    containerColor = SurfaceHigh, labelColor = TextSec
-                                )
+                                colors = chipColors
                             )
                         }
                         repeat(3 - rowFormats.size) { Spacer(Modifier.weight(1f)) }
@@ -801,7 +823,6 @@ private fun InPlaceAudioConvertDialog(
 
                 Spacer(Modifier.height(10.dp))
 
-                // 2) Kodlama Modu (Bitrate vs Hedef Boyut)
                 Text(stringResource(R.string.target_mode_title), color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(6.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -811,10 +832,7 @@ private fun InPlaceAudioConvertDialog(
                         enabled = !isConverting,
                         label = { Text(stringResource(R.string.target_mode_bitrate), fontSize = 11.sp) },
                         modifier = Modifier.weight(1f),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Purple, selectedLabelColor = Color.White,
-                            containerColor = SurfaceHigh, labelColor = TextSec
-                        )
+                        colors = chipColors
                     )
                     FilterChip(
                         selected = targetMode == TargetMode.FILE_SIZE,
@@ -822,10 +840,7 @@ private fun InPlaceAudioConvertDialog(
                         enabled = !isConverting,
                         label = { Text(stringResource(R.string.target_mode_filesize), fontSize = 11.sp) },
                         modifier = Modifier.weight(1f),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Purple, selectedLabelColor = Color.White,
-                            containerColor = SurfaceHigh, labelColor = TextSec
-                        )
+                        colors = chipColors
                     )
                 }
 
@@ -846,10 +861,7 @@ private fun InPlaceAudioConvertDialog(
                                 enabled = !isConverting,
                                 label = { Text("${preset}k", fontSize = 10.sp) },
                                 modifier = Modifier.weight(1f),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Purple, selectedLabelColor = Color.White,
-                                    containerColor = SurfaceHigh, labelColor = TextSec
-                                )
+                                colors = chipColors
                             )
                         }
                     }
@@ -882,10 +894,7 @@ private fun InPlaceAudioConvertDialog(
                                 enabled = !isConverting,
                                 label = { Text(label, fontSize = 10.sp, maxLines = 1) },
                                 modifier = Modifier.weight(1f),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Purple, selectedLabelColor = Color.White,
-                                    containerColor = SurfaceHigh, labelColor = TextSec
-                                )
+                                colors = chipColors
                             )
                         }
                     }
@@ -927,16 +936,15 @@ private fun InPlaceAudioConvertDialog(
                                 onClick = { if (!isConverting) targetSizeUnit = unit },
                                 enabled = !isConverting,
                                 label = { Text(unit.label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Purple, selectedLabelColor = Color.White,
-                                    containerColor = SurfaceHigh, labelColor = TextSec
-                                )
+                                colors = chipColors
                             )
                         }
                     }
                     if (parsedTargetBytes != null && videoDurationMs > 0L) {
-                        val autoKbps = (AudioConversionEngine.calculateBpsForFileSize(videoDurationMs, parsedTargetBytes, selectedFormat) / 1000.0)
-                            .roundToInt().coerceAtLeast(6)
+                        val autoKbps = remember(videoDurationMs, parsedTargetBytes, selectedFormat) {
+                            (AudioConversionEngine.calculateBpsForFileSize(videoDurationMs, parsedTargetBytes, selectedFormat) / 1000.0)
+                                .roundToInt().coerceAtLeast(6)
+                        }
                         Text(
                             stringResource(R.string.filesize_auto_bitrate_preview, autoKbps, "$targetSizeText ${targetSizeUnit.label}"),
                             color = TextSec,
@@ -948,27 +956,35 @@ private fun InPlaceAudioConvertDialog(
 
                 Spacer(Modifier.height(10.dp))
 
-                // 3) Kanal
                 Text("Kanal", color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(4.dp))
+                val monoLabel = stringResource(R.string.channel_mono)
+                val stereoLabel = stringResource(R.string.channel_stereo)
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(
-                        ChannelMode.AUTO to "Otomatik",
-                        ChannelMode.MONO to stringResource(R.string.channel_mono),
-                        ChannelMode.STEREO to stringResource(R.string.channel_stereo)
-                    ).forEach { (mode, label) ->
-                        FilterChip(
-                            selected = channelMode == mode,
-                            onClick = { if (!isConverting) channelMode = mode },
-                            enabled = !isConverting,
-                            label = { Text(label, fontSize = 11.sp) },
-                            modifier = Modifier.weight(1f),
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = Purple, selectedLabelColor = Color.White,
-                                containerColor = SurfaceHigh, labelColor = TextSec
-                            )
-                        )
-                    }
+                    FilterChip(
+                        selected = channelMode == ChannelMode.AUTO,
+                        onClick = { if (!isConverting) channelMode = ChannelMode.AUTO },
+                        enabled = !isConverting,
+                        label = { Text("Otomatik", fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f),
+                        colors = chipColors
+                    )
+                    FilterChip(
+                        selected = channelMode == ChannelMode.MONO,
+                        onClick = { if (!isConverting) channelMode = ChannelMode.MONO },
+                        enabled = !isConverting,
+                        label = { Text(monoLabel, fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f),
+                        colors = chipColors
+                    )
+                    FilterChip(
+                        selected = channelMode == ChannelMode.STEREO,
+                        onClick = { if (!isConverting) channelMode = ChannelMode.STEREO },
+                        enabled = !isConverting,
+                        label = { Text(stereoLabel, fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f),
+                        colors = chipColors
+                    )
                 }
 
                 Spacer(Modifier.height(14.dp))
@@ -996,11 +1012,10 @@ private fun InPlaceAudioConvertDialog(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            // Gizle (Arka Plana At) butonu: pencereyi kapatır, işlem kendi kendine devam eder!
                             Button(
                                 onClick = onDismiss,
                                 modifier = Modifier.weight(1f).height(44.dp),
-                                shape = RoundedCornerShape(10.dp),
+                                shape = SHAPE_10,
                                 colors = ButtonDefaults.buttonColors(containerColor = Purple)
                             ) {
                                 Icon(Icons.Filled.VisibilityOff, null, modifier = Modifier.size(16.dp))
@@ -1016,7 +1031,7 @@ private fun InPlaceAudioConvertDialog(
                                 onClick = onCancelConvert,
                                 modifier = Modifier.height(44.dp),
                                 border = BorderStroke(1.dp, Red),
-                                shape = RoundedCornerShape(10.dp)
+                                shape = SHAPE_10
                             ) {
                                 Icon(Icons.Filled.Close, null, tint = Red, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))

@@ -20,6 +20,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Google Cast, DLNA (SSDP + SOAP) ve AirPlay protokollerini tek bir arayüz arkasında birleştiren
@@ -62,6 +63,7 @@ class UnifiedCastManager(context: Context) {
     private var activeAudioRemuxIndex: Int? = null
     private var remuxBasePositionMs: Long = 0L
     private var preservedTotalDurationMs: Long = 0L
+    private val castGeneration = AtomicLong(0L)
     @Volatile
     private var activeFallbackHandler: (() -> Boolean)? = null
 
@@ -226,6 +228,7 @@ class UnifiedCastManager(context: Context) {
         device: CastDevice,
         request: CastMediaRequest
     ): Result<Unit> {
+        val myGen = castGeneration.incrementAndGet()
         pollingJob?.cancel()
         val normalizedHeaders = YouTubeResolver.buildStreamHeaders(
             request.mediaUri.toString(),
@@ -294,10 +297,17 @@ class UnifiedCastManager(context: Context) {
 
         val fallbackTriggered = AtomicBoolean(false)
         fun launchMuxedFallbackIfAvailable(): Boolean {
-            if (fallbackMuxed == null || !fallbackTriggered.compareAndSet(false, true)) return false
+            if (fallbackMuxed == null || castGeneration.get() != myGen) return false
+            if (!fallbackTriggered.compareAndSet(false, true)) return false
             activeFallbackHandler = null
             server.onRemuxFailed = null
+            val fallbackMime = if (guessMimeType(Uri.parse(fallbackMuxed)) == "application/x-mpegURL") {
+                "application/x-mpegURL"
+            } else {
+                "video/mp4"
+            }
             scope.launch {
+                if (castGeneration.get() != myGen) return@launch
                 castMediaInternal(
                     device = device,
                     request = effectiveRequest.copy(
@@ -305,7 +315,7 @@ class UnifiedCastManager(context: Context) {
                         audioUrl = null,
                         fallbackMuxedUrl = null,
                         headers = YouTubeResolver.buildStreamHeaders(fallbackMuxed, effectiveRequest.headers),
-                        mimeType = "video/mp4"
+                        mimeType = fallbackMime
                     )
                 )
             }
@@ -351,6 +361,8 @@ class UnifiedCastManager(context: Context) {
             }
             return Result.failure(e)
         }
+
+        if (castGeneration.get() != myGen) return Result.success(Unit)
 
         // Pil tasarrufu: Direct URL modunda telefon üzerinden akış geçmediği için ForegroundService/WakeLock başlatılmaz
         if (!isDirectUrl) {
@@ -415,11 +427,19 @@ class UnifiedCastManager(context: Context) {
             }
         }
 
-        if (castResult.isFailure && hasSeparateAudio && fallbackMuxed != null &&
+        if (castGeneration.get() != myGen) return Result.success(Unit)
+
+        if (castResult.isFailure && fallbackMuxed != null &&
+            (hasSeparateAudio || effectiveRequest.mediaUri.toString() != fallbackMuxed) &&
             fallbackTriggered.compareAndSet(false, true)
         ) {
             activeFallbackHandler = null
             server.onRemuxFailed = null
+            val fallbackMime = if (guessMimeType(Uri.parse(fallbackMuxed)) == "application/x-mpegURL") {
+                "application/x-mpegURL"
+            } else {
+                "video/mp4"
+            }
             return castMediaInternal(
                 device = device,
                 request = effectiveRequest.copy(
@@ -427,13 +447,14 @@ class UnifiedCastManager(context: Context) {
                     audioUrl = null,
                     fallbackMuxedUrl = null,
                     headers = YouTubeResolver.buildStreamHeaders(fallbackMuxed, effectiveRequest.headers),
-                    mimeType = "video/mp4"
+                    mimeType = fallbackMime
                 )
             )
         }
 
         return castResult.fold(
             onSuccess = {
+                if (castGeneration.get() != myGen) return@fold Result.success(Unit)
                 val hasSub = !subtitleUrl.isNullOrBlank()
                 _playbackState.update {
                     it.copy(
@@ -457,6 +478,7 @@ class UnifiedCastManager(context: Context) {
                 Result.success(Unit)
             },
             onFailure = { err ->
+                if (castGeneration.get() != myGen) return@fold Result.success(Unit)
                 activeFallbackHandler = null
                 server.onRemuxFailed = null
                 CastForegroundService.stop(appContext)

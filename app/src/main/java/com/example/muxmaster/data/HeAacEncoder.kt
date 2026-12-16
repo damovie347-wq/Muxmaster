@@ -7,14 +7,16 @@ import android.media.MediaMuxer
 import android.os.Process as AndroidProcess
 import java.io.File
 import java.io.FileInputStream
+import java.nio.ByteBuffer
 
 /**
  * xHE-AAC (Extended HE-AAC / USAC), HE-AAC (v1) ve HE-AAC v2 donanım/Codec2 hızlandırmalı encoder.
  *
- * Android MediaCodec AAC/USAC encoder'ını gerçek-zamanlı öncelik (KEY_PRIORITY = 0,
- * KEY_OPERATING_RATE = maksimum, THREAD_PRIORITY_URGENT_AUDIO) ve sıfır-beklemeli
- * tampon döngüsüyle çalıştırarak Opus kadar hızlı (bir şarkıyı ~1.5-2.5 saniyede)
- * .m4a (MP4 konteyner) olarak kodlar.
+ * UFS & TERMAL OPTİMİZASYON:
+ *  - MediaCodec giriş tamponları 4-16 KB olduğundan doğrudan `FileChannel.read(inBuf)`
+ *    on binlerce küçük UFS okuma sistem çağrısına yol açıyordu. 512 KB'lık doğrudan
+ *    `ByteBuffer` ön-okuma tamponu ile UFS okuma çağrıları ~60-120 kat azaltılır.
+ *  - Boşta bekleme süresi 2.5 ms ile CPU uyanma sıklığı düşürülür.
  */
 object HeAacEncoder {
 
@@ -23,6 +25,8 @@ object HeAacEncoder {
     const val PROFILE_HE_V2 = MediaCodecInfo.CodecProfileLevel.AACObjectHE_PS  // 29 - HE-AAC v2 (SBR + PS)
     const val PROFILE_ELD = MediaCodecInfo.CodecProfileLevel.AACObjectELD      // 39 - AAC-ELD (LD-SBR)
     const val PROFILE_XHE = MediaCodecInfo.CodecProfileLevel.AACObjectXHE      // 42 - xHE-AAC (MPEG-D USAC)
+
+    private const val READ_AHEAD_BYTES = 512 * 1024
 
     fun encode(
         pcmFile: File,
@@ -134,15 +138,14 @@ object HeAacEncoder {
         val tid = AndroidProcess.myTid()
         val prevPriority = runCatching { AndroidProcess.getThreadPriority(tid) }
             .getOrDefault(AndroidProcess.THREAD_PRIORITY_DEFAULT)
-        runCatching { AndroidProcess.setThreadPriority(tid, AndroidProcess.THREAD_PRIORITY_URGENT_AUDIO) }
+        runCatching { AndroidProcess.setThreadPriority(tid, AndroidProcess.THREAD_PRIORITY_MORE_FAVORABLE) }
 
         try {
             val safeBps = clampBitrateForProfile(profile, channels, bitrateBps)
             val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels)
             format.setInteger(MediaFormat.KEY_AAC_PROFILE, profile)
             format.setInteger(MediaFormat.KEY_BIT_RATE, safeBps)
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 512 * 1024)
-            // Maksimum donanım/Codec2 hızı için gerçek-zamanlı öncelik ve yüksek çalışma hızı
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, READ_AHEAD_BYTES)
             runCatching { format.setInteger(MediaFormat.KEY_PRIORITY, 0) }
             runCatching { format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt()) }
 
@@ -159,7 +162,10 @@ object HeAacEncoder {
             val info = MediaCodec.BufferInfo()
             val totalBytes = pcmFile.length().coerceAtLeast(1L)
             val bytesPerFrame = (channels * 2).coerceAtLeast(2)
-            val maxChunk = 512 * 1024
+            val readAheadBuf = ByteBuffer.allocateDirect(READ_AHEAD_BYTES)
+            readAheadBuf.limit(0)
+            var channelEof = false
+
             var readBytes = 0L
             var totalFrames = 0L
             var inputDone = false
@@ -171,7 +177,7 @@ object HeAacEncoder {
                     if (isCancelled()) return false
                     var progressed = false
 
-                    // 1) Hazır olan tüm giriş tamponlarını beklemeden doğrudan FileChannel ile doldur
+                    // 1) Hazır olan tüm giriş tamponlarını 512 KB doğrudan bellek tamponundan doldur
                     while (!inputDone) {
                         val inIdx = c.dequeueInputBuffer(0L)
                         if (inIdx < 0) break
@@ -184,19 +190,36 @@ object HeAacEncoder {
                             break
                         }
                         inBuf.clear()
-                        var want = minOf(inBuf.remaining(), maxChunk)
+                        var want = minOf(inBuf.remaining(), READ_AHEAD_BYTES)
                         want -= want % bytesPerFrame
                         if (want <= 0) {
                             c.queueInputBuffer(inIdx, 0, 0, presentationUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                             break
                         }
-                        inBuf.limit(inBuf.position() + want)
                         var n = 0
-                        while (inBuf.hasRemaining()) {
-                            val r = ch.read(inBuf)
-                            if (r <= 0) break
-                            n += r
+                        while (n < want) {
+                            if (!readAheadBuf.hasRemaining()) {
+                                if (channelEof) break
+                                readAheadBuf.clear()
+                                var filled = 0
+                                while (readAheadBuf.hasRemaining()) {
+                                    val r = ch.read(readAheadBuf)
+                                    if (r <= 0) {
+                                        channelEof = true
+                                        break
+                                    }
+                                    filled += r
+                                }
+                                readAheadBuf.flip()
+                                if (filled <= 0) break
+                            }
+                            val toCopy = minOf(want - n, readAheadBuf.remaining())
+                            val savedLimit = readAheadBuf.limit()
+                            readAheadBuf.limit(readAheadBuf.position() + toCopy)
+                            inBuf.put(readAheadBuf)
+                            readAheadBuf.limit(savedLimit)
+                            n += toCopy
                         }
                         n -= n % bytesPerFrame
                         if (n <= 0) {
@@ -214,9 +237,9 @@ object HeAacEncoder {
                         }
                     }
 
-                    // 2) Hazır olan tüm çıkış tamponlarını beklemeden boşalt
+                    // 2) Hazır olan tüm çıkış tamponlarını boşalt (boşta 2.5 ms uyku ile düşük CPU uyanması)
                     while (true) {
-                        val outIdx = c.dequeueOutputBuffer(info, if (progressed) 0L else 1_000L)
+                        val outIdx = c.dequeueOutputBuffer(info, if (progressed) 0L else 2_500L)
                         if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) break
                         progressed = true
                         if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {

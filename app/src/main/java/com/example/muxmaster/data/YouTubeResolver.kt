@@ -238,8 +238,10 @@ object YouTubeResolver {
             }
         }
         merged["User-Agent"] = userAgentForStreamUrl(url)
-        merged["Referer"] = "https://www.youtube.com/"
-        merged["Origin"] = "https://www.youtube.com"
+        if (needsYoutubeReferer(url)) {
+            merged["Referer"] = "https://www.youtube.com/"
+            merged["Origin"] = "https://www.youtube.com"
+        }
         return merged
     }
 
@@ -596,7 +598,7 @@ object YouTubeResolver {
         val list = byKey.values
             .map { q ->
                 val resolvedFallbackMuxed = q.fallbackMuxedUrl
-                    ?: if (q.isMuxed && !q.isHls) q.videoUrl else bestMuxedMp4Url
+                    ?: if (q.isMuxed && !q.isHls) q.videoUrl else (bestMuxedMp4Url ?: hls)
                 if (!hls.isNullOrBlank() && !q.isHls) {
                     q.copy(
                         fallbackPairs = q.fallbackPairs + YouTubeStreamPair(hls, null, isMuxed = true, isHls = true),

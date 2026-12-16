@@ -15,6 +15,7 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.muxmaster.MainActivity
+import com.example.muxmaster.R
 
 object CastServiceBus {
     @Volatile
@@ -64,7 +65,7 @@ class CastForegroundService : Service() {
                 val mediaTitle = intent.getStringExtra(EXTRA_MEDIA_TITLE) ?: "Medya yayını"
                 acquireLocks()
                 val notif = buildNotification(
-                    title = "Yayınlanıyor: $deviceName",
+                    title = "TV'de Oynatılıyor · $deviceName",
                     text = mediaTitle
                 )
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -113,11 +114,7 @@ class CastForegroundService : Service() {
             runCatching {
                 val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
                 @Suppress("DEPRECATION")
-                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                } else {
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                }
+                val mode = WifiManager.WIFI_MODE_FULL_HIGH_PERF
                 wifiLock = wm.createWifiLock(mode, "MuxMaster:CastWifiLock").apply {
                     setReferenceCounted(false)
                     acquire()
@@ -152,7 +149,8 @@ class CastForegroundService : Service() {
         val stopPendingIntent = PendingIntent.getService(this, 11, stopIntent, piFlags)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setSmallIcon(R.drawable.ic_cast_tv)
+            .setColor(0xFF66C2B4.toInt())
             .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(contentPendingIntent)
@@ -162,8 +160,8 @@ class CastForegroundService : Service() {
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(
-                android.R.drawable.ic_media_pause,
-                "Yayını Durdur",
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Durdur",
                 stopPendingIntent
             )
             .build()

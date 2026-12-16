@@ -2,7 +2,6 @@ package com.example.muxmaster.ui.screens
 
 import android.graphics.Bitmap
 import android.net.Uri
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,6 +45,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -73,11 +73,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.muxmaster.R
-import com.example.muxmaster.ui.theme.LocalThemeVariant
-import com.example.muxmaster.ui.theme.ThemeVariant
 import com.example.muxmaster.data.MediaThumbs
 import com.example.muxmaster.data.RecentFiles
 import com.example.muxmaster.data.RecentMedia
+import com.example.muxmaster.ui.theme.LocalThemeVariant
+import com.example.muxmaster.ui.theme.ThemeVariant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -87,16 +87,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/**
- * ANA EKRAN RENK PALETİ — TEMA DUYARLI.
- *
- * ÖNEMLİ DEĞİŞİKLİK: Ana ekranın arka planı, kartları ve yazı renkleri artık SABİT mor
- * değil; Ayarlar > Görünüm'de seçilen temaya göre değişir.
- *  - KOYU  : nötr koyu gri/siyah zemin (mor parıltı çok hafif).
- *  - AMOLED: tam siyah (#000000) zemin ve kartlar; parıltı/dalga çizilmez (piksel kapanır).
- *  - AÇIK  : açık gri/beyaz zemin, koyu yazı.
- * Kartların renkli gradyanları (Mux/Kes/Birleştir/Oynatıcı) her temada canlı kalır.
- */
+@Immutable
 private data class HomePalette(
     val bgTop: Color,
     val bgMid: Color,
@@ -109,69 +100,89 @@ private data class HomePalette(
     val title: Color,
     val glow: Color,
     val bandAlpha: Float,
-    val thumbGradient: List<Color>
+    val thumbBrush: Brush
 )
 
-@Composable
-private fun homePalette(): HomePalette = when (LocalThemeVariant.current) {
-    ThemeVariant.LIGHT -> HomePalette(
-        bgTop = Color(0xFFF7F7FA),
-        bgMid = Color(0xFFEFEDFA),
-        bgMid2 = Color(0xFFF6F6FA),
-        bgBottom = Color(0xFFECECF2),
-        accentText = Color(0xFF6B6B78),
-        link = Color(0xFF6E56CF),
-        cardBg = Color(0xFFFFFFFF),
-        cardStroke = Color(0xFFE3E3E8),
-        title = Color(0xFF1D1D1F),
-        glow = Color(0x269B7BF5),
-        bandAlpha = 0.18f,
-        thumbGradient = listOf(Color(0xFFEDEBFB), Color(0xFFDCD6F7))
-    )
-    ThemeVariant.AMOLED -> HomePalette(
-        bgTop = Color(0xFF000000),
-        bgMid = Color(0xFF000000),
-        bgMid2 = Color(0xFF000000),
-        bgBottom = Color(0xFF000000),
-        accentText = Color(0xFF8A8A96),
-        link = Color(0xFF9C8CE8),
-        cardBg = Color(0xFF050506),
-        cardStroke = Color(0xFF1B1B20),
-        title = Color(0xFFF0F0F5),
-        glow = Color(0x00000000),
-        bandAlpha = 0f,
-        thumbGradient = listOf(Color(0xFF141418), Color(0xFF0A0A0C))
-    )
-    ThemeVariant.DARK -> HomePalette(
-        bgTop = Color(0xFF101014),
-        bgMid = Color(0xFF15151C),
-        bgMid2 = Color(0xFF0D0D11),
-        bgBottom = Color(0xFF08080A),
-        accentText = Color(0xFF9C9CAC),
-        link = Color(0xFF9C8CE8),
-        cardBg = Color(0xFF17171D),
-        cardStroke = Color(0xFF26262E),
-        title = Color(0xFFF0F0F5),
-        glow = Color(0x338B5CF6),
-        bandAlpha = 0.30f,
-        thumbGradient = listOf(Color(0xFF23232B), Color(0xFF16161B))
-    )
+private val LIGHT_PALETTE = HomePalette(
+    bgTop = Color(0xFFF7F7FA),
+    bgMid = Color(0xFFEFEDFA),
+    bgMid2 = Color(0xFFF6F6FA),
+    bgBottom = Color(0xFFECECF2),
+    accentText = Color(0xFF6B6B78),
+    link = Color(0xFF6E56CF),
+    cardBg = Color(0xFFFFFFFF),
+    cardStroke = Color(0xFFE3E3E8),
+    title = Color(0xFF1D1D1F),
+    glow = Color(0x269B7BF5),
+    bandAlpha = 0.18f,
+    thumbBrush = Brush.linearGradient(listOf(Color(0xFFEDEBFB), Color(0xFFDCD6F7)))
+)
+
+private val AMOLED_PALETTE = HomePalette(
+    bgTop = Color(0xFF000000),
+    bgMid = Color(0xFF000000),
+    bgMid2 = Color(0xFF000000),
+    bgBottom = Color(0xFF000000),
+    accentText = Color(0xFF8A8A96),
+    link = Color(0xFF9C8CE8),
+    cardBg = Color(0xFF050506),
+    cardStroke = Color(0xFF1B1B20),
+    title = Color(0xFFF0F0F5),
+    glow = Color(0x00000000),
+    bandAlpha = 0f,
+    thumbBrush = Brush.linearGradient(listOf(Color(0xFF141418), Color(0xFF0A0A0C)))
+)
+
+private val DARK_PALETTE = HomePalette(
+    bgTop = Color(0xFF101014),
+    bgMid = Color(0xFF15151C),
+    bgMid2 = Color(0xFF0D0D11),
+    bgBottom = Color(0xFF08080A),
+    accentText = Color(0xFF9C9CAC),
+    link = Color(0xFF9C8CE8),
+    cardBg = Color(0xFF17171D),
+    cardStroke = Color(0xFF26262E),
+    title = Color(0xFFF0F0F5),
+    glow = Color(0x338B5CF6),
+    bandAlpha = 0.30f,
+    thumbBrush = Brush.linearGradient(listOf(Color(0xFF23232B), Color(0xFF16161B)))
+)
+
+private fun paletteFor(variant: ThemeVariant): HomePalette = when (variant) {
+    ThemeVariant.LIGHT -> LIGHT_PALETTE
+    ThemeVariant.AMOLED -> AMOLED_PALETTE
+    ThemeVariant.DARK -> DARK_PALETTE
 }
+
+private val MUX_GRADIENT = Brush.linearGradient(listOf(Color(0xFF8B3DFF), Color(0xFF4C1D95)))
+private val MUX_GLOW = Color(0xFFB388FF)
+private val TRIM_GRADIENT = Brush.linearGradient(listOf(Color(0xFF0E8A86), Color(0xFF0B3B48)))
+private val TRIM_GLOW = Color(0xFF4DE3DC)
+private val MERGE_GRADIENT = Brush.linearGradient(listOf(Color(0xFF1F5BE0), Color(0xFF0B2A6B)))
+private val MERGE_GLOW = Color(0xFF7FB0FF)
+private val PLAYER_GRADIENT = Brush.linearGradient(listOf(Color(0xFFF97316), Color(0xFF7C2D12)))
+private val PLAYER_GLOW = Color(0xFFFFC46B)
+private val CONVERTER_GRADIENT = Brush.horizontalGradient(listOf(Color(0xFF6D28D9), Color(0xFF9B5CF6)))
+
+private val SHAPE_24 = RoundedCornerShape(24.dp)
+private val SHAPE_22 = RoundedCornerShape(22.dp)
+private val SHAPE_16 = RoundedCornerShape(16.dp)
+private val SHAPE_14 = RoundedCornerShape(14.dp)
+private val SHAPE_12 = RoundedCornerShape(12.dp)
+private val SHAPE_10 = RoundedCornerShape(10.dp)
+private val SHAPE_8 = RoundedCornerShape(8.dp)
+private val SHAPE_50 = RoundedCornerShape(50)
+
+private val WHITE_12 = Color.White.copy(alpha = 0.12f)
+private val WHITE_14 = Color.White.copy(alpha = 0.14f)
+private val WHITE_16 = Color.White.copy(alpha = 0.16f)
+private val WHITE_18 = Color.White.copy(alpha = 0.18f)
+private val WHITE_85 = Color.White.copy(alpha = 0.85f)
+private val WHITE_88 = Color.White.copy(alpha = 0.88f)
+private val DANGER_RED = Color(0xFFE24B4A)
 
 /**
  * UYGULAMANIN ANA EKRANI.
- *
- * Büyük, tek dokunuşla erişilebilen kartlar: Mux · Kes · Birleştir · Oynatıcı,
- * altında tam genişlikte "Ses Dönüştürme" kartı ve "Son Dosyalar" listesi.
- *
- * Duyarlı (responsive) yerleşim:
- * - Dikey telefonda 2×2 kart ızgarası.
- * - Yatay modda / tablette 4 kart TEK satırda, daha alçak kart + daha küçük ikon;
- *   içerik ortalanır ve [MAX_CONTENT_WIDE] ile sınırlanır (ekran ne kadar geniş
- *   olursa olsun arayüz dağılmaz, simgeler devleşmez).
- *
- * Yazıların tamamı `strings.xml`'den gelir: Ayarlar'dan dil değiştirildiğinde ana
- * ekran da anında o dile geçer.
  */
 @Composable
 fun HomeScreen(
@@ -185,7 +196,7 @@ fun HomeScreen(
     onShowAllFiles: () -> Unit
 ) {
     val context = LocalContext.current
-    val pal = homePalette()
+    val pal = paletteFor(LocalThemeVariant.current)
     var recents by remember { mutableStateOf<List<RecentMedia>>(emptyList()) }
     var thumbs by remember { mutableStateOf<Map<String, Bitmap>>(emptyMap()) }
     var durations by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
@@ -249,8 +260,23 @@ fun HomeScreen(
         }
     }
 
+    val onRemoveItem = remember(context) {
+        { item: RecentMedia ->
+            recents = recents.filter { it.uriString != item.uriString }
+            RecentFiles.remove(context, item.uriString)
+        }
+    }
+
+    val onClearAll = remember(context) {
+        {
+            recents = emptyList()
+            thumbs = emptyMap()
+            durations = emptyMap()
+            RecentFiles.clear(context)
+        }
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        // Yatay mod / tablet: geniş ve alçak ekran.
         val wide = maxWidth > maxHeight || maxWidth >= 600.dp
         val contentMaxWidth = if (wide) 780.dp else 640.dp
         val cardHeight = if (wide) 126.dp else 160.dp
@@ -259,22 +285,27 @@ fun HomeScreen(
         val cardSubSp = if (wide) 11 else 12
         val converterHeight = if (wide) 74.dp else 90.dp
         val insets = WindowInsets.safeDrawing.asPaddingValues()
+        val topPad = insets.calculateTopPadding()
+        val bottomPad = insets.calculateBottomPadding()
+        val listPadding = remember(topPad, bottomPad) {
+            PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = 10.dp + topPad,
+                bottom = 28.dp + bottomPad
+            )
+        }
 
-        HomeBackdrop(Modifier.fillMaxSize())
+        HomeBackdrop(pal = pal, modifier = Modifier.fillMaxSize())
 
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
             LazyColumn(
                 modifier = Modifier
                     .widthIn(max = contentMaxWidth)
                     .fillMaxWidth(),
-                contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 16.dp,
-                    top = 10.dp + insets.calculateTopPadding(),
-                    bottom = 28.dp + insets.calculateBottomPadding()
-                )
+                contentPadding = listPadding
             ) {
-                item {
+                item(key = "home_header", contentType = "header") {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -300,9 +331,8 @@ fun HomeScreen(
                     Spacer(Modifier.height(if (wide) 10.dp else 16.dp))
                 }
 
-                item {
+                item(key = "home_feature_grid", contentType = "feature_grid") {
                     if (wide) {
-                        // Yatay mod: dört kart tek satırda, alçak ve dengeli.
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.fillMaxWidth()
@@ -311,8 +341,8 @@ fun HomeScreen(
                                 title = stringResource(R.string.home_mux_title),
                                 subtitle = stringResource(R.string.home_mux_sub),
                                 icon = Icons.Filled.Extension,
-                                gradient = listOf(Color(0xFF8B3DFF), Color(0xFF4C1D95)),
-                                glow = Color(0xFFB388FF),
+                                gradient = MUX_GRADIENT,
+                                glow = MUX_GLOW,
                                 onClick = onOpenMux,
                                 iconSize = iconSize,
                                 titleSp = cardTitleSp,
@@ -323,8 +353,8 @@ fun HomeScreen(
                                 title = stringResource(R.string.home_trim_title),
                                 subtitle = stringResource(R.string.home_trim_sub),
                                 icon = Icons.Filled.ContentCut,
-                                gradient = listOf(Color(0xFF0E8A86), Color(0xFF0B3B48)),
-                                glow = Color(0xFF4DE3DC),
+                                gradient = TRIM_GRADIENT,
+                                glow = TRIM_GLOW,
                                 onClick = onOpenTrim,
                                 iconSize = iconSize,
                                 titleSp = cardTitleSp,
@@ -335,8 +365,8 @@ fun HomeScreen(
                                 title = stringResource(R.string.home_merge_title),
                                 subtitle = stringResource(R.string.home_merge_sub),
                                 icon = Icons.Filled.Link,
-                                gradient = listOf(Color(0xFF1F5BE0), Color(0xFF0B2A6B)),
-                                glow = Color(0xFF7FB0FF),
+                                gradient = MERGE_GRADIENT,
+                                glow = MERGE_GLOW,
                                 onClick = onOpenMerge,
                                 iconSize = iconSize,
                                 titleSp = cardTitleSp,
@@ -347,8 +377,8 @@ fun HomeScreen(
                                 title = stringResource(R.string.home_player_title),
                                 subtitle = stringResource(R.string.home_player_sub),
                                 icon = Icons.Filled.PlayCircle,
-                                gradient = listOf(Color(0xFFF97316), Color(0xFF7C2D12)),
-                                glow = Color(0xFFFFC46B),
+                                gradient = PLAYER_GRADIENT,
+                                glow = PLAYER_GLOW,
                                 onClick = onOpenPlayer,
                                 iconSize = iconSize,
                                 titleSp = cardTitleSp,
@@ -365,8 +395,8 @@ fun HomeScreen(
                                 title = stringResource(R.string.home_mux_title),
                                 subtitle = stringResource(R.string.home_mux_sub),
                                 icon = Icons.Filled.Extension,
-                                gradient = listOf(Color(0xFF8B3DFF), Color(0xFF4C1D95)),
-                                glow = Color(0xFFB388FF),
+                                gradient = MUX_GRADIENT,
+                                glow = MUX_GLOW,
                                 onClick = onOpenMux,
                                 iconSize = iconSize,
                                 titleSp = cardTitleSp,
@@ -377,8 +407,8 @@ fun HomeScreen(
                                 title = stringResource(R.string.home_trim_title),
                                 subtitle = stringResource(R.string.home_trim_sub),
                                 icon = Icons.Filled.ContentCut,
-                                gradient = listOf(Color(0xFF0E8A86), Color(0xFF0B3B48)),
-                                glow = Color(0xFF4DE3DC),
+                                gradient = TRIM_GRADIENT,
+                                glow = TRIM_GLOW,
                                 onClick = onOpenTrim,
                                 iconSize = iconSize,
                                 titleSp = cardTitleSp,
@@ -395,8 +425,8 @@ fun HomeScreen(
                                 title = stringResource(R.string.home_merge_title),
                                 subtitle = stringResource(R.string.home_merge_sub),
                                 icon = Icons.Filled.Link,
-                                gradient = listOf(Color(0xFF1F5BE0), Color(0xFF0B2A6B)),
-                                glow = Color(0xFF7FB0FF),
+                                gradient = MERGE_GRADIENT,
+                                glow = MERGE_GLOW,
                                 onClick = onOpenMerge,
                                 iconSize = iconSize,
                                 titleSp = cardTitleSp,
@@ -407,8 +437,8 @@ fun HomeScreen(
                                 title = stringResource(R.string.home_player_title),
                                 subtitle = stringResource(R.string.home_player_sub),
                                 icon = Icons.Filled.PlayCircle,
-                                gradient = listOf(Color(0xFFF97316), Color(0xFF7C2D12)),
-                                glow = Color(0xFFFFC46B),
+                                gradient = PLAYER_GRADIENT,
+                                glow = PLAYER_GLOW,
                                 onClick = onOpenPlayer,
                                 iconSize = iconSize,
                                 titleSp = cardTitleSp,
@@ -420,27 +450,23 @@ fun HomeScreen(
                     Spacer(Modifier.height(14.dp))
                 }
 
-                item {
+                item(key = "home_converter_banner", contentType = "converter_banner") {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(converterHeight)
-                            .clip(RoundedCornerShape(22.dp))
-                            .background(
-                                Brush.horizontalGradient(
-                                    listOf(Color(0xFF6D28D9), Color(0xFF9B5CF6))
-                                )
-                            )
-                            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(22.dp))
+                            .clip(SHAPE_22)
+                            .background(CONVERTER_GRADIENT)
+                            .border(1.dp, WHITE_14, SHAPE_22)
                             .clickable(onClick = onOpenConverter)
                             .padding(horizontal = 16.dp)
                     ) {
                         Box(
                             modifier = Modifier
                                 .size(if (wide) 44.dp else 52.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(Color.White.copy(alpha = 0.16f)),
+                                .clip(SHAPE_16)
+                                .background(WHITE_16),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -460,15 +486,15 @@ fun HomeScreen(
                             )
                             Text(
                                 stringResource(R.string.home_converter_sub),
-                                color = Color.White.copy(alpha = 0.88f),
+                                color = WHITE_88,
                                 fontSize = 12.sp
                             )
                         }
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(Color.White.copy(alpha = 0.18f)),
+                                .clip(SHAPE_50)
+                                .background(WHITE_18),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -482,7 +508,7 @@ fun HomeScreen(
                     Spacer(Modifier.height(if (wide) 14.dp else 22.dp))
                 }
 
-                item {
+                item(key = "home_recent_header", contentType = "recent_header") {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Text(
                             stringResource(R.string.home_recent_title),
@@ -494,7 +520,7 @@ fun HomeScreen(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(SHAPE_8)
                                 .clickable(onClick = onShowAllFiles)
                                 .padding(horizontal = 6.dp, vertical = 4.dp)
                         ) {
@@ -517,14 +543,14 @@ fun HomeScreen(
                 }
 
                 if (recents.isEmpty()) {
-                    item {
+                    item(key = "home_recent_empty", contentType = "recent_empty") {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
+                                .clip(SHAPE_16)
                                 .background(pal.cardBg)
-                                .border(1.dp, pal.cardStroke, RoundedCornerShape(16.dp))
+                                .border(1.dp, pal.cardStroke, SHAPE_16)
                                 .padding(vertical = 22.dp, horizontal = 16.dp)
                         ) {
                             Icon(
@@ -548,33 +574,30 @@ fun HomeScreen(
                         }
                     }
                 } else {
-                    items(recents, key = { it.uriString }) { item ->
+                    items(
+                        items = recents,
+                        key = { it.uriString },
+                        contentType = { "recent_row" }
+                    ) { item ->
                         RecentRow(
+                            pal = pal,
                             item = item,
                             thumbnail = thumbs[item.uriString],
                             durationMs = durations[item.uriString] ?: item.durationMs,
-                            onOpen = { onOpenFile(item) },
-                            onRemove = {
-                                recents = recents.filter { it.uriString != item.uriString }
-                                RecentFiles.remove(context, item.uriString)
-                            }
+                            onOpen = onOpenFile,
+                            onRemove = onRemoveItem
                         )
                         Spacer(Modifier.height(8.dp))
                     }
-                    item(key = "clear_all_recents") {
+                    item(key = "clear_all_recents", contentType = "clear_all") {
                         Spacer(Modifier.height(4.dp))
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(SHAPE_12)
                                 .background(pal.cardBg)
-                                .border(1.dp, pal.cardStroke, RoundedCornerShape(12.dp))
-                                .clickable {
-                                    recents = emptyList()
-                                    thumbs = emptyMap()
-                                    durations = emptyMap()
-                                    RecentFiles.clear(context)
-                                }
+                                .border(1.dp, pal.cardStroke, SHAPE_12)
+                                .clickable(onClick = onClearAll)
                                 .padding(vertical = 12.dp),
                             contentAlignment = Alignment.Center
                         ) {
@@ -582,13 +605,13 @@ fun HomeScreen(
                                 Icon(
                                     Icons.Filled.Delete,
                                     contentDescription = null,
-                                    tint = Color(0xFFE24B4A),
+                                    tint = DANGER_RED,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
                                     text = stringResource(R.string.home_recent_clear_all),
-                                    color = Color(0xFFE24B4A),
+                                    color = DANGER_RED,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
@@ -602,8 +625,7 @@ fun HomeScreen(
 }
 
 @Composable
-private fun HomeBackdrop(modifier: Modifier = Modifier) {
-    val pal = homePalette()
+private fun HomeBackdrop(pal: HomePalette, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier.drawWithCache {
             val w = size.width
@@ -619,7 +641,7 @@ private fun HomeBackdrop(modifier: Modifier = Modifier) {
                 endY = h
             )
             val glowCenter = Offset(w * 0.9f, -h * 0.02f)
-            val glowRadius = w * 1.15f
+            val glowRadius = w * 1.05f
             val glowBrush = if (pal.glow.alpha > 0f) {
                 Brush.radialGradient(
                     colors = listOf(pal.glow, pal.glow.copy(alpha = 0f)),
@@ -654,13 +676,12 @@ private fun HomeBackdrop(modifier: Modifier = Modifier) {
                 return CachedBand(path, brush, Stroke(width = thickness, cap = StrokeCap.Round))
             }
 
+            // Reduced from 4 overlapping strokes (incl. 96dp overdraw) to 2 clean GPU-light bands
             val bands = if (pal.bandAlpha > 0f) {
                 val f = pal.bandAlpha / 0.30f
                 listOf(
-                    makeBand(h * 0.105f, h * 0.035f, 96.dp.toPx(), 0.05f * f, Color(0xFFC084FC)),
-                    makeBand(h * 0.105f, h * 0.035f, 26.dp.toPx(), 0.22f * f, Color(0xFFC084FC)),
-                    makeBand(h * 0.150f, h * 0.028f, 10.dp.toPx(), 0.16f * f, Color(0xFF818CF8)),
-                    makeBand(h * 0.048f, h * 0.020f, 6.dp.toPx(), 0.10f * f, Color(0xFFA78BFA))
+                    makeBand(h * 0.105f, h * 0.035f, 24.dp.toPx(), 0.22f * f, Color(0xFFC084FC)),
+                    makeBand(h * 0.150f, h * 0.028f, 9.dp.toPx(), 0.16f * f, Color(0xFF818CF8))
                 )
             } else emptyList()
 
@@ -677,19 +698,12 @@ private fun HomeBackdrop(modifier: Modifier = Modifier) {
     )
 }
 
-/**
- * Ana ekran kartı: gradyan zemin + arkada yumuşak ışık halkası + ortalanmış ikon/başlık.
- * Dokunma alanı kartın tamamıdır (tek dokunuşla ilgili ekran açılır).
- *
- * [iconSize] / [titleSp] / [subtitleSp] dışarıdan verilir; yatay modda kartlar daha
- * alçak ve simgeler daha küçük olduğu için ekran "dev simgeler" görüntüsünden kurtulur.
- */
 @Composable
 private fun FeatureCard(
     title: String,
     subtitle: String,
     icon: ImageVector,
-    gradient: List<Color>,
+    gradient: Brush,
     glow: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -699,9 +713,9 @@ private fun FeatureCard(
 ) {
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(24.dp))
-            .background(Brush.linearGradient(gradient))
-            .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(24.dp))
+            .clip(SHAPE_24)
+            .background(gradient)
+            .border(1.dp, WHITE_12, SHAPE_24)
             .clickable(onClick = onClick)
     ) {
         Box(
@@ -741,7 +755,7 @@ private fun FeatureCard(
             Spacer(Modifier.height(4.dp))
             Text(
                 subtitle,
-                color = Color.White.copy(alpha = 0.85f),
+                color = WHITE_85,
                 fontSize = subtitleSp.sp,
                 lineHeight = (subtitleSp + 3).sp,
                 textAlign = TextAlign.Center,
@@ -754,33 +768,36 @@ private fun FeatureCard(
 
 @Composable
 private fun RecentRow(
+    pal: HomePalette,
     item: RecentMedia,
     thumbnail: Bitmap?,
     durationMs: Long,
-    onOpen: () -> Unit,
-    onRemove: () -> Unit
+    onOpen: (RecentMedia) -> Unit,
+    onRemove: (RecentMedia) -> Unit
 ) {
-    val pal = homePalette()
     var menuOpen by remember { mutableStateOf(false) }
+    val subtitle = remember(item.lastUsedMs, durationMs) {
+        buildRecentSubtitle(item.lastUsedMs, durationMs)
+    }
+    val imageBitmap = remember(thumbnail) { thumbnail?.asImageBitmap() }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(SHAPE_14)
             .background(pal.cardBg)
-            .border(1.dp, pal.cardStroke, RoundedCornerShape(14.dp))
-            .clickable(onClick = onOpen)
+            .border(1.dp, pal.cardStroke, SHAPE_14)
+            .clickable { onOpen(item) }
             .padding(horizontal = 8.dp, vertical = 8.dp)
     ) {
         Box(
             modifier = Modifier
                 .size(width = 64.dp, height = 48.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Brush.linearGradient(pal.thumbGradient)),
+                .clip(SHAPE_10)
+                .background(pal.thumbBrush),
             contentAlignment = Alignment.Center
         ) {
-            val imageBitmap = remember(thumbnail) { thumbnail?.asImageBitmap() }
             if (imageBitmap != null) {
                 Image(
                     bitmap = imageBitmap,
@@ -809,7 +826,7 @@ private fun RecentRow(
             )
             Spacer(Modifier.height(3.dp))
             Text(
-                buildRecentSubtitle(item.lastUsedMs, durationMs),
+                subtitle,
                 color = pal.accentText,
                 fontSize = 11.sp,
                 maxLines = 1
@@ -829,14 +846,14 @@ private fun RecentRow(
                     text = { Text(stringResource(R.string.home_action_play)) },
                     onClick = {
                         menuOpen = false
-                        onOpen()
+                        onOpen(item)
                     }
                 )
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.home_action_remove)) },
                     onClick = {
                         menuOpen = false
-                        onRemove()
+                        onRemove(item)
                     }
                 )
             }

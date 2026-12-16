@@ -162,7 +162,6 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
@@ -4143,7 +4142,7 @@ private fun TrimPlayer(
                     break
                 }
             }
-            delay(200)
+            delay(250L)
         }
     }
 
@@ -4833,11 +4832,8 @@ private fun decoderRank(
     mimeType: String
 ): Int {
     val name = info.name.lowercase(Locale.US)
-    val hw = info.hardwareAccelerated && !info.softwareOnly
-    val soft = info.softwareOnly ||
-        name.startsWith("omx.google.") ||
-        name.contains(".sw.") ||
-        name.startsWith("c2.android.")
+    val soft = info.softwareOnly || PlayerPerf.isSoftwareDecoderName(name)
+    val hw = info.hardwareAccelerated && !soft
     return when {
         hw && mimeType == androidx.media3.common.MimeTypes.VIDEO_AV1 && name.contains("av1") -> 0
         hw -> 1
@@ -5096,21 +5092,7 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
     //    içindeki her sarma ağa hiç gitmeden tampondan/diskten gelir.
     //  • targetBufferBytes 64 -> 96 MB: yüksek bitrate AV1'de bile derin tampon korunur.
     //  • backBuffer 15 -> 10 sn: geri sarmalar için yeterli, bellek tasarrufu.
-    val loadControl = if (isMultiView) {
-        DefaultLoadControl.Builder()
-            .setBufferDurationsMs(1_500, 12_000, 20, 250)
-            .setTargetBufferBytes(16 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(6_000, true)
-            .build()
-    } else {
-        DefaultLoadControl.Builder()
-            .setBufferDurationsMs(5_000, 45_000, 150, 250)
-            .setTargetBufferBytes(128 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(10_000, true)
-            .build()
-    }
+    val loadControl = PlayerPerf.buildLoadControl(isMultiView)
 
     // Donanım (VPU) dekoderlerini her zaman yazılım (CPU) dekoderlerinin önüne al:
     // c2.android.* / OMX.google.* yazılım dekoderleri CPU'yu yakar ve cihazı ısıtır.
@@ -5160,6 +5142,7 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
             }
         }
     }
+        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
         .setMediaCodecSelector(hwFirstSelector)
         // Donanım dekoderi gerçekten çalışmazsa yazılım dekoderine düşmeyi korur.
         .setEnableDecoderFallback(true)
@@ -5393,7 +5376,7 @@ internal fun VideoSurface(
                             tv.alpha = if (textureReady) 1f else 0f
                             tv.tag = player
                             player.setVideoTextureView(tv)
-                            applyVideoFiltersToTextureView(tv, filters)
+                            if (!filters.isDefault) applyVideoFiltersToTextureView(tv, filters)
                         }
                     },
                     update = { tv ->
@@ -5912,7 +5895,7 @@ private fun FullscreenPlayerDialog(
             val sig = if (c == null) "" else "${c.orientation}:${c.screenWidthDp}x${c.screenHeightDp}"
             if (last.isNotEmpty() && sig != last) configTick++
             last = sig
-            delay(250)
+            delay(500L)
         }
     }
     val layoutKey = "${cfg.orientation}:${cfg.screenWidthDp}x${cfg.screenHeightDp}:$configTick"
@@ -7539,14 +7522,21 @@ fun StreamPlayerScreen(
         }
     }
 
+    val castManager = remember(context) { UnifiedCastManager.getInstance(context.applicationContext) }
+    val castPlayback by castManager.playbackState.collectAsState()
+    val isCastingSilent = (castPlayback.connectionState == CastConnectionState.CONNECTED ||
+        castPlayback.connectionState == CastConnectionState.CONNECTING) && !castPlayback.playAudioOnPhone
+
     val anyPlaying = holders.values.any { it.isPlaying }
     val allMuted = holders.values.isNotEmpty() && holders.values.all { it.muted }
 
-    LaunchedEffect(controlsVisible, slots.size) {
-        if (!controlsVisible) return@LaunchedEffect
+    LaunchedEffect(controlsVisible, anyPlaying, isCastingSilent, slots.size) {
+        if (!controlsVisible || isCastingSilent) return@LaunchedEffect
+        holders.values.forEach { it.syncPositionFromPlayer() }
+        if (!anyPlaying) return@LaunchedEffect
         while (true) {
+            delay(350L)
             holders.values.forEach { it.syncPositionFromPlayer() }
-            delay(200L)
         }
     }
 
@@ -7959,6 +7949,8 @@ private fun SingleOrFocusedPlayerContent(
                 holder.player.pause()
                 holder.player.playWhenReady = false
                 holder.player.volume = 0f
+                holder.cueText = ""
+                holder.buffering = false
                 if (holder.player.playbackState != Player.STATE_IDLE) {
                     holder.player.stop()
                 }
@@ -7989,7 +7981,11 @@ private fun SingleOrFocusedPlayerContent(
 
     // Yerel videolarda sarma sırasında gereksiz yüklenme halkası göstermemek için:
     // Bulut/ağ akışlarında 350ms, yerel dosyalarda yalnızca 1000ms'yi aşarsa gösterilir.
-    LaunchedEffect(holder.buffering, holder.isCloudStream, holder.isScrubbing) {
+    LaunchedEffect(holder.buffering, holder.isCloudStream, holder.isScrubbing, isCastingActive, castPlayback.playAudioOnPhone) {
+        if (isCastingActive && !castPlayback.playAudioOnPhone) {
+            showRing = false
+            return@LaunchedEffect
+        }
         if (holder.buffering && !holder.isScrubbing && !holder.player.isPlaying) {
             delay(if (holder.isCloudStream) 350L else 1000L)
             if (holder.buffering && !holder.isScrubbing && !holder.player.isPlaying) {
@@ -8563,7 +8559,8 @@ private fun SingleOrFocusedPlayerContent(
             }
 
             if (holder.showStatsForNerds) {
-                LaunchedEffect(holder, holder.showStatsForNerds) {
+                LaunchedEffect(holder, holder.showStatsForNerds, isCastingActive, castPlayback.playAudioOnPhone) {
+                    if (isCastingActive && !castPlayback.playAudioOnPhone) return@LaunchedEffect
                     while (holder.showStatsForNerds) {
                         holder.estimatedBandwidthMbps = NetworkThroughputMeter.currentMbps()
                         holder.renderedVideoFrames = holder.player.videoDecoderCounters?.renderedOutputBufferCount ?: holder.renderedVideoFrames
@@ -9080,16 +9077,26 @@ private fun SingleOrFocusedPlayerContent(
             onRefresh = { castManager.discoverDevices() },
             onDeviceSelected = { device ->
                 castPickerOpen = false
-                val selectedQ = if (holder.isYouTube) {
+                val rawSelectedQ = if (holder.isYouTube) {
                     holder.youtubeQualities.firstOrNull { it.label == holder.selectedQualityLabel }
                         ?: holder.youtubeQualities.firstOrNull()
                 } else null
+                val selectedQ = if (rawSelectedQ != null && rawSelectedQ.codec != "H.264" && !rawSelectedQ.isHls) {
+                    holder.youtubeQualities.firstOrNull {
+                        it.codec == "H.264" && it.height == rawSelectedQ.height && (!it.isMuxed && it.m4aAudioUrl != null || it.isMuxed)
+                    } ?: holder.youtubeQualities.firstOrNull {
+                        it.codec == "H.264" && (!it.isMuxed && it.m4aAudioUrl != null || it.isMuxed)
+                    } ?: rawSelectedQ
+                } else rawSelectedQ
                 val audioUrl = selectedQ?.resolveCastStream()?.second
+                val availableHlsManifestUrl = selectedQ?.hlsManifestUrl
+                    ?: rawSelectedQ?.hlsManifestUrl
+                    ?: holder.youtubeQualities.firstNotNullOfOrNull { it.hlsManifestUrl }
                 val useYtHlsManifest = selectedQ != null &&
                     !selectedQ.isMuxed &&
-                    selectedQ.hlsManifestUrl != null &&
+                    availableHlsManifestUrl != null &&
                     audioUrl == null
-                val effectiveYtUrl = if (useYtHlsManifest) selectedQ?.hlsManifestUrl else selectedQ?.videoUrl
+                val effectiveYtUrl = if (useYtHlsManifest) availableHlsManifestUrl else selectedQ?.videoUrl
                 val targetUri = effectiveYtUrl?.let { Uri.parse(it) } ?: holder.loadedUri
                 if (targetUri != null) {
                     val sync = PlayerSyncRegistry.get(holder.player, context)
@@ -9098,10 +9105,23 @@ private fun SingleOrFocusedPlayerContent(
                     val reqHeaders = if (holder.isYouTube) {
                         mapOf(
                             "User-Agent" to YouTubeResolver.userAgentForStreamUrl(targetUrlStr),
-                            "Referer" to "https://www.youtube.com/"
+                            "Referer" to "https://www.youtube.com/",
+                            "Origin" to "https://www.youtube.com"
                         )
                     } else emptyMap()
-                    val fallbackMuxedUrl = holder.youtubeQualities.firstOrNull { it.isMuxed }?.videoUrl
+                    val bestMuxedUrl = if (holder.isYouTube) {
+                        holder.youtubeQualities
+                            .filter { it.isMuxed && it.videoUrl.isNotBlank() }
+                            .sortedWith(
+                                compareByDescending<YouTubeQuality> { it.codec == "H.264" }
+                                    .thenByDescending { it.height }
+                                    .thenByDescending { it.bitrateBps }
+                            )
+                            .firstOrNull()?.videoUrl
+                            ?: selectedQ?.fallbackMuxedUrl
+                            ?: rawSelectedQ?.fallbackMuxedUrl
+                    } else null
+                    val fallbackMuxedUrl = bestMuxedUrl ?: if (!useYtHlsManifest) availableHlsManifestUrl else null
                     val initialAudioTracks = buildList<CastTrackInfo> {
                         var idx = 0
                         holder.tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.forEach { group ->

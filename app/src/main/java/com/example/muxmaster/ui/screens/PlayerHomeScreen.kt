@@ -2,6 +2,8 @@ package com.example.muxmaster.ui.screens
 
 import android.net.Uri
 import android.os.Environment
+import android.os.SystemClock
+import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,11 +29,13 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -39,8 +43,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -61,12 +67,49 @@ import com.example.muxmaster.ui.theme.TextSec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 internal val PLAYABLE_EXT = setOf(
     "mkv", "mp4", "m4v", "webm", "avi", "mov", "ts", "m2ts", "mts", "3gp", "flv", "wmv", "mpg", "mpeg",
     "ogv", "mp3", "m4a", "aac", "flac", "opus", "ogg", "wav", "mka", "ac3", "eac3"
 )
 internal val AUDIO_EXT = setOf("mp3", "m4a", "aac", "flac", "opus", "ogg", "wav", "mka", "ac3", "eac3")
+
+@Immutable
+private data class BrowserEntry(
+    val file: File,
+    val name: String,
+    val absolutePath: String,
+    val isDirectory: Boolean,
+    val isAudio: Boolean,
+    val sizeLabelText: String
+)
+
+private data class CachedDir(
+    val entries: List<BrowserEntry>,
+    val scannedAtMs: Long
+)
+
+private object BrowserDirCache {
+    private const val TTL_MS = 30_000L
+    private val cache = LruCache<String, CachedDir>(16)
+
+    fun getIfFresh(path: String): List<BrowserEntry>? {
+        val hit = synchronized(cache) { cache.get(path) } ?: return null
+        if (SystemClock.elapsedRealtime() - hit.scannedAtMs > TTL_MS) return null
+        return hit.entries
+    }
+
+    fun put(path: String, entries: List<BrowserEntry>) {
+        synchronized(cache) {
+            cache.put(path, CachedDir(entries, SystemClock.elapsedRealtime()))
+        }
+    }
+
+    fun invalidate(path: String) {
+        synchronized(cache) { cache.remove(path) }
+    }
+}
 
 /**
  * Oynatıcı giriş ekranı:
@@ -120,8 +163,11 @@ fun PlayerHomeScreen(
                 modifier = Modifier.padding(24.dp).widthIn(max = 420.dp)
             ) {
                 val clipboard = LocalClipboardManager.current
-                val openUrl = {
-                    if (url.isNotBlank()) onOpenUrl(url.trim())
+                val openUrl = remember(onOpenUrl) {
+                    {
+                        val trimmed = url.trim()
+                        if (trimmed.isNotEmpty()) onOpenUrl(trimmed)
+                    }
                 }
                 OutlinedTextField(
                     value = url,
@@ -162,21 +208,54 @@ fun PlayerHomeScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LocalFileBrowser(onClose: () -> Unit, onPlayFile: (File) -> Unit) {
-    val root = remember { Environment.getExternalStorageDirectory() }
-    var path by rememberSaveable { mutableStateOf(root.absolutePath) }
-    var entries by remember { mutableStateOf<List<File>>(emptyList()) }
-    val dir = File(path)
+    val rootPath = remember { Environment.getExternalStorageDirectory().absolutePath }
+    var path by rememberSaveable { mutableStateOf(rootPath) }
+    var refreshTick by remember { mutableIntStateOf(0) }
+    var entries by remember { mutableStateOf<List<BrowserEntry>>(BrowserDirCache.getIfFresh(path) ?: emptyList()) }
+    val dir = remember(path) { File(path) }
 
-    LaunchedEffect(path) {
+    LaunchedEffect(path, refreshTick) {
+        val cached = if (refreshTick == 0) BrowserDirCache.getIfFresh(path) else null
+        if (cached != null) {
+            entries = cached
+            return@LaunchedEffect
+        }
         entries = withContext(Dispatchers.IO) {
-            (File(path).listFiles() ?: emptyArray())
-                .filter { !it.name.startsWith(".") && (it.isDirectory || it.extension.lowercase() in PLAYABLE_EXT) }
-                .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+            val raw = File(path).listFiles() ?: emptyArray()
+            val list = raw
+                .asSequence()
+                .filter { !it.name.startsWith(".") }
+                .mapNotNull { f ->
+                    val isDir = f.isDirectory
+                    val ext = if (isDir) "" else f.extension.lowercase()
+                    if (!isDir && ext !in PLAYABLE_EXT) return@mapNotNull null
+                    BrowserEntry(
+                        file = f,
+                        name = f.name,
+                        absolutePath = f.absolutePath,
+                        isDirectory = isDir,
+                        isAudio = !isDir && ext in AUDIO_EXT,
+                        sizeLabelText = if (isDir) "" else sizeLabel(f.length())
+                    )
+                }
+                .sortedWith(compareBy<BrowserEntry>({ !it.isDirectory }, { it.name.lowercase() }))
+                .toList()
+            BrowserDirCache.put(path, list)
+            list
         }
     }
-    val goUp: () -> Unit = {
-        if (dir.absolutePath == root.absolutePath || dir.parentFile == null) onClose()
-        else path = dir.parentFile!!.absolutePath
+
+    val goUp = remember(path, rootPath, onClose) {
+        {
+            val parent = dir.parentFile
+            if (dir.absolutePath == rootPath || parent == null) onClose()
+            else path = parent.absolutePath
+        }
+    }
+    val onEntryClick = remember(onPlayFile) {
+        { entry: BrowserEntry ->
+            if (entry.isDirectory) path = entry.absolutePath else onPlayFile(entry.file)
+        }
     }
     BackHandler(onBack = goUp)
 
@@ -191,10 +270,27 @@ internal fun LocalFileBrowser(onClose: () -> Unit, onPlayFile: (File) -> Unit) {
                 },
                 title = {
                     Column {
-                        Text(if (dir.absolutePath == root.absolutePath) "Dahili depolama" else dir.name,
-                            color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(dir.absolutePath, color = TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+                        Text(
+                            if (path == rootPath) "Dahili depolama" else dir.name,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            path,
+                            color = TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = {
+                        BrowserDirCache.invalidate(path)
+                        refreshTick++
+                    }) {
+                        Icon(Icons.Filled.Refresh, "Yenile", tint = TextSec)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = BgDark)
@@ -207,42 +303,56 @@ internal fun LocalFileBrowser(onClose: () -> Unit, onPlayFile: (File) -> Unit) {
             }
         } else {
             LazyColumn(Modifier.fillMaxSize().padding(pad)) {
-                items(entries, key = { it.absolutePath }) { f ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { if (f.isDirectory) path = f.absolutePath else onPlayFile(f) }
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
-                    ) {
-                        val ext = f.extension.lowercase()
-                        Icon(
-                            when {
-                                f.isDirectory -> Icons.Filled.Folder
-                                ext in AUDIO_EXT -> Icons.Filled.MusicNote
-                                else -> Icons.Filled.Movie
-                            },
-                            null,
-                            tint = if (f.isDirectory) PurpleLight else TextSec,
-                            modifier = Modifier.size(28.dp)
-                        )
-                        Spacer(Modifier.size(16.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(f.name, color = TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            if (!f.isDirectory) {
-                                Text(sizeLabel(f.length()), color = TextMuted,
-                                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                    }
+                items(
+                    items = entries,
+                    key = { it.absolutePath },
+                    contentType = { if (it.isDirectory) "dir" else "file" }
+                ) { entry ->
+                    BrowserRow(entry = entry, onClick = onEntryClick)
                 }
             }
         }
     }
 }
 
+@Composable
+private fun BrowserRow(
+    entry: BrowserEntry,
+    onClick: (BrowserEntry) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick(entry) }
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+    ) {
+        Icon(
+            imageVector = when {
+                entry.isDirectory -> Icons.Filled.Folder
+                entry.isAudio -> Icons.Filled.MusicNote
+                else -> Icons.Filled.Movie
+            },
+            contentDescription = null,
+            tint = if (entry.isDirectory) PurpleLight else TextSec,
+            modifier = Modifier.size(28.dp)
+        )
+        Spacer(Modifier.size(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(entry.name, color = TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (!entry.isDirectory) {
+                Text(
+                    entry.sizeLabelText,
+                    color = TextMuted,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+    }
+}
+
 private fun sizeLabel(b: Long): String = when {
-    b >= 1L shl 30 -> String.format(java.util.Locale.US, "%.2f GB", b / (1L shl 30).toDouble())
-    b >= 1L shl 20 -> String.format(java.util.Locale.US, "%.1f MB", b / (1L shl 20).toDouble())
+    b >= 1L shl 30 -> String.format(Locale.US, "%.2f GB", b / (1L shl 30).toDouble())
+    b >= 1L shl 20 -> String.format(Locale.US, "%.1f MB", b / (1L shl 20).toDouble())
     else -> "${b / 1024} KB"
 }

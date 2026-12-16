@@ -87,6 +87,11 @@ class GoogleCastBridge(private val context: Context) {
     private var callbacks: PlaybackCallbacks? = null
     @Volatile
     private var ignoreIdleErrorUntilLoad = false
+    @Volatile
+    private var idleErrorDuringLoad = false
+    @Volatile
+    private var loadingContentId: String? = null
+    private val loadGeneration = java.util.concurrent.atomic.AtomicLong(0L)
 
     private val _devices = MutableStateFlow<List<CastDevice>>(emptyList())
     val devices: StateFlow<List<CastDevice>> = _devices.asStateFlow()
@@ -97,12 +102,20 @@ class GoogleCastBridge(private val context: Context) {
             val status = client.mediaStatus
             if (status != null &&
                 status.playerState == MediaStatus.PLAYER_STATE_IDLE &&
-                status.idleReason == MediaStatus.IDLE_REASON_ERROR &&
-                !ignoreIdleErrorUntilLoad
+                status.idleReason == MediaStatus.IDLE_REASON_ERROR
             ) {
+                val statusContentId = client.mediaInfo?.contentId
+                val matchesLoading = loadingContentId != null && statusContentId == loadingContentId
+                if (ignoreIdleErrorUntilLoad && !matchesLoading) {
+                    return
+                }
+                if (ignoreIdleErrorUntilLoad && matchesLoading) {
+                    idleErrorDuringLoad = true
+                    return
+                }
                 Log.w(
                     "GoogleCastBridge",
-                    "Receiver reported IDLE_REASON_ERROR for content=${client.mediaInfo?.contentId} mime=${client.mediaInfo?.contentType}"
+                    "Receiver reported IDLE_REASON_ERROR for content=$statusContentId mime=${client.mediaInfo?.contentType}"
                 )
                 callbacks?.onMediaError("Chromecast medya akışını oynatamadı")
                 return
@@ -271,12 +284,24 @@ class GoogleCastBridge(private val context: Context) {
             startPositionMs = startPositionMs
         )
 
+        val myLoadGen = loadGeneration.incrementAndGet()
+        loadingContentId = streamUrl
+        idleErrorDuringLoad = false
         ignoreIdleErrorUntilLoad = true
         val loadDeferred = CompletableDeferred<Result<Unit>>()
         remoteClient.load(loadRequest).setResultCallback { result ->
-            ignoreIdleErrorUntilLoad = false
+            if (loadGeneration.get() == myLoadGen) {
+                ignoreIdleErrorUntilLoad = false
+            }
             if (result.status.isSuccess) {
-                loadDeferred.complete(Result.success(Unit))
+                if (idleErrorDuringLoad && loadGeneration.get() == myLoadGen) {
+                    Log.w("GoogleCastBridge", "Receiver reported IDLE_REASON_ERROR during load for content=$streamUrl")
+                    loadDeferred.complete(
+                        Result.failure(IllegalStateException("Chromecast medya akışını oynatamadı"))
+                    )
+                } else {
+                    loadDeferred.complete(Result.success(Unit))
+                }
             } else {
                 val msg = result.status.statusMessage?.takeIf { it.isNotBlank() } ?: "Medya yüklenemedi"
                 Log.w("GoogleCastBridge", "Cast load failed (${result.status.statusCode}): $msg")
@@ -288,8 +313,10 @@ class GoogleCastBridge(private val context: Context) {
             }
         }
 
-        val loadResult = withTimeoutOrNull(12_000L) { loadDeferred.await() }
-        ignoreIdleErrorUntilLoad = false
+        val loadResult = withTimeoutOrNull(16_000L) { loadDeferred.await() }
+        if (loadGeneration.get() == myLoadGen) {
+            ignoreIdleErrorUntilLoad = false
+        }
         loadResult ?: Result.failure(IllegalStateException("Google Cast medya yükleme zaman aşımı"))
     }
 
@@ -487,19 +514,29 @@ class GoogleCastBridge(private val context: Context) {
 
     private fun refreshRoutes(router: MediaRouter) {
         val sel = selector ?: return
-        val list = router.routes
-            .filter { !it.isDefault && it.matchesSelector(sel) }
-            .map { route ->
-                CastDevice(
-                    id = route.id,
-                    name = route.name.orEmpty().ifBlank { "Chromecast" },
-                    protocol = CastProtocol.GOOGLE_CAST,
-                    address = route.id,
-                    modelName = route.description,
-                    castRouteId = route.id
-                )
+        val deduped = LinkedHashMap<String, CastDevice>()
+        val matching = router.routes.filter { !it.isDefault && it.matchesSelector(sel) }
+        for (route in matching) {
+            val sdkDev = runCatching {
+                com.google.android.gms.cast.CastDevice.getFromBundle(route.extras)
+            }.getOrNull()
+            val name = route.name.orEmpty().ifBlank { "Chromecast" }
+            val dedupKey = sdkDev?.deviceId?.takeIf { it.isNotBlank() }
+                ?: name.lowercase(java.util.Locale.US)
+            val candidate = CastDevice(
+                id = route.id,
+                name = name,
+                protocol = CastProtocol.GOOGLE_CAST,
+                address = sdkDev?.inetAddress?.hostAddress ?: route.id,
+                modelName = route.description,
+                castRouteId = route.id
+            )
+            val existing = deduped[dedupKey]
+            if (existing == null || route.isSelected) {
+                deduped[dedupKey] = candidate
             }
-        _devices.value = list
+        }
+        _devices.value = deduped.values.toList()
     }
 
     private fun currentRemoteMediaClient(): RemoteMediaClient? {

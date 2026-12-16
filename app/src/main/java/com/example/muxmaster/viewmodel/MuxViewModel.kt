@@ -30,6 +30,7 @@ import com.example.muxmaster.service.MuxForegroundService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -132,6 +133,13 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
             if (old != null) runCatching { InputAccess.release(old) }
             runCatching { workDir().deleteRecursively() }
         }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        val old = videoFile?.cachePath
+        if (old != null) runCatching { InputAccess.release(old) }
+        runCatching { workDir().deleteRecursively() }
     }
 
     // ── Klasör kuyruğu (Kırp ekranındaki "Klasör Seç" ile aynı mantık) ──────────
@@ -609,7 +617,7 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                         }
                         val ext = extensionFromName(track.fileDisplayName).ifBlank { "bin" }
                         val cp = withContext(Dispatchers.IO) {
-                            copyUriToCache(uri, "inplace_src_${track.id}_${System.currentTimeMillis()}.$ext")
+                            InputAccess.acquire(app, uri, wd, "inplace_src_${track.id}_${System.currentTimeMillis()}.$ext", needChildRead = false)
                         }
                         if (cp == null) {
                             exportMessage = app.getString(R.string.err_audio_read_failed, track.fileDisplayName)
@@ -897,6 +905,8 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
             val inputBytes = runCatching { File(video.cachePath).length() }.getOrDefault(0L)
             var copyMs = 0L
             var copyGain: PerfLab.CopyGain? = null
+            val runTempFiles = java.util.Collections.synchronizedList(mutableListOf<File>())
+            var tempOutputRef: File? = null
             try {
                 isMuxing = true; resultMessage = null; isSuccess = false
                 setProgress(0)
@@ -907,7 +917,6 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
 
                 val wd = workDir()
-                val runTempFiles = java.util.Collections.synchronizedList(mutableListOf<File>())
                 val enabledAudio = audioTracks.filter { it.isEnabled }
                 val enabledSubs  = subtitleTracks.filter { it.isEnabled }
 
@@ -993,6 +1002,7 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                 } else {
                     File(wd, "temp_output_${System.currentTimeMillis()}.mkv").also { it.delete() }
                 }
+                tempOutputRef = tempOutput
                 runTempFiles.add(tempOutput)
 
                 val args = buildMkvmergeArgs(video, preparedAudio, audioPlans, preparedSubs, subPlans, tempOutput.absolutePath)
@@ -1002,7 +1012,7 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                 val progressCb: (Int) -> Unit = { p ->
                     val mapped = (15 + (p * 70 / 100)).coerceIn(15, 85)
                     val now = SystemClock.elapsedRealtime()
-                    if (mapped != lastMuxPct && (now - lastMuxReportMs >= 120L || mapped >= 85)) {
+                    if (mapped != lastMuxPct && (now - lastMuxReportMs >= 500L || mapped >= 85)) {
                         lastMuxPct = mapped
                         lastMuxReportMs = now
                         viewModelScope.launch { setProgress(mapped) }
@@ -1020,7 +1030,7 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                     execResult = NativeTools.run(
                         app,
                         NativeTools.mkvmergePath(app),
-                        args.filterNot { it == "--disable-track-statistics-tags" },
+                        args.filterNot { it == "--disable-track-statistics-tags" || it == "--flush-on-close" },
                         progressCb
                     )
                 }
@@ -1064,7 +1074,6 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
                     } catch (_: Exception) { false }
                 }
 
-                withContext(Dispatchers.IO) { runTempFiles.forEach { runCatching { InputAccess.release(it.path) } } }
                 setProgress(100)
 
                 if (copyOk) {
@@ -1079,15 +1088,20 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
             } catch (c: CancellationException) {
                 resultMessage = app.getString(R.string.result_mux_cancelled)
                 isSuccess = false
-                withContext(Dispatchers.IO) {
+                throw c
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runTempFiles.forEach { f ->
+                        runCatching { InputAccess.release(f.path) }
+                        if (f.name.startsWith(".muxtmp_")) runCatching { f.delete() }
+                    }
+                    tempOutputRef?.let { if (it.exists()) runCatching { it.delete() } }
                     runCatching {
                         workDir().listFiles()
                             ?.filter { !it.name.startsWith("input_video") && !it.name.startsWith("converted_track_") }
                             ?.forEach { it.delete() }
                     }
                 }
-                throw c
-            } finally {
                 isMuxing = false
                 MuxCancelBus.onCancelRequested = null
                 MuxForegroundService.stop(app, resultMessage, isSuccess)
@@ -1142,7 +1156,7 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
         // HIZ NOTU: "--disable-track-statistics-tags" mux sonunda yapılan ek istatistik
         // yazımını atlar (çıktı aynı şekilde oynar). Kalan iş tamamen stream copy'dir,
         // yeniden kodlama yoktur; hız disk okuma/yazma hızıyla sınırlıdır.
-        val args = mutableListOf("--gui-mode", "--disable-track-statistics-tags", "-o", outputPath)
+        val args = mutableListOf("--gui-mode", "--disable-track-statistics-tags", "--flush-on-close", "-o", outputPath)
 
         val sourceAudioIds = mutableListOf<Int>()
         val sourceSubIds = mutableListOf<Int>()
@@ -1262,11 +1276,16 @@ class MuxViewModel(private val app: Application) : AndroidViewModel(app) {
             val out = File(wd, "gain_${System.nanoTime()}_${(1000..9999).random()}.$ext")
             val gainStr = "%.1f".format(Locale.US, gainDb)
             val filter = "volume=${gainStr}dB,acompressor=threshold=-6dB:ratio=4:attack=5:release=80:makeup=1,alimiter=limit=0.999:attack=1:release=50:level=0"
-            val args = mutableListOf("-y", "-i", inputPath, "-map", mapSelector, "-vn", "-filter:a", filter, "-c:a", encoder)
+            val args = mutableListOf("-y", "-i", inputPath, "-map", mapSelector, "-vn", "-filter:a", filter, "-c:a", encoder, "-threads", "2")
             if (bitrate.isNotBlank()) args += listOf("-b:a", bitrate)
             args += out.absolutePath
             val s = FFmpegKit.executeWithArguments(args.toTypedArray())
-            if (ReturnCode.isSuccess(s.returnCode) && out.exists() && out.length() > 0L) out else null
+            if (ReturnCode.isSuccess(s.returnCode) && out.exists() && out.length() > 0L) {
+                out
+            } else {
+                runCatching { out.delete() }
+                null
+            }
         } catch (_: Exception) { null }
     }
 

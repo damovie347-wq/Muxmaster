@@ -19,7 +19,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -147,6 +149,7 @@ fun CastDevicePickerDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = 520.dp)
                     .padding(18.dp)
             ) {
                 Row(
@@ -312,7 +315,8 @@ fun CastDevicePickerDialog(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 300.dp),
+                            .weight(1f, fill = false)
+                            .heightIn(min = 64.dp, max = 260.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(devices, key = { it.id }) { device ->

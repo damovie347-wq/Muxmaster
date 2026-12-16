@@ -9,6 +9,11 @@ import java.util.Locale
 /**
  * Videonun ve ses dosyalarının içindeki GERÇEK track'leri ffprobe ile okur.
  * Hiçbir veri uydurulmaz; ffprobe çalışmazsa veya dosya bozuksa boş liste döner.
+ *
+ * HIZ & TERMAL OPTİMİZASYON:
+ *  - `-threads 1`: Prob ve paket taramaları için gereksiz çoklu-çekirdek çözücü havuzu açılmaz.
+ *  - `-analyzeduration` / `-probesize` sınırları: Varsayılan 5 MB / 5 sn yerine 1.5 MB / 1.5 sn
+ *    (paket probunda 512 KB / 0.5 sn) ile büyük 4K/SAF/ağ dosyalarında okuma miktarı düşürülür.
  */
 object TrackProber {
 
@@ -48,6 +53,9 @@ object TrackProber {
     suspend fun probe(videoPath: String): ProbeResult = withContext(Dispatchers.IO) {
         val args = arrayOf(
             "-v", "quiet",
+            "-threads", "1",
+            "-analyzeduration", "1500000",
+            "-probesize", "1572864",
             "-print_format", "json",
             "-show_streams",
             "-show_format",
@@ -105,8 +113,6 @@ object TrackProber {
                         hasVideo = true
                         pixFmt = stream.optString("pix_fmt", "")
                         // KARE HASSASİYETİ: gerçek kare hızı ve kare sayısı.
-                        // avg_frame_rate -> ortalama (VFR videolarda da gerçekçi),
-                        // r_frame_rate   -> konteynerin nominal hızı (yedek).
                         val rate = parseFrameRate(stream.optString("avg_frame_rate", ""))
                             .takeIf { it > 0f }
                             ?: parseFrameRate(stream.optString("r_frame_rate", ""))
@@ -192,6 +198,9 @@ object TrackProber {
         try {
             val args = arrayOf(
                 "-v", "error",
+                "-threads", "1",
+                "-analyzeduration", "500000",
+                "-probesize", "524288",
                 "-select_streams", "a:0",
                 "-show_entries", "packet=pts_time,duration_time",
                 "-of", "csv=p=0",
@@ -238,6 +247,9 @@ object TrackProber {
 
         val args = arrayOf(
             "-v", "error",
+            "-threads", "1",
+            "-analyzeduration", "500000",
+            "-probesize", "524288",
             "-select_streams", videoStreamIndex.toString(),
             "-read_intervals", String.format(Locale.US, "%.3f%%+%.3f", searchStart, windowLen),
             "-show_entries", "packet=pts_time,flags",

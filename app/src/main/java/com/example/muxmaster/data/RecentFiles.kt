@@ -7,8 +7,15 @@ import android.net.Uri
 import android.os.Build
 import android.util.LruCache
 import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Collections
 import java.util.concurrent.TimeUnit
 
 /**
@@ -40,38 +47,55 @@ data class RecentMedia(
 /**
  * "Son Dosyalar" listesini SharedPreferences içinde JSON olarak tutar ve bellekte önbellekler.
  * En fazla [MAX_ITEMS] kayıt saklanır, en son kullanılan en üstte olur.
+ *
+ * Disk yazımları [Dispatchers.IO] üzerinde debounced/birleştirilmiş olarak yapılır;
+ * Compose ana iş parçacığı asla disk I/O veya JSON serileştirme ile bloklanmaz.
  */
 object RecentFiles {
     private const val PREFS_NAME = "muxmaster_recent_files"
     private const val KEY_ITEMS = "items"
     private const val MAX_ITEMS = 12
+    private const val WRITE_DEBOUNCE_MS = 450L
+    private const val DUPLICATE_ADD_WINDOW_MS = 2_000L
 
     private val lock = Any()
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     @Volatile
     private var cached: List<RecentMedia>? = null
+    private var pendingFlushJob: Job? = null
+    private var dirtyVersion = 0L
+    private var flushedVersion = 0L
+    private var appContextRef: Context? = null
 
     fun load(context: Context): List<RecentMedia> {
         cached?.let { return it }
         synchronized(lock) {
             cached?.let { return it }
-            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val raw = prefs.getString(KEY_ITEMS, null)
             val parsed = if (raw.isNullOrBlank()) {
                 emptyList()
             } else {
                 runCatching {
                     val array = JSONArray(raw)
-                    (0 until array.length()).mapNotNull { i ->
-                        val obj = array.optJSONObject(i) ?: return@mapNotNull null
-                        val uri = obj.optString("uri", "")
-                        val name = obj.optString("name", "")
-                        if (uri.isBlank() || name.isBlank()) return@mapNotNull null
-                        RecentMedia(
-                            uriString = uri,
-                            name = name,
-                            durationMs = obj.optLong("durationMs", 0L),
-                            lastUsedMs = obj.optLong("lastUsedMs", 0L)
-                        )
+                    buildList(array.length()) {
+                        for (i in 0 until array.length()) {
+                            val obj = array.optJSONObject(i) ?: continue
+                            val uri = obj.optString("uri", "")
+                            val name = obj.optString("name", "")
+                            if (uri.isBlank() || name.isBlank()) continue
+                            add(
+                                RecentMedia(
+                                    uriString = uri,
+                                    name = name,
+                                    durationMs = obj.optLong("durationMs", 0L),
+                                    lastUsedMs = obj.optLong("lastUsedMs", 0L)
+                                )
+                            )
+                        }
                     }
                 }.getOrDefault(emptyList())
             }
@@ -80,10 +104,29 @@ object RecentFiles {
         }
     }
 
-    private fun saveLocked(context: Context, items: List<RecentMedia>) {
-        cached = items
+    private fun scheduleFlushLocked(context: Context, delayMs: Long = WRITE_DEBOUNCE_MS) {
+        appContextRef = context.applicationContext
+        dirtyVersion++
+        pendingFlushJob?.cancel()
+        pendingFlushJob = ioScope.launch {
+            delay(delayMs)
+            flushNow()
+        }
+    }
+
+    private fun flushNow() {
+        val itemsToSave: List<RecentMedia>
+        val versionToSave: Long
+        val ctx: Context
+        synchronized(lock) {
+            if (flushedVersion >= dirtyVersion) return
+            itemsToSave = cached ?: return
+            versionToSave = dirtyVersion
+            ctx = appContextRef ?: return
+        }
+
         val array = JSONArray()
-        items.forEach { item ->
+        for (item in itemsToSave) {
             array.put(
                 JSONObject().apply {
                     put("uri", item.uriString)
@@ -93,55 +136,132 @@ object RecentFiles {
                 }
             )
         }
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        // commit() on Dispatchers.IO avoids QueuedWork main-thread fsync stalls during Activity.onStop()
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_ITEMS, array.toString())
-            .apply()
+            .commit()
+
+        synchronized(lock) {
+            if (versionToSave > flushedVersion) {
+                flushedVersion = versionToSave
+            }
+        }
     }
 
     /** Dosyayı listenin en başına ekler (zaten varsa yukarı taşır). */
     fun add(context: Context, uri: Uri, name: String?, durationMs: Long = 0L) {
         if (name.isNullOrBlank()) return
+        val appCtx = context.applicationContext
         val uriString = uri.toString()
+        MediaThumbs.clearFailed(uriString)
+
+        val currentSnapshot = cached
+        if (currentSnapshot == null) {
+            ioScope.launch {
+                val loaded = load(appCtx)
+                applyAdd(appCtx, loaded, uriString, name, durationMs)
+            }
+            return
+        }
+        applyAdd(appCtx, currentSnapshot, uriString, name, durationMs)
+    }
+
+    private fun applyAdd(
+        appCtx: Context,
+        initialList: List<RecentMedia>,
+        uriString: String,
+        name: String,
+        durationMs: Long
+    ) {
         synchronized(lock) {
-            val current = load(context)
+            val current = cached ?: initialList
+            val now = System.currentTimeMillis()
+            val top = current.firstOrNull()
+            if (top != null &&
+                top.uriString == uriString &&
+                top.name == name &&
+                (durationMs <= 0L || top.durationMs == durationMs) &&
+                (now - top.lastUsedMs) < DUPLICATE_ADD_WINDOW_MS
+            ) {
+                return
+            }
             val existing = current.firstOrNull { it.uriString == uriString }
             val entry = RecentMedia(
                 uriString = uriString,
                 name = name,
                 durationMs = if (durationMs > 0L) durationMs else (existing?.durationMs ?: 0L),
-                lastUsedMs = System.currentTimeMillis()
+                lastUsedMs = now
             )
             val updated = (listOf(entry) + current.filter { it.uriString != uriString }).take(MAX_ITEMS)
-            saveLocked(context, updated)
+            cached = updated
+            scheduleFlushLocked(appCtx)
         }
     }
 
     /** Hesaplanan süreyi kalıcı olarak kaydeder, böylece sonraki açılışlarda yeniden okunmaz. */
     fun updateDuration(context: Context, uriString: String, durationMs: Long) {
         if (durationMs <= 0L) return
+        val appCtx = context.applicationContext
+        if (cached == null) {
+            ioScope.launch {
+                load(appCtx)
+                applyUpdateDuration(appCtx, uriString, durationMs)
+            }
+            return
+        }
+        applyUpdateDuration(appCtx, uriString, durationMs)
+    }
+
+    private fun applyUpdateDuration(appCtx: Context, uriString: String, durationMs: Long) {
         synchronized(lock) {
-            val current = load(context)
+            val current = cached ?: return
             var changed = false
             val updated = current.map { item ->
                 if (item.uriString == uriString && item.durationMs <= 0L) {
                     changed = true
                     item.copy(durationMs = durationMs)
-                } else item
+                } else {
+                    item
+                }
             }
-            if (changed) saveLocked(context, updated)
+            if (changed) {
+                cached = updated
+                scheduleFlushLocked(appCtx)
+            }
         }
     }
 
     fun remove(context: Context, uriString: String) {
+        val appCtx = context.applicationContext
+        if (cached == null) {
+            ioScope.launch {
+                load(appCtx)
+                applyRemove(appCtx, uriString)
+            }
+            return
+        }
+        applyRemove(appCtx, uriString)
+    }
+
+    private fun applyRemove(appCtx: Context, uriString: String) {
         synchronized(lock) {
-            saveLocked(context, load(context).filter { it.uriString != uriString })
+            val current = cached ?: return
+            val updated = current.filter { it.uriString != uriString }
+            if (updated.size != current.size) {
+                cached = updated
+                scheduleFlushLocked(appCtx, delayMs = 250L)
+            }
         }
     }
 
     fun clear(context: Context) {
+        val appCtx = context.applicationContext
         synchronized(lock) {
-            saveLocked(context, emptyList())
+            val current = cached
+            if (current != null && current.isEmpty()) return
+            cached = emptyList()
+            scheduleFlushLocked(appCtx, delayMs = 200L)
         }
     }
 }
@@ -155,8 +275,32 @@ object MediaThumbs {
     data class MediaMeta(val durationMs: Long, val thumbnail: Bitmap?)
 
     private val thumbCache = LruCache<String, Bitmap>(24)
+    private val failedMetaKeys: MutableSet<String> =
+        Collections.synchronizedSet(object : LinkedHashSet<String>() {
+            override fun add(element: String): Boolean {
+                if (size >= 64) {
+                    val it = iterator()
+                    if (it.hasNext()) {
+                        it.next()
+                        it.remove()
+                    }
+                }
+                return super.add(element)
+            }
+        })
 
-    fun cachedThumbnail(uriString: String): Bitmap? = thumbCache.get(uriString)
+    fun clearFailed(uriString: String) {
+        failedMetaKeys.remove(uriString)
+    }
+
+    fun cachedThumbnail(uriString: String): Bitmap? {
+        val bmp = thumbCache.get(uriString) ?: return null
+        if (bmp.isRecycled) {
+            thumbCache.remove(uriString)
+            return null
+        }
+        return bmp
+    }
 
     private fun retrieverFor(context: Context, uri: Uri): MediaMetadataRetriever? {
         val retriever = MediaMetadataRetriever()
@@ -183,13 +327,19 @@ object MediaThumbs {
         maxHeight: Int = 120
     ): MediaMeta {
         val key = uri.toString()
-        val cachedThumb = if (needThumb) thumbCache.get(key) else null
+        val cachedThumb = if (needThumb) cachedThumbnail(key) else null
         val needDur = knownDurationMs <= 0L
         val needFetchThumb = needThumb && cachedThumb == null
         if (!needDur && !needFetchThumb) {
             return MediaMeta(knownDurationMs, cachedThumb)
         }
-        val retriever = retrieverFor(context, uri) ?: return MediaMeta(knownDurationMs, cachedThumb)
+        if (failedMetaKeys.contains(key)) {
+            return MediaMeta(knownDurationMs, cachedThumb)
+        }
+        val retriever = retrieverFor(context, uri) ?: run {
+            failedMetaKeys.add(key)
+            return MediaMeta(knownDurationMs, cachedThumb)
+        }
         return try {
             val dur = if (needDur) {
                 runCatching {
@@ -204,6 +354,9 @@ object MediaThumbs {
                 }
             } else cachedThumb
 
+            if (dur <= 0L && (!needFetchThumb || thumb == null)) {
+                failedMetaKeys.add(key)
+            }
             MediaMeta(dur, thumb)
         } finally {
             runCatching { retriever.release() }
@@ -225,7 +378,7 @@ object MediaThumbs {
     /** Videodan küçük bir kare alır; ses dosyalarında null döner. */
     fun thumbnail(context: Context, uri: Uri, maxWidth: Int = 160, maxHeight: Int = 120): Bitmap? {
         val key = uri.toString()
-        thumbCache.get(key)?.let { return it }
+        cachedThumbnail(key)?.let { return it }
         val retriever = retrieverFor(context, uri) ?: return null
         return try {
             extractScaledFrame(retriever, maxWidth, maxHeight)?.also { thumbCache.put(key, it) }

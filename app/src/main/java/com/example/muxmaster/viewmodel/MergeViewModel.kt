@@ -22,6 +22,7 @@ import com.example.muxmaster.service.MuxForegroundService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -96,6 +97,12 @@ class MergeViewModel(private val app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             paths.forEach { p -> if (p.isNotBlank()) runCatching { InputAccess.release(p) } }
         }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        items.forEach { if (it.cachePath.isNotBlank()) runCatching { InputAccess.release(it.cachePath) } }
+        runCatching { workDir().deleteRecursively() }
     }
 
     fun removeItem(id: Int) {
@@ -226,6 +233,8 @@ class MergeViewModel(private val app: Application) : AndroidViewModel(app) {
         mergeJob = viewModelScope.launch {
             MuxForegroundService.start(app)
             MuxCancelBus.onCancelRequested = { cancelMerge() }
+            var listFileRef: File? = null
+            var tempOutputRef: File? = null
             try {
                 isMerging = true; resultMessage = null; isSuccess = false; mergeProgress = 0
                 MuxForegroundService.update(app, 0, "Birleştiriliyor…")
@@ -236,6 +245,7 @@ class MergeViewModel(private val app: Application) : AndroidViewModel(app) {
                 // ffmpeg concat demuxer, birleştirilecek dosyaların listesini bir metin
                 // dosyasından okur: her satır "file '<mutlak yol>'" formatındadır.
                 val listFile = File(workDir(), "concat_list_${System.currentTimeMillis()}.txt")
+                listFileRef = listFile
                 withContext(Dispatchers.IO) {
                     listFile.bufferedWriter().use { w ->
                         for (item in snapshot) {
@@ -257,17 +267,25 @@ class MergeViewModel(private val app: Application) : AndroidViewModel(app) {
                     File(workDir(), "merge_out_${System.currentTimeMillis()}.$outExt")
                 }
                 tempOutput.delete()
+                tempOutputRef = tempOutput
 
-                val args = arrayOf(
+                val argList = mutableListOf(
                     "-y",
                     "-f", "concat",
                     "-safe", "0",
                     "-i", listFile.absolutePath,
-                    "-map", "0",
+                    "-map", "0:v?",
+                    "-map", "0:a?",
+                    "-map", "0:s?",
+                    "-map", "0:t?",
                     "-c", "copy",
-                    "-avoid_negative_ts", "make_zero",
-                    tempOutput.absolutePath
+                    "-avoid_negative_ts", "make_zero"
                 )
+                if (outExt.equals("mp4", ignoreCase = true) || outExt.equals("m4v", ignoreCase = true)) {
+                    argList += listOf("-movflags", "+faststart")
+                }
+                argList += tempOutput.absolutePath
+                val args = argList.toTypedArray()
 
                 val rc = runFfmpegAsync(args, totalDurationMs) { pct ->
                     mergeProgress = pct
@@ -319,6 +337,10 @@ class MergeViewModel(private val app: Application) : AndroidViewModel(app) {
                 resultMessage = "İptal edildi."; isSuccess = false
                 throw c
             } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    listFileRef?.let { if (it.exists()) runCatching { it.delete() } }
+                    tempOutputRef?.let { if (it.exists()) runCatching { it.delete() } }
+                }
                 isMerging = false
                 MuxCancelBus.onCancelRequested = null
                 MuxForegroundService.stop(app, resultMessage, isSuccess)
@@ -338,7 +360,7 @@ class MergeViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (durationMs > 0) {
                     val pct = ((stats.time.toFloat() / durationMs) * 100f).toInt().coerceIn(0, 100)
                     val now = SystemClock.elapsedRealtime()
-                    if (pct != lastPct && (now - lastReportMs >= 120L || pct >= 100)) {
+                    if (pct != lastPct && (now - lastReportMs >= 500L || pct >= 100)) {
                         lastPct = pct
                         lastReportMs = now
                         viewModelScope.launch { onProgress(pct) }

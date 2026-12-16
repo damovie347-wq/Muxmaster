@@ -1,6 +1,7 @@
 package com.example.muxmaster.ui.screens
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
@@ -26,6 +27,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +47,35 @@ import com.example.muxmaster.R
 import com.example.muxmaster.data.YouTubeAudioPreference
 import com.example.muxmaster.data.YouTubeHdrPreference
 import com.example.muxmaster.ui.theme.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private val SETTINGS_SHAPE_14 = RoundedCornerShape(14.dp)
+private val SETTINGS_SHAPE_12 = RoundedCornerShape(12.dp)
+private val SETTINGS_SHAPE_10 = RoundedCornerShape(10.dp)
+private val SETTINGS_SHAPE_8 = RoundedCornerShape(8.dp)
+private val SETTINGS_SHAPE_5 = RoundedCornerShape(5.dp)
+private val SETTINGS_SHAPE_3 = RoundedCornerShape(3.dp)
+private val SETTINGS_PURPLE_10 = Purple.copy(alpha = 0.10f)
+private val SETTINGS_WHITE_14 = Color.White.copy(alpha = 0.14f)
+
+private val YT_AUDIO_OPTIONS = listOf(
+    YouTubeAudioPreference.AUTO to "Otomatik",
+    YouTubeAudioPreference.OPUS to "Opus",
+    YouTubeAudioPreference.M4A to "M4A (AAC)"
+)
+
+private val YT_HDR_OPTIONS = listOf(
+    YouTubeHdrPreference.AUTO to "Otomatik",
+    YouTubeHdrPreference.SDR to "SDR",
+    YouTubeHdrPreference.HDR to "HDR"
+)
+
+private fun queryIgnoringBatteryOptimizations(context: Context): Boolean {
+    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    return pm.isIgnoringBatteryOptimizations(context.packageName)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -57,29 +88,55 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val currentLang = LocalConfiguration.current.locales[0].language
+    val scope = rememberCoroutineScope()
 
-    LaunchedEffect(Unit) { loadSkipSeconds(context); loadSwipeGesturesEnabled(context); loadClassicSliderEnabled(context); loadYouTubeAudioPref(context); loadYouTubeHdrPref(context) }
+    var batteryOptimizationIgnored by remember { mutableStateOf(false) }
 
-    fun isIgnoringBatteryOptimizations(): Boolean {
-        val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as PowerManager
-        return pm.isIgnoringBatteryOptimizations(context.packageName)
+    LaunchedEffect(Unit) {
+        val ignored = withContext(Dispatchers.IO) {
+            loadSkipSeconds(context)
+            loadSwipeGesturesEnabled(context)
+            loadClassicSliderEnabled(context)
+            loadYouTubeAudioPref(context)
+            loadYouTubeHdrPref(context)
+            queryIgnoringBatteryOptimizations(context)
+        }
+        batteryOptimizationIgnored = ignored
     }
-    var batteryOptimizationIgnored by remember { mutableStateOf(isIgnoringBatteryOptimizations()) }
+
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                batteryOptimizationIgnored = isIgnoringBatteryOptimizations()
+                scope.launch {
+                    batteryOptimizationIgnored = withContext(Dispatchers.IO) {
+                        queryIgnoringBatteryOptimizations(context)
+                    }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val languages = listOf(
-        Triple("tr", stringResource(R.string.settings_language_tr), null),
-        Triple("en", stringResource(R.string.settings_language_en), null),
-        Triple("de", stringResource(R.string.settings_language_de), null)
+    val trLabel = stringResource(R.string.settings_language_tr)
+    val enLabel = stringResource(R.string.settings_language_en)
+    val deLabel = stringResource(R.string.settings_language_de)
+    val languages = remember(trLabel, enLabel, deLabel) {
+        listOf("tr" to trLabel, "en" to enLabel, "de" to deLabel)
+    }
+
+    val chipColors = FilterChipDefaults.filterChipColors(
+        selectedContainerColor = Purple,
+        selectedLabelColor = Color.White,
+        containerColor = SurfaceHigh,
+        labelColor = TextSec
+    )
+    val switchColors = SwitchDefaults.colors(
+        checkedThumbColor = Color.White,
+        checkedTrackColor = Purple,
+        uncheckedThumbColor = TextSec,
+        uncheckedTrackColor = SurfaceHigh
     )
 
     Scaffold(
@@ -112,28 +169,29 @@ fun SettingsScreen(
             Card(
                 colors = CardDefaults.cardColors(containerColor = Surface),
                 border = BorderStroke(1.dp, Outline),
-                shape = RoundedCornerShape(14.dp),
+                shape = SETTINGS_SHAPE_14,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column {
-                    languages.forEachIndexed { index, (code, label, _) ->
+                    languages.forEachIndexed { index, (code, label) ->
                         if (index > 0) Divider(color = Outline, thickness = 0.5.dp)
+                        val selectLang = remember(code, context) {
+                            {
+                                AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(code))
+                                (context as? Activity)?.recreate()
+                                Unit
+                            }
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(code))
-                                    (context as? Activity)?.recreate()
-                                }
+                                .clickable(onClick = selectLang)
                                 .padding(horizontal = 14.dp, vertical = 4.dp)
                         ) {
                             RadioButton(
                                 selected = currentLang == code,
-                                onClick = {
-                                    AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(code))
-                                    (context as? Activity)?.recreate()
-                                },
+                                onClick = selectLang,
                                 colors = RadioButtonDefaults.colors(selectedColor = Purple, unselectedColor = TextMuted)
                             )
                             Spacer(Modifier.width(4.dp))
@@ -151,14 +209,10 @@ fun SettingsScreen(
                 color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.padding(bottom = 8.dp)
             )
-            // ── TEMA SEÇİMİ (GÖRSEL ÖNİZLEMELİ) ──────────────────────────
-            // ÖNEMLİ DEĞİŞİKLİK: Tema artık yalnızca yazılı bir liste değil; her seçenek
-            // kendi renklerini gösteren küçük bir önizleme kartı olarak sunulur.
-            // Koyu / AMOLED (tam siyah) / Açık / Sistem seçenekleri tek bakışta görünür.
             Card(
                 colors = CardDefaults.cardColors(containerColor = Surface),
                 border = BorderStroke(1.dp, Outline),
-                shape = RoundedCornerShape(14.dp),
+                shape = SETTINGS_SHAPE_14,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(12.dp)) {
@@ -213,7 +267,7 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(24.dp))
 
-            // ── Video Oynatıcı Atlama Süresi (Çift Tıklama & Sarma) ───────
+            // ── Video Oynatıcı Atlama Süresi ──────────────────────────────
             Text(
                 "Video Oynatıcı Atlama Süresi",
                 color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
@@ -222,7 +276,7 @@ fun SettingsScreen(
             Card(
                 colors = CardDefaults.cardColors(containerColor = Surface),
                 border = BorderStroke(1.dp, Outline),
-                shape = RoundedCornerShape(14.dp),
+                shape = SETTINGS_SHAPE_14,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(14.dp)) {
@@ -241,12 +295,7 @@ fun SettingsScreen(
                                 onClick = { saveSkipSeconds(context, sec) },
                                 label = { Text("${sec} sn", fontSize = 11.sp) },
                                 modifier = Modifier.weight(1f),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Purple,
-                                    selectedLabelColor = Color.White,
-                                    containerColor = SurfaceHigh,
-                                    labelColor = TextSec
-                                )
+                                colors = chipColors
                             )
                         }
                     }
@@ -255,7 +304,7 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(24.dp))
 
-            // ── Oynatıcı Kaydırma Hareketleri (Parlaklık & Ses) ──────────────
+            // ── Oynatıcı Kaydırma Hareketleri ─────────────────────────────
             Text(
                 stringResource(R.string.settings_swipe_gestures_section),
                 color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
@@ -264,7 +313,7 @@ fun SettingsScreen(
             Card(
                 colors = CardDefaults.cardColors(containerColor = Surface),
                 border = BorderStroke(1.dp, Outline),
-                shape = RoundedCornerShape(14.dp),
+                shape = SETTINGS_SHAPE_14,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -290,19 +339,14 @@ fun SettingsScreen(
                     Switch(
                         checked = swipeGesturesEnabledState.value,
                         onCheckedChange = { saveSwipeGesturesEnabled(context, it) },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = Purple,
-                            uncheckedThumbColor = TextSec,
-                            uncheckedTrackColor = SurfaceHigh
-                        )
+                        colors = switchColors
                     )
                 }
             }
 
             Spacer(Modifier.height(24.dp))
 
-            // ── Oynatıcı İlerleme Çubuğu (Klasik / YouTube Benzeri) ──────────
+            // ── Oynatıcı İlerleme Çubuğu ──────────────────────────────────
             Text(
                 stringResource(R.string.settings_classic_slider_section),
                 color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
@@ -311,7 +355,7 @@ fun SettingsScreen(
             Card(
                 colors = CardDefaults.cardColors(containerColor = Surface),
                 border = BorderStroke(1.dp, Outline),
-                shape = RoundedCornerShape(14.dp),
+                shape = SETTINGS_SHAPE_14,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -337,19 +381,14 @@ fun SettingsScreen(
                     Switch(
                         checked = classicSliderEnabledState.value,
                         onCheckedChange = { saveClassicSliderEnabled(context, it) },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = Purple,
-                            uncheckedThumbColor = TextSec,
-                            uncheckedTrackColor = SurfaceHigh
-                        )
+                        colors = switchColors
                     )
                 }
             }
 
             Spacer(Modifier.height(24.dp))
 
-            // ── YouTube Ses Formatı (Opus / M4A) ─────────────────────────
+            // ── YouTube Ses Formatı ───────────────────────────────────────
             Text(
                 "YouTube Ses Formatı",
                 color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
@@ -358,7 +397,7 @@ fun SettingsScreen(
             Card(
                 colors = CardDefaults.cardColors(containerColor = Surface),
                 border = BorderStroke(1.dp, Outline),
-                shape = RoundedCornerShape(14.dp),
+                shape = SETTINGS_SHAPE_14,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(14.dp)) {
@@ -370,23 +409,14 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        listOf(
-                            YouTubeAudioPreference.AUTO to "Otomatik",
-                            YouTubeAudioPreference.OPUS to "Opus",
-                            YouTubeAudioPreference.M4A to "M4A (AAC)"
-                        ).forEach { (pref, label) ->
+                        YT_AUDIO_OPTIONS.forEach { (pref, label) ->
                             val selected = youtubeAudioPrefState.value == pref
                             FilterChip(
                                 selected = selected,
                                 onClick = { saveYouTubeAudioPref(context, pref) },
                                 label = { Text(label, fontSize = 11.sp) },
                                 modifier = Modifier.weight(1f),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Purple,
-                                    selectedLabelColor = Color.White,
-                                    containerColor = SurfaceHigh,
-                                    labelColor = TextSec
-                                )
+                                colors = chipColors
                             )
                         }
                     }
@@ -395,7 +425,7 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(24.dp))
 
-            // ── YouTube HDR / SDR Tercihi ────────────────────────────────
+            // ── YouTube HDR / SDR Tercihi ─────────────────────────────────
             Text(
                 "YouTube HDR / SDR Tercihi",
                 color = TextSec, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
@@ -404,7 +434,7 @@ fun SettingsScreen(
             Card(
                 colors = CardDefaults.cardColors(containerColor = Surface),
                 border = BorderStroke(1.dp, Outline),
-                shape = RoundedCornerShape(14.dp),
+                shape = SETTINGS_SHAPE_14,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(14.dp)) {
@@ -416,23 +446,14 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        listOf(
-                            YouTubeHdrPreference.AUTO to "Otomatik",
-                            YouTubeHdrPreference.SDR to "SDR",
-                            YouTubeHdrPreference.HDR to "HDR"
-                        ).forEach { (pref, label) ->
+                        YT_HDR_OPTIONS.forEach { (pref, label) ->
                             val selected = youtubeHdrPrefState.value == pref
                             FilterChip(
                                 selected = selected,
                                 onClick = { saveYouTubeHdrPref(context, pref) },
                                 label = { Text(label, fontSize = 11.sp) },
                                 modifier = Modifier.weight(1f),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Purple,
-                                    selectedLabelColor = Color.White,
-                                    containerColor = SurfaceHigh,
-                                    labelColor = TextSec
-                                )
+                                colors = chipColors
                             )
                         }
                     }
@@ -450,7 +471,7 @@ fun SettingsScreen(
             Card(
                 colors = CardDefaults.cardColors(containerColor = Surface),
                 border = BorderStroke(1.dp, Outline),
-                shape = RoundedCornerShape(14.dp),
+                shape = SETTINGS_SHAPE_14,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(14.dp)) {
@@ -462,7 +483,7 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(SurfaceHigh, RoundedCornerShape(10.dp))
+                            .background(SurfaceHigh, SETTINGS_SHAPE_10)
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
                         Icon(Icons.Filled.Folder, null, tint = Amber, modifier = Modifier.size(18.dp))
@@ -493,7 +514,7 @@ fun SettingsScreen(
             Card(
                 colors = CardDefaults.cardColors(containerColor = Surface),
                 border = BorderStroke(1.dp, Outline),
-                shape = RoundedCornerShape(14.dp),
+                shape = SETTINGS_SHAPE_14,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(14.dp)) {
@@ -505,7 +526,7 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(SurfaceHigh, RoundedCornerShape(10.dp))
+                            .background(SurfaceHigh, SETTINGS_SHAPE_10)
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
                         Icon(Icons.Filled.BatteryChargingFull, null, tint = if (batteryOptimizationIgnored) Green else Amber, modifier = Modifier.size(18.dp))
@@ -533,10 +554,6 @@ fun SettingsScreen(
     }
 }
 
-/**
- * Tema önizleme kartı: seçeneğin kendi renklerini minik bir arayüz olarak gösterir.
- * Seçili kart mor çerçeve + onay simgesiyle işaretlenir.
- */
 @Composable
 private fun ThemePreviewTile(
     label: String,
@@ -547,15 +564,16 @@ private fun ThemePreviewTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val accent90 = remember(previewAccent) { previewAccent.copy(alpha = 0.9f) }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (selected) Purple.copy(alpha = 0.10f) else SurfaceHigh)
+            .clip(SETTINGS_SHAPE_12)
+            .background(if (selected) SETTINGS_PURPLE_10 else SurfaceHigh)
             .border(
                 width = if (selected) 1.5.dp else 1.dp,
                 color = if (selected) Purple else Outline,
-                shape = RoundedCornerShape(12.dp)
+                shape = SETTINGS_SHAPE_12
             )
             .clickable(onClick = onClick)
             .padding(8.dp)
@@ -564,16 +582,16 @@ private fun ThemePreviewTile(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(54.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .clip(SETTINGS_SHAPE_8)
                 .background(previewBg)
-                .border(0.5.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
+                .border(0.5.dp, SETTINGS_WHITE_14, SETTINGS_SHAPE_8)
         ) {
             Box(
                 modifier = Modifier
                     .padding(start = 6.dp, top = 6.dp)
                     .fillMaxWidth(0.55f)
                     .height(6.dp)
-                    .clip(RoundedCornerShape(3.dp))
+                    .clip(SETTINGS_SHAPE_3)
                     .background(previewAccent)
             )
             Box(
@@ -582,7 +600,7 @@ private fun ThemePreviewTile(
                     .padding(6.dp)
                     .fillMaxWidth(0.62f)
                     .height(22.dp)
-                    .clip(RoundedCornerShape(5.dp))
+                    .clip(SETTINGS_SHAPE_5)
                     .background(previewSurface)
             )
             Box(
@@ -590,8 +608,8 @@ private fun ThemePreviewTile(
                     .align(Alignment.BottomEnd)
                     .padding(6.dp)
                     .size(16.dp)
-                    .clip(RoundedCornerShape(5.dp))
-                    .background(previewAccent.copy(alpha = 0.9f))
+                    .clip(SETTINGS_SHAPE_5)
+                    .background(accent90)
             )
         }
         Spacer(Modifier.height(6.dp))

@@ -229,7 +229,9 @@ object InputAccess {
     private fun direct(context: Context, uri: Uri, needChildRead: Boolean): String? {
         var pfd: ParcelFileDescriptor? = null
         return try {
-            pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
+            pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+                ?: runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r")?.parcelFileDescriptor }.getOrNull()
+                ?: return null
             val st = Os.fstat(pfd.fileDescriptor)
             if ((st.st_mode and OsConstants.S_IFMT) != OsConstants.S_IFREG) {
                 pfd.close(); return null
@@ -252,13 +254,33 @@ object InputAccess {
     } catch (_: Throwable) { false }
 
     private fun copyToCache(context: Context, uri: Uri, dir: File, name: String): String? {
+        dir.mkdirs()
+        val f = File(dir, name)
         return try {
-            dir.mkdirs()
-            val f = File(dir, name)
-            val input = context.contentResolver.openInputStream(uri) ?: return null
-            input.use { i -> f.outputStream().use { o -> i.copyTo(o, 8 * 1024 * 1024) } }
-            if (f.exists() && f.length() > 0) f.absolutePath else null
-        } catch (_: Exception) { null }
+            val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+                ?: runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r")?.parcelFileDescriptor }.getOrNull()
+            val ok = if (pfd != null) {
+                pfd.use { fd ->
+                    FileInputStream(fd.fileDescriptor).use { i ->
+                        f.outputStream().use { o -> FastCopy.copyStream(i, o, 1024 * 1024) }
+                    }
+                }
+            } else {
+                val input = context.contentResolver.openInputStream(uri) ?: return null
+                input.use { i ->
+                    f.outputStream().use { o -> FastCopy.copyStream(i, o, 1024 * 1024) }
+                }
+            }
+            if (ok && f.exists() && f.length() > 0) {
+                f.absolutePath
+            } else {
+                runCatching { f.delete() }
+                null
+            }
+        } catch (_: Exception) {
+            runCatching { f.delete() }
+            null
+        }
     }
 
     fun release(path: String?) {
@@ -463,14 +485,14 @@ internal class CloudStreamSession(private val context: Context, val uri: Uri) {
         private const val TAIL_BYTES = 4L * 1024L * 1024L
         /** Açılışta önden okunacak dosya başı miktarı. */
         private const val HEAD_BYTES = 1L * 1024L * 1024L
-        /** Seekable bulut (Google Drive SAF) paralel ön-okuma bloğu: 4 MB x 10 blok (40 MB ileri, 160 MB RAM önbellek). */
-        private const val READAHEAD_BLOCK_SIZE = 4 shl 20
-        private const val MAX_CACHED_BLOCKS = 40
-        private const val PREFETCH_AHEAD_BLOCKS = 10
-        private val prefetchPool = Executors.newFixedThreadPool(12) { r ->
+        /** Seekable bulut (Google Drive SAF) paralel ön-okuma bloğu: 2 MB x 4 blok (8 MB ileri, 48 MB RAM önbellek). */
+        private const val READAHEAD_BLOCK_SIZE = 2 shl 20
+        private const val MAX_CACHED_BLOCKS = 24
+        private const val PREFETCH_AHEAD_BLOCKS = 4
+        private val prefetchPool = Executors.newFixedThreadPool(4) { r ->
             Thread(r, "CloudReadAhead").apply {
                 isDaemon = true
-                priority = Thread.NORM_PRIORITY + 1
+                priority = Thread.NORM_PRIORITY
             }
         }
     }
@@ -604,29 +626,45 @@ internal class CloudStreamSession(private val context: Context, val uri: Uri) {
 
     private fun downloadLoop(fd: ParcelFileDescriptor) {
         val buf = ByteArray(COPY_CHUNK)
+        var buffered = 0
+        fun flushBuffered() {
+            if (buffered <= 0) return
+            val raf = writeRaf ?: return
+            synchronized(raf) {
+                raf.seek(downloaded)
+                raf.write(buf, 0, buffered)
+            }
+            synchronized(lock) {
+                downloaded += buffered
+                lock.notifyAll()
+            }
+            buffered = 0
+        }
         try {
             FileInputStream(fd.fileDescriptor).use { input ->
                 while (!released) {
                     // Akıllı önbellek: oynatıcının ihtiyacından yeterince öndeysek uyu.
                     synchronized(lock) {
-                        while (!released && downloaded >= wantedUpTo) lock.wait(1_000L)
+                        while (!released && downloaded >= wantedUpTo) {
+                            flushBuffered()
+                            lock.wait(1_000L)
+                        }
                     }
                     if (released) break
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    NetworkThroughputMeter.recordBytes(n.toLong())
-                    val raf = writeRaf ?: break
-                    synchronized(raf) {
-                        raf.seek(downloaded)
-                        raf.write(buf, 0, n)
+                    val n = input.read(buf, buffered, COPY_CHUNK - buffered)
+                    if (n <= 0) {
+                        flushBuffered()
+                        break
                     }
-                    synchronized(lock) {
-                        downloaded += n
-                        lock.notifyAll()
+                    NetworkThroughputMeter.recordBytes(n.toLong())
+                    buffered += n
+                    if (buffered >= COPY_CHUNK || runCatching { input.available() }.getOrDefault(0) == 0) {
+                        flushBuffered()
                     }
                 }
             }
         } catch (e: Throwable) {
+            runCatching { flushBuffered() }
             if (!released) failure = if (e is IOException) e else IOException(e)
         } finally {
             synchronized(lock) {
@@ -1179,7 +1217,7 @@ internal class LoopbackStreamProxy private constructor(
                 val pool = Executors.newFixedThreadPool(4) { r ->
                     Thread(r, "HttpLoopbackPrefetch").apply {
                         isDaemon = true
-                        priority = Thread.NORM_PRIORITY + 1
+                        priority = Thread.NORM_PRIORITY
                     }
                 }
                 val lock = Object()

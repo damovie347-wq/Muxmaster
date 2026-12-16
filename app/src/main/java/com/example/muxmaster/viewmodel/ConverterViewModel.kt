@@ -29,6 +29,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -163,7 +164,6 @@ object AudioConversionEngine {
         tempOutput: File,
         onProgress: (Int) -> Unit
     ): ConversionOutcome {
-        MuxForegroundService.boostAllProcessThreads()
         val outCh = resolveOutputChannels(format, targetBps, channelMode, sourceChannels)
         var returnCodeVal: Int? = 0
         val ok: Boolean = when (format) {
@@ -383,7 +383,7 @@ object AudioConversionEngine {
                         "-bitexact",
                         "-c:a", "pcm_s16le",
                         "-f", "wav",
-                        "-threads", "0",
+                        "-threads", "2",
                         wavFile.absolutePath
                     )
                     val rc = runFfmpegAsync(scope, wavArgs, durationMs) { pct -> onProgress((pct * 35) / 100) }
@@ -398,7 +398,7 @@ object AudioConversionEngine {
                 val watcherJob = scope.launch(Dispatchers.IO) {
                     var lastReported = -1
                     while (isActive) {
-                        delay(200L)
+                        delay(500L)
                         val cur = if (tempOutput.exists()) tempOutput.length() else 0L
                         if (cur > 0L) {
                             val pct = ((cur * 100L) / estOutBytes).toInt().coerceIn(1, 95)
@@ -481,7 +481,7 @@ object AudioConversionEngine {
             "-frame_duration", "20",
             "-compression_level", if (effectiveBps <= 64_000) "10" else "8",
             "-b:a", effectiveBps.toString(),
-            "-threads", "0",
+            "-threads", "2",
             tempOutput.absolutePath
         )
         val directRc = runFfmpegAsync(scope, directArgs, durationMs) { pct -> onProgress(pct) }
@@ -504,7 +504,7 @@ object AudioConversionEngine {
                 "-ac", channels.toString(),
                 "-c:a", "pcm_s16le",
                 "-f", "s16le",
-                "-threads", "0",
+                "-threads", "2",
                 pcm.absolutePath
             )
             val rc = runFfmpegAsync(scope, pcmArgs, durationMs) { pct -> onProgress((pct * 35) / 100) }
@@ -580,7 +580,7 @@ object AudioConversionEngine {
                 "-ac", channels.toString(),
                 "-c:a", "pcm_s16le",
                 "-f", "s16le",
-                "-threads", "0",
+                "-threads", "2",
                 pcm.absolutePath
             )
             val rc = runFfmpegAsync(scope, args, durationMs) { pct -> onProgress((pct * 35) / 100) }
@@ -642,7 +642,7 @@ object AudioConversionEngine {
             "-c:a", "libmp3lame",
             "-write_xing", "1",
             "-b:a", clampedBps.toString(),
-            "-threads", "0",
+            "-threads", "2",
             outputPath
         )
     }
@@ -676,7 +676,7 @@ object AudioConversionEngine {
             if (durationMs > 0) {
                 val pct = ((stats.time.toFloat() / durationMs) * 100f).toInt().coerceIn(0, 100)
                 val now = SystemClock.elapsedRealtime()
-                if (pct != lastPct && (now - lastEmitMs >= 150L || pct == 0 || pct == 100)) {
+                if (pct != lastPct && (now - lastEmitMs >= 500L || pct == 0 || pct == 100)) {
                     lastPct = pct
                     lastEmitMs = now
                     scope.launch(Dispatchers.Main) { onProgress(pct) }
@@ -949,6 +949,7 @@ class ConverterViewModel(private val app: Application) : AndroidViewModel(app) {
         convertJob = viewModelScope.launch {
             MuxForegroundService.start(app)
             MuxCancelBus.onCancelRequested = { cancelConvert() }
+            var activeTempOutput: File? = null
             try {
                 isConverting = true; resultMessage = null; isSuccess = false; convertProgress = 0
 
@@ -977,9 +978,17 @@ class ConverterViewModel(private val app: Application) : AndroidViewModel(app) {
                         ((manualBitrateKbps ?: 128).coerceIn(6, 512)) * 1000
                     }
 
-                    val workDir = File(app.cacheDir, "convert_work").also { it.mkdirs() }
-                    val tempOutput = File(workDir, "out_${item.id}_${System.currentTimeMillis()}.${format.extension}")
+                    val directFolder = withContext(Dispatchers.IO) {
+                        resolveTreeFolderToFile(outFolder)?.takeIf { it.isDirectory && it.canWrite() }
+                    }
+                    val tempOutput = if (directFolder != null) {
+                        File(directFolder, ".converttmp_${item.id}_${System.currentTimeMillis()}.${format.extension}")
+                    } else {
+                        val workDir = File(app.cacheDir, "convert_work").also { it.mkdirs() }
+                        File(workDir, "out_${item.id}_${System.currentTimeMillis()}.${format.extension}")
+                    }
                     tempOutput.delete()
+                    activeTempOutput = tempOutput
 
                     val doneSoFar = doneCount + errorCount
                     val progressCb: (Int) -> Unit = { pct ->
@@ -1060,6 +1069,9 @@ class ConverterViewModel(private val app: Application) : AndroidViewModel(app) {
                 resultMessage = app.getString(R.string.result_cancelled); isSuccess = false; currentFileName = ""
                 throw c
             } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    activeTempOutput?.let { if (it.exists()) runCatching { it.delete() } }
+                }
                 isConverting = false
                 MuxCancelBus.onCancelRequested = null
                 MuxForegroundService.stop(app, resultMessage, isSuccess)
@@ -1091,8 +1103,11 @@ class ConverterViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (targetFile.exists()) {
                     targetFile.delete()
                 }
-                val copiedDirect = targetFile.outputStream().use { out -> FastCopy.copyTo(tempOutput, out) }
-                if (!copiedDirect) throw java.io.IOException("FastCopy failed")
+                val movedDirect = tempOutput.parentFile == directFolder && tempOutput.renameTo(targetFile)
+                if (!movedDirect) {
+                    val copiedDirect = targetFile.outputStream().use { out -> FastCopy.copyTo(tempOutput, out) }
+                    if (!copiedDirect) throw java.io.IOException("FastCopy failed")
+                }
                 if (targetFile.length() != expectedLen) {
                     runCatching { RandomAccessFile(targetFile, "rw").use { it.setLength(expectedLen) } }
                 }
@@ -1211,7 +1226,7 @@ class ConverterViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private fun copyUriToCache(uri: Uri, fileName: String): String? =
-        InputAccess.acquire(app, uri, File(app.cacheDir, "convert_work"), fileName, needChildRead = true)
+        InputAccess.acquire(app, uri, File(app.cacheDir, "convert_work"), fileName, needChildRead = false)
 
     private fun extensionFromName(displayName: String): String {
         val dot = displayName.lastIndexOf('.')

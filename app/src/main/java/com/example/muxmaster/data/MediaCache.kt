@@ -3,6 +3,7 @@ package com.example.muxmaster.data
 import android.content.Context
 import android.net.Uri
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
@@ -13,31 +14,24 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * AĞ (HTTP/HTTPS) OYNATMA ÖN BELLEĞİ — kalıcı, disk tabanlı, LRU tahliyeli.
  *
- * KÖK NEDEN (kullanıcı şikâyeti: "ilk başta güzel oynuyor, sonra donuyor; ileri alınca
- * oynamıyor, 0,1 saniye oynayıp duruyor"):
- *  - Önceki sürümde ağ kaynakları `DefaultHttpDataSource` ile DOĞRUDAN okunuyordu; hiçbir
- *    ön bellek yoktu. Her sarma (seek) yeni bir HTTP bağlantısı + TLS el sıkışması + Google
- *    Drive yönlendirmesi demekti. Birkaç sarmadan sonra bağlantılar yavaşlıyor/kopuyor,
- *    oynatıcı da "tampon dolduruyorum" durumunda kilitli kalıyordu.
- *  - Drive bağlantıları kısa ömürlüdür; aynı baytların tekrar tekrar indirilmesi hem kotayı
- *    hem pili yakıyordu.
+ * İndirilen her bayt `SimpleCache` içine yazılır. Aynı aralığa yapılan her sarma
+ * diskten (mikrosaniyeler) karşılanır, ağa hiç gidilmez. Ön bellek 192 MB ile LRU
+ * olarak sınırlıdır; en eski parçalar otomatik silinir.
  *
- * ÇÖZÜM: İndirilen her bayt `SimpleCache` içine yazılır. Aynı aralığa yapılan her sarma
- * diskten (mikrosaniyeler) karşılanır, ağa hiç gidilmez. Ön bellek 512 MB ile LRU olarak
- * sınırlıdır; en eski parçalar otomatik silinir. Disk hatası olursa oynatma ağdan kesintisiz
- * devam eder ([CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR]) — yani ön bellek asla engel değil.
- *
- * AÇILIŞ GECİKMESİ DÜZELTMESİ (yeni):
- *  - `SimpleCache` ilk oluşturulurken disk indeksini okur. Bu, dolmuş bir önbellekte saniyeler
- *    sürebilir. Eskiden bu kurulum OYNATMA YOLUNDA (ilk `DataSource.open()`) yapılıyordu;
- *    yani kullanıcı "video açılıyor" ekranında indeksin okunmasını bekliyordu.
- *  - Artık ön bellek uygulama açılışında ARKA PLANDA ısıtılır ([warmUp]). Oynatma yolu asla
- *    beklemez: ön bellek hazır değilse oynatma doğrudan ağdan başlar ([ready]).
+ * UFS KORUMASI: Media3'ün varsayılan 20 KB'lık `CacheDataSink` yazma tamponu yerine
+ * 512 KB'lık UFS-hizalı tampon ve 4 MB parça boyutu kullanılır (~25 kat daha az
+ * `write()` sistem çağrısı ve çok daha düşük yazma büyütmesi).
  */
 object MediaCache {
 
     /** Ön bellek üst sınırı (LRU ile otomatik tahliye). */
     private const val MAX_BYTES: Long = 192L * 1024L * 1024L
+
+    /** UFS dostu yazma tamponu: 512 KB (varsayılan 20 KB yerine). */
+    private const val SINK_BUFFER_BYTES: Int = 512 * 1024
+
+    /** Önbellek parça dosyası boyutu: 4 MB. */
+    private const val FRAGMENT_SIZE_BYTES: Long = 4L * 1024L * 1024L
 
     /** `clearWorkCache` bu klasörü silmez (açık SimpleCache bozulmasın). */
     const val DIR_NAME = "media_cache"
@@ -118,8 +112,13 @@ object MediaCache {
             return null
         }
         return try {
+            val writeSink = CacheDataSink.Factory()
+                .setCache(c)
+                .setFragmentSize(FRAGMENT_SIZE_BYTES)
+                .setBufferSize(SINK_BUFFER_BYTES)
             CacheDataSource.Factory()
                 .setCache(c)
+                .setCacheWriteDataSinkFactory(writeSink)
                 .setUpstreamDataSourceFactory(upstream)
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
                 .createDataSource()
@@ -131,15 +130,9 @@ object MediaCache {
     /**
      * Kalıcı önbellek anahtarı.
      *
-     * Google Drive linkleri her açılışta farklı sorgu parametreleri (imza/token, `confirm=t`,
-     * `export=download` ...) taşıyabilir. Varsayılan anahtar TAM URI olduğu için aynı dosya
-     * her seferinde "önbellekte yok" sayılıyordu. Dosya kimliği sabit olduğundan anahtar
-     * `drive:<id>` yapılır: aynı video ikinci kez açıldığında tamamen diskten gelir.
-     *
-     * NEDEN GEREKLİ: ExoPlayer bir kaynağı diske yazmak için `DataSpec.key` ister; bu anahtar
-     * `MediaItem.setCustomCacheKey` ile verilir. Anahtar verilmezse `CacheDataSource` önbelleği
-     * HİÇ KULLANMAZ (sadece doğrudan ağdan okur). Bu yüzden her ağ kaynağı için sabit anahtar
-     * üretilir. Yerel dosyalarda `null` döner: yerel video asla diske kopyalanmaz.
+     * Google Drive linkleri her açılışta farklı sorgu parametreleri taşıyabilir.
+     * Dosya kimliği sabit olduğundan anahtar `drive:<id>` yapılır.
+     * Yerel dosyalarda `null` döner: yerel video asla diske kopyalanmaz.
      */
     fun cacheKeyFor(uri: Uri): String? {
         val scheme = uri.scheme?.lowercase() ?: return null

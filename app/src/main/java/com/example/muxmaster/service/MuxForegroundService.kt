@@ -85,6 +85,11 @@ class MuxForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_START, null -> {
+                acquireWakeLock()
+                startSilentAudioKeepAlive()
+                startCpuBooster()
+            }
             ACTION_UPDATE -> {
                 val progress = intent.getIntExtra(EXTRA_PROGRESS, 0)
                 val text = intent.getStringExtra(EXTRA_TEXT) ?: getString(R.string.notif_muxing_progress)
@@ -211,7 +216,7 @@ class MuxForegroundService : Service() {
             while (boosterRunning) {
                 boostAllProcessThreads()
                 try {
-                    Thread.sleep(750L)
+                    Thread.sleep(1500L)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -287,13 +292,17 @@ class MuxForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "mux_progress_channel"
         private const val NOTIF_ID = 4242
+        private const val ACTION_START = "com.example.muxmaster.action.START"
         private const val ACTION_UPDATE = "com.example.muxmaster.action.UPDATE_PROGRESS"
         private const val ACTION_CANCEL = "com.example.muxmaster.action.CANCEL"
         private const val ACTION_STOP = "com.example.muxmaster.action.STOP"
         private const val EXTRA_PROGRESS = "extra_progress"
         private const val EXTRA_TEXT = "extra_text"
         private const val EXTRA_SUCCESS = "extra_success"
+        private const val NOTIF_THROTTLE_MS = 650L
+        private const val NOTIF_SAME_PROGRESS_THROTTLE_MS = 1200L
 
+        private val updateLock = Any()
         @Volatile private var activeInstance: MuxForegroundService? = null
         @Volatile private var lastUpdateMs: Long = 0L
         @Volatile private var lastProgressVal: Int = -1
@@ -319,22 +328,28 @@ class MuxForegroundService : Service() {
         }
 
         fun start(context: Context) {
-            lastUpdateMs = 0L
-            lastProgressVal = -1
-            val intent = Intent(context, MuxForegroundService::class.java)
+            synchronized(updateLock) {
+                lastUpdateMs = 0L
+                lastProgressVal = -1
+            }
+            val intent = Intent(context, MuxForegroundService::class.java).apply {
+                action = ACTION_START
+            }
             try {
                 ContextCompat.startForegroundService(context, intent)
             } catch (_: Exception) { }
         }
 
         fun update(context: Context, progress: Int, text: String) {
-            val now = SystemClock.elapsedRealtime()
             val clamped = progress.coerceIn(0, 100)
-            // Gereksiz IPC ve NotificationManager darboğazını önle (en fazla 350 ms'de bir güncelle)
-            if (clamped == lastProgressVal && now - lastUpdateMs < 1000L) return
-            if (clamped in 1..98 && now - lastUpdateMs < 350L) return
-            lastProgressVal = clamped
-            lastUpdateMs = now
+            synchronized(updateLock) {
+                val now = SystemClock.elapsedRealtime()
+                // Gereksiz IPC ve NotificationManager darboğazını önle (en fazla 650 ms'de bir güncelle)
+                if (clamped == lastProgressVal && now - lastUpdateMs < NOTIF_SAME_PROGRESS_THROTTLE_MS) return
+                if (clamped in 1..98 && now - lastUpdateMs < NOTIF_THROTTLE_MS) return
+                lastProgressVal = clamped
+                lastUpdateMs = now
+            }
 
             val instance = activeInstance
             if (instance != null) {
@@ -350,7 +365,10 @@ class MuxForegroundService : Service() {
         }
 
         fun stop(context: Context, finalText: String?, success: Boolean) {
-            lastProgressVal = -1
+            synchronized(updateLock) {
+                lastProgressVal = -1
+            }
+            if (activeInstance == null && finalText.isNullOrBlank()) return
             val intent = Intent(context, MuxForegroundService::class.java).apply {
                 action = ACTION_STOP
                 putExtra(EXTRA_TEXT, finalText)

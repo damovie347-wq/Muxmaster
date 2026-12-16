@@ -25,6 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -473,6 +474,13 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    override fun onCleared() {
+        super.onCleared()
+        val old = videoFile?.cachePath
+        if (old != null) runCatching { InputAccess.release(old) }
+        runCatching { workDir().deleteRecursively() }
+    }
+
     /** Klasör seçtirir: içindeki tüm video/ses dosyalarını kuyruğa alır, ilkini açar. */
     fun onFolderSelected(treeUri: Uri) {
         try {
@@ -715,6 +723,7 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
             val inputBytes = sourceBytes
             var copyMs = 0L
             var copyGain: PerfLab.CopyGain? = null
+            var tempOutputRef: File? = null
             try {
                 isTrimming = true; resultMessage = null; isSuccess = false; trimProgress = 0
                 MuxForegroundService.update(app, 0, "Kırpılıyor…")
@@ -727,6 +736,7 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                     File(workDir(), "trim_out_${System.currentTimeMillis()}.$outExt")
                 }
                 tempOutput.delete()
+                tempOutputRef = tempOutput
 
                 var usedSmart = false
                 var smartFailed = false
@@ -787,23 +797,20 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
 
                     if (!usedSmart) {
                         val durationSec = (endSec - snappedStartSec).coerceAtLeast(0.001)
-                        val args = arrayOf(
+                        val argList = mutableListOf(
                             "-y",
                             "-ss", String.format(Locale.US, "%.3f", snappedStartSec),
                             "-i", video.cachePath,
-                            "-t", String.format(Locale.US, "%.3f", durationSec),
-                            // Yalnızca gerçek video/ses/altyazı/ek dosya akışları kopyalanır.
-                            // Eski kod "-map 0" ile TÜM akışları (mkv içindeki büyük font
-                            // ekleri, zaman kodu/data akışları dahil) taşıyordu; bu, gereksiz
-                            // okuma/yazma demekti. Aynı çıktı, daha az veri.
-                            "-map", if (video.isAudioOnly) "0:a?" else "0:v?",
-                            "-map", "0:a?",
-                            "-map", "0:s?",
-                            "-map", "0:t?",
-                            "-c", "copy",
-                            "-avoid_negative_ts", "make_zero",
-                            tempOutput.absolutePath
+                            "-t", String.format(Locale.US, "%.3f", durationSec)
                         )
+                        // Yalnızca gerçek video/ses/altyazı/ek dosya akışları kopyalanır.
+                        if (!video.isAudioOnly) argList += listOf("-map", "0:v?")
+                        argList += listOf("-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-c", "copy", "-avoid_negative_ts", "make_zero")
+                        if (outExt.equals("mp4", ignoreCase = true) || outExt.equals("m4v", ignoreCase = true)) {
+                            argList += listOf("-movflags", "+faststart")
+                        }
+                        argList += tempOutput.absolutePath
+                        val args = argList.toTypedArray()
                         rc = runFfmpegAsync(args, (durationSec * 1000).toLong()) { pct ->
                             trimProgress = pct
                             MuxForegroundService.update(app, pct, "Kırpılıyor… %$pct")
@@ -866,6 +873,9 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                 resultMessage = "İptal edildi."; isSuccess = false
                 throw c
             } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    tempOutputRef?.let { if (it.exists()) runCatching { it.delete() } }
+                }
                 isTrimming = false
                 MuxCancelBus.onCancelRequested = null
                 MuxForegroundService.stop(app, resultMessage, isSuccess)
@@ -1230,16 +1240,17 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
             maps += "-map"; maps += "0:s?"
             maps += "-map"; maps += "0:t?"
         }
+        val tailFlags = mutableListOf("-c", "copy", "-avoid_negative_ts", "make_zero")
+        if (tempOutput.extension.equals("mp4", ignoreCase = true) || tempOutput.extension.equals("m4v", ignoreCase = true)) {
+            tailFlags += listOf("-movflags", "+faststart")
+        }
+        tailFlags += tempOutput.absolutePath
         val concatArgs = arrayOf(
             "-y",
             "-f", "concat",
             "-safe", "0",
             "-i", listFile.absolutePath
-        ) + maps.toTypedArray() + arrayOf(
-            "-c", "copy",
-            "-avoid_negative_ts", "make_zero",
-            tempOutput.absolutePath
-        )
+        ) + maps.toTypedArray() + tailFlags.toTypedArray()
         return runFfmpegAsync(concatArgs, totalMs) { }
     }
 
@@ -1275,7 +1286,7 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                 "-y", "-ss", fmt3(startSec), "-i", video.cachePath, "-t", fmt3(headDur),
                 "-map", vMap, "-an", "-sn", "-dn",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-pix_fmt", "yuv420p",
-                "-fps_mode", "passthrough",
+                "-threads", "4", "-fps_mode", "passthrough",
                 "-f", "mpegts", head.absolutePath
             )
             val rc1 = runFfmpegAsync(headArgs, (headDur * 1000).toLong()) { p -> onProgress(p * 40 / 100) }
@@ -1298,7 +1309,7 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
             // 3) Birleştir + ses/altyazı/ekler/bölümler kaynaktan
             val videoInput = if (hasTail) "concat:${head.absolutePath}|${tail.absolutePath}" else head.absolutePath
             val total = endSec - startSec
-            val finalArgs = arrayOf(
+            val finalArgList = mutableListOf(
                 "-y",
                 "-i", videoInput,
                 "-ss", fmt3(startSec), "-i", video.cachePath,
@@ -1306,9 +1317,13 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                 "-map", "0:v:0", "-map", "1", "-map", "-1:v",
                 "-map_metadata", "1", "-map_chapters", "1",
                 "-c", "copy", "-disposition:v:0", "default",
-                "-avoid_negative_ts", "make_zero",
-                tempOutput.absolutePath
+                "-avoid_negative_ts", "make_zero"
             )
+            if (tempOutput.extension.equals("mp4", ignoreCase = true) || tempOutput.extension.equals("m4v", ignoreCase = true)) {
+                finalArgList += listOf("-movflags", "+faststart")
+            }
+            finalArgList += tempOutput.absolutePath
+            val finalArgs = finalArgList.toTypedArray()
             val rc3 = runFfmpegAsync(finalArgs, (total * 1000).toLong()) { p -> onProgress(60 + p * 40 / 100) }
             return rc3 == 0 && tempOutput.exists() && tempOutput.length() > 0L
         } finally {
@@ -1329,7 +1344,7 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (durationMs > 0) {
                     val pct = ((stats.time.toFloat() / durationMs) * 100f).toInt().coerceIn(0, 100)
                     val now = SystemClock.elapsedRealtime()
-                    if (pct != lastPct && (now - lastReportMs >= 120L || pct >= 100)) {
+                    if (pct != lastPct && (now - lastReportMs >= 500L || pct >= 100)) {
                         lastPct = pct
                         lastReportMs = now
                         viewModelScope.launch { onProgress(pct) }
