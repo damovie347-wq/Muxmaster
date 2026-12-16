@@ -287,8 +287,7 @@ class ZeroCopyCastServer(private val context: Context) {
                 val extraHeaders = buildString {
                     for ((k, v) in headers) {
                         if (!k.equals("User-Agent", ignoreCase = true)) {
-                            append(k).append(": ").append(v).append("
-")
+                            append(k).append(": ").append(v).append("\r\n")
                         }
                     }
                 }
@@ -679,7 +678,7 @@ class ZeroCopyCastServer(private val context: Context) {
 
             writeAll(client, firstBuf, 0, firstRead)
             totalBytesTransferred.addAndGet(firstRead.toLong())
-            streamWithBuffer(pipeIn, client, Long.MAX_VALUE)
+            pipeIn?.let { streamWithBuffer(it, client, Long.MAX_VALUE) }
         } finally {
             if (sessionId >= 0L) {
                 activeRemuxSessions.remove(sessionId)
@@ -727,20 +726,13 @@ class ZeroCopyCastServer(private val context: Context) {
 
         if (req.method == "HEAD") {
             val headerStr = buildString {
-                append("HTTP/1.1 200 OK
-")
-                append("Content-Type: ${media.mimeType}
-")
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: ${media.mimeType}\r\n")
                 appendCorsHeaders()
-                append("Accept-Ranges: none
-")
-                append("transferMode.dlna.org: Streaming
-")
-                append("contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000
-")
-                append("Connection: close
-
-")
+                append("Accept-Ranges: none\r\n")
+                append("transferMode.dlna.org: Streaming\r\n")
+                append("contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
+                append("Connection: close\r\n\r\n")
             }
             writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
             return false
@@ -767,8 +759,7 @@ class ZeroCopyCastServer(private val context: Context) {
                 val extraHeaders = buildString {
                     for ((k, v) in media.headers) {
                         if (!k.equals("User-Agent", ignoreCase = true)) {
-                            append(k).append(": ").append(v).append("
-")
+                            append(k).append(": ").append(v).append("\r\n")
                         }
                     }
                 }
@@ -812,20 +803,13 @@ class ZeroCopyCastServer(private val context: Context) {
             }
 
             val headerStr = buildString {
-                append("HTTP/1.1 200 OK
-")
-                append("Content-Type: ${media.mimeType}
-")
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: ${media.mimeType}\r\n")
                 appendCorsHeaders()
-                append("Accept-Ranges: none
-")
-                append("transferMode.dlna.org: Streaming
-")
-                append("contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000
-")
-                append("Connection: close
-
-")
+                append("Accept-Ranges: none\r\n")
+                append("transferMode.dlna.org: Streaming\r\n")
+                append("contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
+                append("Connection: close\r\n\r\n")
             }
             writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
             writeAll(client, firstBuf, 0, firstRead)

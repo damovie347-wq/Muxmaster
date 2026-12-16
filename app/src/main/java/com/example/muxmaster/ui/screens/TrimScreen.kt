@@ -121,6 +121,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -8974,7 +8975,7 @@ private fun SingleOrFocusedPlayerContent(
                         )
                     } else emptyMap()
                     val fallbackMuxedUrl = holder.youtubeQualities.firstOrNull { it.isMuxed }?.videoUrl
-                    val initialAudioTracks = buildList {
+                    val initialAudioTracks = buildList<CastTrackInfo> {
                         var idx = 0
                         holder.tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.forEach { group ->
                             for (i in 0 until group.length) {
@@ -8996,7 +8997,7 @@ private fun SingleOrFocusedPlayerContent(
                             }
                         }
                     }
-                    val initialSubtitleTracks = buildList {
+                    val initialSubtitleTracks = buildList<CastTrackInfo> {
                         var idx = 0
                         holder.tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.forEach { group ->
                             for (i in 0 until group.length) {
@@ -9017,7 +9018,7 @@ private fun SingleOrFocusedPlayerContent(
                                 idx++
                             }
                         }
-                        if (extSub != null && none { it.name == extSub.label }) {
+                        if (extSub != null && this.none { track: CastTrackInfo -> track.name == extSub.label }) {
                             add(
                                 CastTrackInfo(
                                     id = idx.toLong(),
