@@ -235,6 +235,11 @@ class DlnaController(private val context: Context) {
             return@withContext Result.success(Unit)
         }
 
+        // Vestel PF9090 ve bazı Smart TV'ler SetAVTransportURI sonrası akışı açarken 300-500ms boyunca Play'e 500 dönebilir
+        delay(400L)
+        val retryWithSpeed = sendSoapActionDetailed(controlUrl, AV_TRANSPORT_SERVICE, "Play", bodyWithSpeed)
+        if (retryWithSpeed.success) return@withContext Result.success(Unit)
+
         // Bazı eski renderer'lar <Speed>1</Speed> yerine Speed etiketsiz Play kabul eder
         val bodyNoSpeed = """
             <u:Play xmlns:u="$AV_TRANSPORT_SERVICE">

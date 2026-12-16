@@ -9,6 +9,8 @@ import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.FFmpegSession
 import com.arthenica.ffmpegkit.ReturnCode
+import androidx.media3.common.C
+import com.example.muxmaster.data.DriveStreamResolver
 import com.example.muxmaster.data.YouTubeResolver
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -994,6 +996,57 @@ class ZeroCopyCastServer(private val context: Context) {
         media: MediaSource.ContentUri,
         keepAlive: Boolean
     ): Boolean {
+        if (DriveStreamResolver.isCloudSafUri(media.uri)) {
+            val cloudServed = runCatching {
+                val session = DriveStreamResolver.session(context, media.uri)
+                session.ensureOpen()
+                val total = session.totalLength.takeIf { it > 0L } ?: media.sizeBytes
+                if (total > 0L) {
+                    val range = parseRangeHeader(req.rangeHeader, total)
+                    if (req.rangeHeader != null && range == null) {
+                        send416(client, total, keepAlive)
+                        return keepAlive
+                    }
+                    val start = range?.first ?: 0L
+                    val end = range?.second ?: (total - 1L)
+                    val contentLength = end - start + 1L
+                    val isPartial = range != null
+                    sendMediaHeaders(
+                        client = client,
+                        isPartial = isPartial,
+                        mimeType = media.mimeType,
+                        contentLength = contentLength,
+                        start = start,
+                        end = end,
+                        total = total,
+                        keepAlive = keepAlive
+                    )
+                    if (req.method != "HEAD" && contentLength > 0L) {
+                        val buf = ByteArray(TRANSFER_BUFFER_SIZE)
+                        var pos = start
+                        var remaining = contentLength
+                        while (remaining > 0L && running.get() && client.isOpen) {
+                            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                            val n = session.readAt(pos, buf, 0, toRead)
+                            if (n == C.RESULT_END_OF_INPUT || n <= 0) break
+                            writeAll(client, buf, 0, n)
+                            pos += n
+                            remaining -= n
+                            totalBytesTransferred.addAndGet(n.toLong())
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }.getOrElse { e ->
+                if (e is IOException && !running.get()) throw e
+                Log.w(TAG, "CloudSAF stream fallback for ${media.uri}: ${e.message}")
+                false
+            }
+            if (cloudServed) return keepAlive
+        }
+
         val pfd: ParcelFileDescriptor? = runCatching {
             context.contentResolver.openFileDescriptor(media.uri, "r")
         }.getOrNull()
@@ -1105,6 +1158,18 @@ class ZeroCopyCastServer(private val context: Context) {
             conn = openRemoteConnection(targetUrl, req.method, req.rangeHeader, customHeaders)
             var finalUrl = conn.url?.toString() ?: targetUrl
             var status = conn.responseCode
+            if (status == 403 && YouTubeResolver.isYouTubeStreamUrl(targetUrl)) {
+                conn.disconnect()
+                val stripped = customHeaders.filterKeys {
+                    !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true)
+                }
+                conn = openRemoteConnection(targetUrl, req.method, req.rangeHeader, stripped)
+                finalUrl = conn.url?.toString() ?: targetUrl
+                status = conn.responseCode
+            }
+            if (status !in 200..299) {
+                Log.w(TAG, "serveRemoteUrl ${req.method} upstream HTTP $status for ${targetUrl.take(120)}")
+            }
             var rawContentType = conn.contentType ?: fallbackMimeType
             var contentLength = conn.contentLengthLong
             var contentRange = conn.getHeaderField("Content-Range")
@@ -1493,6 +1558,13 @@ class ZeroCopyCastServer(private val context: Context) {
     }
 
     private fun queryContentLength(uri: Uri): Long {
+        if (DriveStreamResolver.isCloudSafUri(uri)) {
+            runCatching {
+                val s = DriveStreamResolver.session(context, uri)
+                s.ensureOpen()
+                if (s.totalLength > 0L) return s.totalLength
+            }
+        }
         runCatching {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
                 if (c.moveToFirst()) {

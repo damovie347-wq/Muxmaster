@@ -286,12 +286,15 @@ object YouTubeResolver {
             url.contains("/c/ANDROID", ignoreCase = true)
     }
 
-    fun userAgentForStreamUrl(url: String?): String = when {
-        url == null -> USER_AGENT
-        isAndroidVrStreamUrl(url) -> ANDROID_VR_UA
-        url.contains("c=IOS", ignoreCase = true) || url.contains("/c/IOS", ignoreCase = true) -> IOS_UA
-        url.contains("c=ANDROID", ignoreCase = true) || url.contains("/c/ANDROID", ignoreCase = true) -> ANDROID_UA
-        else -> USER_AGENT
+    fun userAgentForStreamUrl(url: String?): String {
+        if (url == null) return USER_AGENT
+        val decoded = Uri.decode(url)
+        return when {
+            isAndroidVrStreamUrl(decoded) -> ANDROID_VR_UA
+            decoded.contains("c=IOS", ignoreCase = true) || decoded.contains("/c/IOS", ignoreCase = true) -> IOS_UA
+            decoded.contains("c=ANDROID", ignoreCase = true) || decoded.contains("/c/ANDROID", ignoreCase = true) -> ANDROID_UA
+            else -> USER_AGENT
+        }
     }
 
     fun needsYoutubeReferer(url: String?): Boolean = !isMobileClientStreamUrl(url)
@@ -311,16 +314,31 @@ object YouTubeResolver {
     fun buildStreamHeaders(url: String?, existingHeaders: Map<String, String> = emptyMap()): Map<String, String> {
         if (!isYouTubeStreamUrl(url)) return existingHeaders
         val merged = LinkedHashMap<String, String>()
+        var existingUa: String? = null
         for ((k, v) in existingHeaders) {
-            if (!k.equals("User-Agent", ignoreCase = true) &&
-                !k.equals("Referer", ignoreCase = true) &&
+            if (k.equals("User-Agent", ignoreCase = true)) {
+                existingUa = v
+            } else if (!k.equals("Referer", ignoreCase = true) &&
                 !k.equals("Origin", ignoreCase = true)
             ) {
                 merged[k] = v
             }
         }
-        merged["User-Agent"] = userAgentForStreamUrl(url)
-        if (needsYoutubeReferer(url)) {
+        val explicitClientUrl = url != null && (
+            isAndroidVrStreamUrl(url) ||
+                url.contains("c=IOS", ignoreCase = true) ||
+                url.contains("/c/IOS", ignoreCase = true) ||
+                url.contains("c=ANDROID", ignoreCase = true) ||
+                url.contains("/c/ANDROID", ignoreCase = true)
+            )
+        val chosenUa = if (explicitClientUrl || existingUa.isNullOrBlank()) {
+            userAgentForStreamUrl(url)
+        } else {
+            existingUa
+        }
+        merged["User-Agent"] = chosenUa
+        val isMobileUa = chosenUa == IOS_UA || chosenUa == ANDROID_UA || chosenUa == ANDROID_VR_UA
+        if (!isMobileUa && needsYoutubeReferer(url)) {
             merged["Referer"] = "https://www.youtube.com/"
             merged["Origin"] = "https://www.youtube.com"
         }
@@ -411,7 +429,8 @@ object YouTubeResolver {
     private data class VrResult(
         val title: String?,
         val formats: List<VrRawFormat>,
-        val hlsUrl: String? = null
+        val hlsUrl: String? = null,
+        val isLive: Boolean = false
     )
 
     fun resolve(rawUrl: String, forceRefreshVisitor: Boolean = false): YouTubeStreamResult {
@@ -534,10 +553,16 @@ object YouTubeResolver {
             "yt:$videoId:a:${it.format?.name.orEmpty()}_${it.averageBitrate.coerceAtLeast(0)}"
         }
 
-        val hls = info?.hlsUrl?.takeIf { it.isNotBlank() }
-            ?: ios?.hlsUrl?.takeIf { it.isNotBlank() }
-            ?: vr?.hlsUrl?.takeIf { it.isNotBlank() }
-            ?: androidFallback?.hlsUrl?.takeIf { it.isNotBlank() }
+        val hlsCandidates = listOfNotNull(
+            ios?.hlsUrl?.takeIf { it.isNotBlank() },
+            vr?.hlsUrl?.takeIf { it.isNotBlank() },
+            info?.hlsUrl?.takeIf { it.isNotBlank() },
+            androidFallback?.hlsUrl?.takeIf { it.isNotBlank() }
+        ).distinct()
+        val hls = hlsCandidates.firstOrNull()
+        val isLiveStream = (vr?.isLive == true || ios?.isLive == true || androidFallback?.isLive == true ||
+            info?.streamType == org.schabi.newpipe.extractor.stream.StreamType.LIVE_STREAM ||
+            info?.streamType == org.schabi.newpipe.extractor.stream.StreamType.AUDIO_LIVE_STREAM)
 
         val byKey = LinkedHashMap<String, YouTubeQuality>()
 
@@ -684,6 +709,7 @@ object YouTubeResolver {
                 .filter { it.isVideo && it.isMuxed && it.url.isNotBlank() }
                 .sortedWith(
                     compareBy<VrRawFormat> { if (containerExtensionForUrl(it.url) == "mp4") 0 else 1 }
+                        .thenByDescending { isMobileClientStreamUrl(it.url) }
                         .thenByDescending { it.height }
                         .thenByDescending { it.bitrateBps }
                 )
@@ -704,18 +730,10 @@ object YouTubeResolver {
             .map { q ->
                 val resolvedFallbackMuxed = q.fallbackMuxedUrl
                     ?: if (q.isMuxed && !q.isHls) q.videoUrl else (bestMuxedMp4Url ?: hls)
-                if (!hls.isNullOrBlank() && !q.isHls) {
-                    q.copy(
-                        fallbackPairs = q.fallbackPairs + YouTubeStreamPair(hls, null, isMuxed = true, isHls = true),
-                        hlsManifestUrl = q.hlsManifestUrl ?: hls,
-                        fallbackMuxedUrl = resolvedFallbackMuxed
-                    )
-                } else {
-                    q.copy(
-                        hlsManifestUrl = q.hlsManifestUrl ?: hls,
-                        fallbackMuxedUrl = resolvedFallbackMuxed
-                    )
-                }
+                q.copy(
+                    hlsManifestUrl = q.hlsManifestUrl ?: hls,
+                    fallbackMuxedUrl = resolvedFallbackMuxed
+                )
             }
             .sortedWith(
                 compareByDescending<YouTubeQuality> { it.height }
@@ -725,11 +743,20 @@ object YouTubeResolver {
             )
             .toMutableList()
 
-        if (list.isEmpty() && hls != null) {
+        if ((list.isEmpty() || isLiveStream) && hls != null) {
+            if (isLiveStream) list.clear()
+            val hlsFallbacks = hlsCandidates.drop(1).map { altHls ->
+                YouTubeStreamPair(
+                    videoUrl = altHls,
+                    audioUrl = null,
+                    isMuxed = true,
+                    isHls = true
+                )
+            }
             list.add(
                 YouTubeQuality(
-                    label = "Otomatik (HLS)",
-                    shortLabel = "Oto HLS",
+                    label = if (isLiveStream) "Canlı Yayın (HLS)" else "Otomatik (HLS)",
+                    shortLabel = if (isLiveStream) "Canlı HLS" else "Oto HLS",
                     height = 1080,
                     fps = 30,
                     codec = "HLS",
@@ -739,6 +766,7 @@ object YouTubeResolver {
                     isMuxed = true,
                     isHls = true,
                     hwSupported = true,
+                    fallbackPairs = hlsFallbacks,
                     hlsManifestUrl = hls
                 )
             )
@@ -968,7 +996,12 @@ object YouTubeResolver {
             if (conn.responseCode !in 200..299) return null
             val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val json = JSONObject(raw)
-            val title = json.optJSONObject("videoDetails")?.optString("title")
+            val videoDetails = json.optJSONObject("videoDetails")
+            val title = videoDetails?.optString("title")
+            val isLive = videoDetails?.optBoolean("isLive", false) == true ||
+                videoDetails?.optBoolean("isLiveContent", false) == true &&
+                json.optJSONObject("streamingData")?.optString("hlsManifestUrl").orEmpty().isNotBlank() &&
+                json.optJSONObject("streamingData")?.optJSONArray("formats") == null
             val streamingData = json.optJSONObject("streamingData")
             if (streamingData == null) {
                 if (!forceRefreshVisitor) return fetchInnertubeFormats(videoId, client, forceRefreshVisitor = true)
@@ -1022,7 +1055,7 @@ object YouTubeResolver {
             }
             parseArr(streamingData.optJSONArray("adaptiveFormats"), isMuxed = false)
             parseArr(streamingData.optJSONArray("formats"), isMuxed = true)
-            VrResult(title = title, formats = list, hlsUrl = hlsUrl)
+            VrResult(title = title, formats = list, hlsUrl = hlsUrl, isLive = isLive)
         } finally {
             conn.disconnect()
         }

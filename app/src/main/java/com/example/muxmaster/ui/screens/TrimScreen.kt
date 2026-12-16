@@ -3041,7 +3041,7 @@ internal fun TrackMenuButtons(
                 leadingIcon = { TickIcon(audioAuto) },
                 onClick = { auto(C.TRACK_TYPE_AUDIO); audioMenu = false }
             )
-            val hideSingleYtGroup = youtubeAudioTracks.isNotEmpty() && syncState.externalAudios.isEmpty() && audioGroups.sumOf { it.length } <= 1
+            val hideSingleYtGroup = youtubeAudioTracks.isNotEmpty() && syncState.externalAudios.isEmpty()
             var n = 0
             if (!hideSingleYtGroup) audioGroups.forEach { g ->
                 for (i in 0 until g.length) {
@@ -6470,6 +6470,7 @@ internal class SlotPlayerHolder(
     private var youtubeFallbackCount: Int = 0
     private var youtubeTriedDirectHttp: Boolean = false
     private var youtubePairTryIndex: Int = 0
+    private var youtubeUserSelectedQuality: Boolean = false
 
     /**
      * Videonun GERÇEK kare zamanlaması (konteynerdeki Format.frameRate'ten okunur).
@@ -6646,7 +6647,7 @@ internal class SlotPlayerHolder(
                     PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
                     PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
                 )
-                if (isDecoderErr && youtubeFallbackCount < 3) {
+                if (isDecoderErr && !youtubeUserSelectedQuality && youtubeFallbackCount < 3) {
                     val current = youtubeQualities.firstOrNull { it.label == selectedQualityLabel }
                     val curHeight = current?.height ?: 2160
                     val fallback = youtubeQualities.firstOrNull { q ->
@@ -6681,7 +6682,7 @@ internal class SlotPlayerHolder(
                     }
                 }
                 val curQuality = youtubeQualities.firstOrNull { it.label == selectedQualityLabel }
-                if (!isDecoderErr && curQuality != null) {
+                if (curQuality != null && (!isDecoderErr || youtubeUserSelectedQuality)) {
                     if (youtubePairTryIndex < curQuality.fallbackPairs.size) {
                         val pair = curQuality.fallbackPairs[youtubePairTryIndex++]
                         errorText = null
@@ -6730,8 +6731,14 @@ internal class SlotPlayerHolder(
                         }
                         youtubeQualities = refreshed.qualities
                         val picked = refreshed.qualities.firstOrNull { it.height == prevHeight && it.codec == prevCodec }
-                            ?: refreshed.qualities.firstOrNull { it.height == prevHeight && it.hwSupported }
-                            ?: YouTubeResolver.pickDefaultQuality(refreshed.qualities, youtubeHdrPrefState.value)
+                            ?: if (youtubeUserSelectedQuality) {
+                                refreshed.qualities.firstOrNull { it.height == prevHeight }
+                                    ?: refreshed.qualities.minByOrNull { kotlin.math.abs(it.height - prevHeight) }
+                                    ?: YouTubeResolver.pickDefaultQuality(refreshed.qualities, youtubeHdrPrefState.value)
+                            } else {
+                                refreshed.qualities.firstOrNull { it.height == prevHeight && it.hwSupported }
+                                    ?: YouTubeResolver.pickDefaultQuality(refreshed.qualities, youtubeHdrPrefState.value)
+                            }
                         youtubePairTryIndex = 0
                         youtubeTriedDirectHttp = false
                         selectedQualityLabel = picked.label
@@ -6745,7 +6752,7 @@ internal class SlotPlayerHolder(
                     return
                 }
                 // Yeniden çözmeye rağmen aynı akış yine Source/IO hatası verirse bir alt uyumlu kaliteye düş
-                if (youtubeFallbackCount < 3) {
+                if (!youtubeUserSelectedQuality && youtubeFallbackCount < 3) {
                     val current = youtubeQualities.firstOrNull { it.label == selectedQualityLabel }
                     val curHeight = current?.height ?: 4320
                     val lowerFallback = youtubeQualities.firstOrNull { q ->
@@ -6933,6 +6940,7 @@ internal class SlotPlayerHolder(
         youtubeFallbackCount = 0
         youtubeTriedDirectHttp = false
         youtubePairTryIndex = 0
+        youtubeUserSelectedQuality = false
         loadStartedAt = android.os.SystemClock.elapsedRealtime()
 
         resetZoom()
@@ -7220,6 +7228,7 @@ internal class SlotPlayerHolder(
         if (released || selectedQualityLabel == q.label) return
         val resumePos = currentAccuratePosition().coerceAtLeast(0L)
         val resumePlay = player.playWhenReady
+        youtubeUserSelectedQuality = true
         selectedQualityLabel = q.label
         selectedQualityShort = q.shortLabel
         buffering = true
@@ -9221,15 +9230,17 @@ private fun SingleOrFocusedPlayerContent(
                         )
                     } else emptyMap()
                     val bestMuxedUrl = if (holder.isYouTube) {
-                        holder.youtubeQualities
-                            .filter { it.isMuxed && !it.isHls && it.videoUrl.isNotBlank() }
-                            .sortedWith(
-                                compareByDescending<YouTubeQuality> { it.codec == "H.264" }
-                                    .thenByDescending { YouTubeResolver.isMobileClientStreamUrl(it.videoUrl) }
-                                    .thenByDescending { it.height }
-                                    .thenByDescending { it.bitrateBps }
-                            )
-                            .firstOrNull()?.videoUrl
+                        selectedQ?.fallbackMuxedUrl?.takeIf { !it.contains("manifest.googlevideo.com", ignoreCase = true) }
+                            ?: rawSelectedQ?.fallbackMuxedUrl?.takeIf { !it.contains("manifest.googlevideo.com", ignoreCase = true) }
+                            ?: holder.youtubeQualities
+                                .filter { it.isMuxed && !it.isHls && it.videoUrl.isNotBlank() }
+                                .sortedWith(
+                                    compareByDescending<YouTubeQuality> { it.codec == "H.264" }
+                                        .thenByDescending { YouTubeResolver.isMobileClientStreamUrl(it.videoUrl) }
+                                        .thenByDescending { it.height }
+                                        .thenByDescending { it.bitrateBps }
+                                )
+                                .firstOrNull()?.videoUrl
                             ?: selectedQ?.fallbackMuxedUrl
                             ?: rawSelectedQ?.fallbackMuxedUrl
                     } else null
