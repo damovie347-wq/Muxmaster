@@ -795,6 +795,31 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                         }
                     }
 
+                    if (!usedSmart && preciseCut) {
+                        val hasAudio = withContext(Dispatchers.IO) {
+                            (probeCache[video.uri.toString()] ?: TrackProber.probe(video.cachePath))
+                                .audioStreams.isNotEmpty()
+                        }
+                        MuxForegroundService.update(app, 0, "Kare hassas kesim yapılıyor…")
+                        val accOk = singleCutFrameAccurate(
+                            video = video,
+                            startSec = startSec,
+                            endSec = endSec,
+                            hasAudio = hasAudio,
+                            tempOutput = tempOutput
+                        ) { pct ->
+                            trimProgress = pct
+                            MuxForegroundService.update(app, pct, "Kare hassas kesim… %$pct")
+                        }
+                        if (accOk) {
+                            usedSmart = true
+                            rc = 0
+                        } else {
+                            runCatching { tempOutput.delete() }
+                            trimProgress = 0
+                        }
+                    }
+
                     if (!usedSmart) {
                         val durationSec = (endSec - snappedStartSec).coerceAtLeast(0.001)
                         val argList = mutableListOf(
@@ -1124,6 +1149,16 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
         tempOutput: File
     ): Boolean {
         if (keep.isEmpty()) return false
+        if (preciseCut) {
+            val hasAudio = withContext(Dispatchers.IO) {
+                (probeCache[video.uri.toString()] ?: TrackProber.probe(video.cachePath))
+                    .audioStreams.isNotEmpty()
+            }
+            if (buildMultiCutFrameAccurate(video, keep, hasAudio, tempOutput)) {
+                return true
+            }
+            runCatching { tempOutput.delete() }
+        }
         val dir = workDir()
         val stamp = System.currentTimeMillis()
         val parts = mutableListOf<File>()
@@ -1252,6 +1287,124 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
             "-i", listFile.absolutePath
         ) + maps.toTypedArray() + tailFlags.toTypedArray()
         return runFfmpegAsync(concatArgs, totalMs) { }
+    }
+
+    /**
+     * Tek aralık için kare/milisaniye hassasiyetinde kesim (trim/atrim + setpts=PTS-STARTPTS).
+     */
+    private suspend fun singleCutFrameAccurate(
+        video: VideoFile,
+        startSec: Double,
+        endSec: Double,
+        hasAudio: Boolean,
+        tempOutput: File,
+        onProgress: (Int) -> Unit
+    ): Boolean {
+        val durSec = (endSec - startSec).coerceAtLeast(0.001)
+        val totalMs = (durSec * 1000.0).toLong().coerceAtLeast(1L)
+        val canX264 = if (video.isAudioOnly) false else withContext(Dispatchers.IO) { hasLibx264() }
+
+        val filter = buildString {
+            if (!video.isAudioOnly) {
+                append("[0:v:0]trim=start=").append(fmt3(startSec))
+                append(":end=").append(fmt3(endSec))
+                append(",setpts=PTS-STARTPTS[outv]")
+            }
+            if (hasAudio) {
+                if (!video.isAudioOnly) append(";")
+                append("[0:a:0]atrim=start=").append(fmt3(startSec))
+                append(":end=").append(fmt3(endSec))
+                append(",asetpts=PTS-STARTPTS[outa]")
+            }
+        }
+
+        val argList = mutableListOf("-y", "-i", video.cachePath, "-filter_complex", filter)
+        if (!video.isAudioOnly) {
+            argList += listOf("-map", "[outv]")
+            if (canX264) {
+                argList += listOf("-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p")
+            } else {
+                argList += listOf("-c:v", "mpeg4", "-q:v", "3")
+            }
+        }
+        if (hasAudio) {
+            argList += listOf("-map", "[outa]", "-c:a", "aac", "-b:a", "192k")
+        }
+        argList += listOf("-avoid_negative_ts", "make_zero")
+        if (tempOutput.extension.equals("mp4", ignoreCase = true) || tempOutput.extension.equals("m4v", ignoreCase = true)) {
+            argList += listOf("-movflags", "+faststart")
+        }
+        argList += tempOutput.absolutePath
+
+        val rc = runFfmpegAsync(argList.toTypedArray(), totalMs, onProgress)
+        return rc == 0 && tempOutput.exists() && tempOutput.length() > 0L
+    }
+
+    /**
+     * Çoklu kesim için kare/milisaniye hassasiyetinde kesim ve birleştirme:
+     * Her korunacak parça `trim`/`atrim` + `setpts=PTS-STARTPTS`/`asetpts=PTS-STARTPTS`
+     * ile tam milisaniye sınırından kesilir ve `concat` filtresiyle tek geçişte birleştirilir.
+     */
+    private suspend fun buildMultiCutFrameAccurate(
+        video: VideoFile,
+        keep: List<TimeRange>,
+        hasAudio: Boolean,
+        tempOutput: File
+    ): Boolean {
+        if (keep.isEmpty()) return false
+        if (video.isAudioOnly && !hasAudio) return false
+        val totalMs = keep.sumOf { it.durationMs }.coerceAtLeast(1L)
+        val canX264 = if (video.isAudioOnly) false else withContext(Dispatchers.IO) { hasLibx264() }
+
+        val filter = buildString {
+            val concatInputs = StringBuilder()
+            keep.forEachIndexed { idx, r ->
+                val s = fmt3(r.startMs / 1000.0)
+                val e = fmt3(r.endMs / 1000.0)
+                if (!video.isAudioOnly) {
+                    append("[0:v:0]trim=start=").append(s).append(":end=").append(e)
+                    append(",setpts=PTS-STARTPTS[v").append(idx).append("];")
+                    concatInputs.append("[v").append(idx).append("]")
+                }
+                if (hasAudio) {
+                    append("[0:a:0]atrim=start=").append(s).append(":end=").append(e)
+                    append(",asetpts=PTS-STARTPTS[a").append(idx).append("];")
+                    concatInputs.append("[a").append(idx).append("]")
+                }
+            }
+            val vCount = if (video.isAudioOnly) 0 else 1
+            val aCount = if (hasAudio) 1 else 0
+            append(concatInputs)
+            append("concat=n=").append(keep.size)
+            append(":v=").append(vCount)
+            append(":a=").append(aCount)
+            if (vCount == 1) append("[outv]")
+            if (aCount == 1) append("[outa]")
+        }
+
+        val argList = mutableListOf("-y", "-i", video.cachePath, "-filter_complex", filter)
+        if (!video.isAudioOnly) {
+            argList += listOf("-map", "[outv]")
+            if (canX264) {
+                argList += listOf("-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p")
+            } else {
+                argList += listOf("-c:v", "mpeg4", "-q:v", "3")
+            }
+        }
+        if (hasAudio) {
+            argList += listOf("-map", "[outa]", "-c:a", "aac", "-b:a", "192k")
+        }
+        argList += listOf("-avoid_negative_ts", "make_zero")
+        if (tempOutput.extension.equals("mp4", ignoreCase = true) || tempOutput.extension.equals("m4v", ignoreCase = true)) {
+            argList += listOf("-movflags", "+faststart")
+        }
+        argList += tempOutput.absolutePath
+
+        val rc = runFfmpegAsync(argList.toTypedArray(), totalMs) { pct ->
+            trimProgress = pct.coerceIn(0, 98)
+            MuxForegroundService.update(app, trimProgress, "Kare hassas kesim… %$trimProgress")
+        }
+        return rc == 0 && tempOutput.exists() && tempOutput.length() > 0L
     }
 
     /**

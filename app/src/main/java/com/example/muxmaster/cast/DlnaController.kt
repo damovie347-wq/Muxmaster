@@ -2,6 +2,7 @@ package com.example.muxmaster.cast
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import android.util.Log
 import android.util.Xml
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -153,8 +154,9 @@ class DlnaController(private val context: Context) {
         mediaUrl: String,
         title: String,
         mimeType: String,
-        subtitleUrl: String? = null
-    ): Boolean = setAVTransportURIResult(device, mediaUrl, title, mimeType, subtitleUrl).isSuccess
+        subtitleUrl: String? = null,
+        mediaSizeBytes: Long? = null
+    ): Boolean = setAVTransportURIResult(device, mediaUrl, title, mimeType, subtitleUrl, mediaSizeBytes).isSuccess
 
     /**
      * Vestel PF9090 ve diğer DLNA TV'ler için önce sessizce `Stop` dener,
@@ -166,20 +168,22 @@ class DlnaController(private val context: Context) {
         mediaUrl: String,
         title: String,
         mimeType: String,
-        subtitleUrl: String? = null
+        subtitleUrl: String? = null,
+        mediaSizeBytes: Long? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val controlUrl = device.controlUrl
             ?: return@withContext Result.failure(IllegalStateException("DLNA kontrol adresi (controlURL) bulunamadı"))
 
         // Önceki oturumdan kalan kilidi temizlemek için sessizce Stop dene
         runCatching { stop(device) }
+        delay(150L)
 
         // Vestel PF9090 ve katı UPnP TV'ler için kademeli DIDL-Lite uyumluluk denemeleri:
         // 1) Tam DLNA bayrakları + altyazı, 2) Basit MIME + altyazısız, 3) Genel wildcard (*), 4) Boş metadata
         val metadataCandidates = listOf(
-            buildDidlLiteMetadata(title, mediaUrl, mimeType, subtitleUrl, includeDlnaFeatures = true),
-            buildDidlLiteMetadata(title, mediaUrl, mimeType, subtitleUrl = null, includeDlnaFeatures = false),
-            buildDidlLiteMetadata(title, mediaUrl, mimeType = "*", subtitleUrl = null, includeDlnaFeatures = false),
+            buildDidlLiteMetadata(title, mediaUrl, mimeType, subtitleUrl, includeDlnaFeatures = true, mediaSizeBytes = mediaSizeBytes),
+            buildDidlLiteMetadata(title, mediaUrl, mimeType, subtitleUrl = null, includeDlnaFeatures = false, mediaSizeBytes = mediaSizeBytes),
+            buildDidlLiteMetadata(title, mediaUrl, mimeType = "*", subtitleUrl = null, includeDlnaFeatures = false, mediaSizeBytes = mediaSizeBytes),
             ""
         ).distinct()
 
@@ -448,18 +452,22 @@ class DlnaController(private val context: Context) {
             </s:Envelope>
         """.trimIndent()
 
+        val payload = envelope.toByteArray(StandardCharsets.UTF_8)
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(controlUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 4000
-                readTimeout = 4000
+                connectTimeout = 5000
+                readTimeout = 6000
                 doOutput = true
+                setFixedLengthStreamingMode(payload.size)
                 setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
                 setRequestProperty("SOAPACTION", "\"$serviceType#$actionName\"")
+                setRequestProperty("User-Agent", "UPnP/1.0 DLNADOC/1.50 MuxMaster/1.0")
+                setRequestProperty("Connection", "close")
             }
             conn.outputStream.use { os ->
-                os.write(envelope.toByteArray(StandardCharsets.UTF_8))
+                os.write(payload)
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -476,6 +484,7 @@ class DlnaController(private val context: Context) {
                     if (!upnpDesc.isNullOrBlank()) append(": $upnpDesc")
                     else if (!faultStr.isNullOrBlank()) append(": $faultStr")
                 }
+                Log.w("DlnaController", "SOAP $actionName failed ($detail): ${respText.orEmpty().take(500)}")
                 SoapResult(success = false, errorReason = detail)
             }
         } catch (e: Exception) {
@@ -490,11 +499,13 @@ class DlnaController(private val context: Context) {
         mediaUrl: String,
         mimeType: String,
         subtitleUrl: String?,
-        includeDlnaFeatures: Boolean = true
+        includeDlnaFeatures: Boolean = true,
+        mediaSizeBytes: Long? = null
     ): String {
         val safeTitle = escapeXml(title)
         val safeUrl = escapeXml(mediaUrl)
         val fourthField = if (includeDlnaFeatures) DLNA_PROTOCOL_FEATURES else "*"
+        val sizeAttr = if (mediaSizeBytes != null && mediaSizeBytes > 0L) " size=\"$mediaSizeBytes\"" else ""
         val hasSub = !subtitleUrl.isNullOrBlank()
         val secNs = if (hasSub) "\n                       xmlns:sec=\"http://www.sec.co.kr/\"" else ""
         val subTag = if (hasSub) {
@@ -514,7 +525,7 @@ class DlnaController(private val context: Context) {
                 <item id="0" parentID="-1" restricted="1">
                     <dc:title>$safeTitle</dc:title>
                     <upnp:class>object.item.videoItem</upnp:class>
-                    <res protocolInfo="http-get:*:$mimeType:$fourthField">$safeUrl</res>
+                    <res$sizeAttr protocolInfo="http-get:*:$mimeType:$fourthField">$safeUrl</res>
                     $subTag
                 </item>
             </DIDL-Lite>

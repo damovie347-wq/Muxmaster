@@ -395,7 +395,8 @@ class UnifiedCastManager(context: Context) {
                     mediaUrl = streamUrl,
                     title = effectiveRequest.title,
                     mimeType = mimeType,
-                    subtitleUrl = subtitleUrl
+                    subtitleUrl = subtitleUrl,
+                    mediaSizeBytes = server.getCurrentMediaSizeBytes()
                 )
                 if (setResult.isFailure) {
                     setResult
