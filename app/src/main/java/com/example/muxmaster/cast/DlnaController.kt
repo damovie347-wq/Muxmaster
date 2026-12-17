@@ -524,6 +524,7 @@ class DlnaController(private val context: Context) {
         val safeTitle = escapeXml(title)
         val safeUrl = escapeXml(mediaUrl)
         val fourthField = if (includeDlnaFeatures) DLNA_PROTOCOL_FEATURES else "*"
+        val sizeAttr = if (contentLengthBytes > 0L) " size=\"$contentLengthBytes\"" else ""
         val hasSub = !subtitleUrl.isNullOrBlank()
         val secNs = if (hasSub) "\n                       xmlns:sec=\"http://www.sec.co.kr/\"" else ""
         val subTag = if (hasSub) {
@@ -543,7 +544,7 @@ class DlnaController(private val context: Context) {
                 <item id="0" parentID="-1" restricted="1">
                     <dc:title>$safeTitle</dc:title>
                     <upnp:class>object.item.videoItem</upnp:class>
-                    <res protocolInfo="http-get:*:$mimeType:$fourthField"${if (contentLengthBytes > 0L) " size="$contentLengthBytes"" else ""}>$safeUrl</res>
+                    <res protocolInfo="http-get:*:$mimeType:$fourthField"$sizeAttr>$safeUrl</res>
                     $subTag
                 </item>
             </DIDL-Lite>

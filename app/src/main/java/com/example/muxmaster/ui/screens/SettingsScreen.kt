@@ -3,6 +3,7 @@ package com.example.muxmaster.ui.screens
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import androidx.compose.runtime.collectAsState
 import com.example.muxmaster.cast.CastDiagLogger
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.ui.text.font.FontFamily
