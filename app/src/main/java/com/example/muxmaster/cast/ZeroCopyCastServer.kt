@@ -145,6 +145,9 @@ class ZeroCopyCastServer(private val context: Context) {
     private val activeRemuxSessions = ConcurrentHashMap<Long, FFmpegSession>()
     private val remuxIdCounter = AtomicLong(0L)
     private val lastRemuxFailed = AtomicBoolean(false)
+    @Volatile
+    var lastHlsIsFmp4: Boolean = false
+        private set
 
     @Volatile
     var onRemuxFailed: (() -> Unit)? = null
@@ -212,6 +215,7 @@ class ZeroCopyCastServer(private val context: Context) {
 
         cancelAllRemuxSessions()
         lastRemuxFailed.set(false)
+        lastHlsIsFmp4 = false
 
         totalBytesTransferred.set(0L)
         lastRateSampleBytes.set(0L)
@@ -408,6 +412,7 @@ class ZeroCopyCastServer(private val context: Context) {
     fun clearMedia() {
         cancelAllRemuxSessions()
         lastRemuxFailed.set(false)
+        lastHlsIsFmp4 = false
         currentMedia = null
         currentSubtitleVtt = null
         totalBytesTransferred.set(0L)
@@ -1136,11 +1141,7 @@ class ZeroCopyCastServer(private val context: Context) {
 
             if (req.method == "HEAD" || status !in 200..299) {
                 val isErrorStatus = status !in 200..299
-                val headCt = if (isHlsUrl(finalUrl) || rawContentType.contains("mpegurl", ignoreCase = true)) {
-                    "application/vnd.apple.mpegurl"
-                } else {
-                    rawContentType
-                }
+                val headCt = resolveProxyContentType(finalUrl, rawContentType, isManifest = false)
                 val useKeepAlive = !isErrorStatus && keepAlive && contentLength >= 0L
                 val headerStr = buildString {
                     val reason = if (status == 206) "Partial Content" else conn.responseMessage ?: "OK"
@@ -1164,6 +1165,7 @@ class ZeroCopyCastServer(private val context: Context) {
                     append("Connection: ").append(if (useKeepAlive) "keep-alive" else "close").append("\r\n\r\n")
                 }
                 writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
+                CastDiagLogger.log("PROXY", "RES ${req.method} ${req.path} ext=${guessExtForLog(finalUrl)} status=$status ct=$headCt len=$contentLength")
                 return useKeepAlive
             }
 
@@ -1192,8 +1194,15 @@ class ZeroCopyCastServer(private val context: Context) {
             if (isManifest) {
                 val manifestBytes = readUpTo(pushback, MAX_HLS_MANIFEST_BYTES)
                 val manifestText = String(manifestBytes, StandardCharsets.UTF_8)
+                if (manifestText.contains("#EXT-X-MAP:", ignoreCase = true) ||
+                    manifestText.contains(".m4s", ignoreCase = true) ||
+                    manifestText.contains("format=fmp4", ignoreCase = true)
+                ) {
+                    lastHlsIsFmp4 = true
+                }
                 val rewritten = rewriteHlsManifest(manifestText, finalUrl)
                 val outBytes = rewritten.toByteArray(StandardCharsets.UTF_8)
+                CastDiagLogger.log("PROXY", "RES GET ${req.path} ext=.m3u8 status=200 ct=application/vnd.apple.mpegurl fmp4=$lastHlsIsFmp4 bytes=${outBytes.size}")
                 val headerStr = buildString {
                     append("HTTP/1.1 200 OK\r\n")
                     append("Content-Type: application/vnd.apple.mpegurl\r\n")
@@ -1208,11 +1217,13 @@ class ZeroCopyCastServer(private val context: Context) {
                 return keepAlive
             }
 
+            val finalContentType = resolveProxyContentType(finalUrl, rawContentType, isManifest = false)
+            CastDiagLogger.log("PROXY", "RES GET ${req.path} ext=${guessExtForLog(finalUrl)} status=$status ct=$finalContentType len=$contentLength")
             val useKeepAlive = keepAlive && contentLength >= 0L
             val headerStr = buildString {
                 val reason = if (status == 206) "Partial Content" else conn.responseMessage ?: "OK"
                 append("HTTP/1.1 $status $reason\r\n")
-                append("Content-Type: $rawContentType\r\n")
+                append("Content-Type: $finalContentType\r\n")
                 appendCorsHeaders()
                 append("Accept-Ranges: $acceptRanges\r\n")
                 if (contentLength >= 0L) {
@@ -1269,7 +1280,7 @@ class ZeroCopyCastServer(private val context: Context) {
             when {
                 trimmed.isEmpty() -> line
                 trimmed.startsWith("#") -> {
-                    if (line.contains("URI=\"")) {
+                    if (line.contains("URI=\"", ignoreCase = true)) {
                         URI_ATTR_REGEX.replace(line) { m ->
                             "URI=\"${toProxyUrl(m.groupValues[1])}\""
                         }
@@ -1376,6 +1387,7 @@ class ZeroCopyCastServer(private val context: Context) {
 
     private fun StringBuilder.appendCorsHeaders() {
         append("Access-Control-Allow-Origin: ${SrtToVttConverter.CORS_ALLOW_ORIGIN}\r\n")
+        append("Access-Control-Allow-Headers: Range, Content-Type, Origin, Accept\r\n")
         append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n")
     }
 
@@ -1489,6 +1501,40 @@ class ZeroCopyCastServer(private val context: Context) {
             }
         }
         return -1L
+    }
+
+    private fun resolveProxyContentType(url: String, rawContentType: String, isManifest: Boolean): String {
+        if (isManifest || isHlsUrl(url) || rawContentType.contains("mpegurl", ignoreCase = true)) {
+            return "application/vnd.apple.mpegurl"
+        }
+        val clean = rawContentType.substringBefore(';').trim().lowercase(Locale.US)
+        if (clean.isNotEmpty() && clean != "application/octet-stream" && clean != "binary/octet-stream") {
+            return rawContentType
+        }
+        val decoded = Uri.decode(url).lowercase(Locale.US)
+        val pathOnly = url.lowercase(Locale.US).substringBefore('?').substringBefore('#')
+        return when {
+            pathOnly.endsWith(".ts") || decoded.contains("mime=video/mp2t") -> "video/mp2t"
+            pathOnly.endsWith(".m4a") || decoded.contains("mime=audio/mp4") -> "audio/mp4"
+            pathOnly.endsWith(".m4s") || pathOnly.endsWith(".mp4") || pathOnly.endsWith(".m4v") || decoded.contains("mime=video/mp4") -> "video/mp4"
+            pathOnly.endsWith(".webm") || decoded.contains("mime=video/webm") -> "video/webm"
+            else -> rawContentType.ifBlank { "application/octet-stream" }
+        }
+    }
+
+    private fun guessExtForLog(url: String): String {
+        val lower = url.lowercase(Locale.US)
+        val pathOnly = lower.substringBefore('?').substringBefore('#')
+        return when {
+            isHlsUrl(lower) -> ".m3u8"
+            pathOnly.endsWith(".ts") -> ".ts"
+            pathOnly.endsWith(".m4s") -> ".m4s"
+            pathOnly.endsWith(".m4a") -> ".m4a"
+            pathOnly.endsWith(".mp4") -> ".mp4"
+            pathOnly.endsWith(".mkv") -> ".mkv"
+            pathOnly.endsWith(".webm") -> ".webm"
+            else -> "stream"
+        }
     }
 
     private fun isHlsUrl(url: String): Boolean {

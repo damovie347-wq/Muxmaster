@@ -7,6 +7,8 @@ import android.util.Log
 import androidx.mediarouter.media.MediaRouteSelector
 import androidx.mediarouter.media.MediaRouter
 import com.google.android.gms.cast.CastMediaControlIntent
+import com.google.android.gms.cast.HlsSegmentFormat
+import com.google.android.gms.cast.HlsVideoSegmentFormat
 import com.google.android.gms.cast.MediaInfo
 import com.google.android.gms.cast.MediaLoadRequestData
 import com.google.android.gms.cast.MediaMetadata
@@ -249,7 +251,8 @@ class GoogleCastBridge(private val context: Context) {
         subtitleUrl: String?,
         subtitleLanguage: String,
         subtitleLabel: String,
-        startPositionMs: Long
+        startPositionMs: Long,
+        hlsIsFmp4: Boolean = false
     ): Result<Unit> = withContext(Dispatchers.Main.immediate) {
         ensureInitialized()
         val ctx = castContext
@@ -287,7 +290,8 @@ class GoogleCastBridge(private val context: Context) {
             subtitleUrl = subtitleUrl,
             subtitleLanguage = subtitleLanguage,
             subtitleLabel = subtitleLabel,
-            startPositionMs = startPositionMs
+            startPositionMs = startPositionMs,
+            hlsIsFmp4 = hlsIsFmp4
         )
 
         val isLocalProxy = streamUrl.contains("/media") || streamUrl.contains("/remux/") || streamUrl.contains("/hls-proxy")
@@ -469,7 +473,8 @@ class GoogleCastBridge(private val context: Context) {
         subtitleUrl: String?,
         subtitleLanguage: String,
         subtitleLabel: String,
-        startPositionMs: Long
+        startPositionMs: Long,
+        hlsIsFmp4: Boolean = false
     ): MediaLoadRequestData {
         val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
             putString(MediaMetadata.KEY_TITLE, title)
@@ -492,6 +497,18 @@ class GoogleCastBridge(private val context: Context) {
             .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
             .setContentType(mimeType)
             .setMetadata(metadata)
+
+        if (mimeType.equals("application/x-mpegURL", ignoreCase = true) ||
+            mimeType.contains("mpegurl", ignoreCase = true)
+        ) {
+            if (hlsIsFmp4) {
+                mediaInfoBuilder.setHlsSegmentFormat(HlsSegmentFormat.FMP4)
+                mediaInfoBuilder.setHlsVideoSegmentFormat(HlsVideoSegmentFormat.FMP4)
+            } else {
+                mediaInfoBuilder.setHlsSegmentFormat(HlsSegmentFormat.TS)
+                mediaInfoBuilder.setHlsVideoSegmentFormat(HlsVideoSegmentFormat.MPEG2_TS)
+            }
+        }
 
         if (tracks.isNotEmpty()) {
             mediaInfoBuilder.setMediaTracks(tracks)

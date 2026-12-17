@@ -297,12 +297,27 @@ class UnifiedCastManager(context: Context) {
         )
 
         val fallbackTriggered = AtomicBoolean(false)
+        fun isLikelyHlsString(u: String): Boolean {
+            val l = u.lowercase(Locale.US)
+            return guessMimeType(Uri.parse(u)) == "application/x-mpegURL" ||
+                l.contains("hls_variant") ||
+                l.contains("hls_playlist") ||
+                l.contains("manifest/hls")
+        }
+
         fun launchMuxedFallbackIfAvailable(): Boolean {
             if (fallbackMuxed == null || castGeneration.get() != myGen) return false
+            val primaryUrl = effectiveRequest.mediaUri.toString()
+            val primaryIsHls = effectiveRequest.mimeType.equals("application/x-mpegURL", ignoreCase = true) || isLikelyHlsString(primaryUrl)
+            // Aynı HLS URL'sini veya başka bir HLS manifestini sahte video/mp4 etiketiyle tekrar gönderme!
+            if (fallbackMuxed == primaryUrl || (primaryIsHls && isLikelyHlsString(fallbackMuxed))) {
+                CastDiagLogger.log("CAST", "Fallback atlandı: gerçek muxed MP4 URL'si yok (primaryIsHls=$primaryIsHls)")
+                return false
+            }
             if (!fallbackTriggered.compareAndSet(false, true)) return false
             activeFallbackHandler = null
             server.onRemuxFailed = null
-            val fallbackMime = if (guessMimeType(Uri.parse(fallbackMuxed)) == "application/x-mpegURL") {
+            val fallbackMime = if (isLikelyHlsString(fallbackMuxed)) {
                 "application/x-mpegURL"
             } else {
                 "video/mp4"
@@ -378,15 +393,21 @@ class UnifiedCastManager(context: Context) {
 
         val castResult: Result<Unit> = when (device.protocol) {
             CastProtocol.GOOGLE_CAST -> {
+                val castStreamUrl = if (!isDirectUrl && !mimeType.equals("application/x-mpegURL", ignoreCase = true) && streamUrl.endsWith("/media")) {
+                    "$streamUrl?cb=$myGen"
+                } else {
+                    streamUrl
+                }
                 googleCastBridge.castMedia(
                     device = device,
-                    streamUrl = streamUrl,
+                    streamUrl = castStreamUrl,
                     title = effectiveRequest.title,
                     mimeType = mimeType,
                     subtitleUrl = subtitleUrl,
                     subtitleLanguage = effectiveRequest.subtitleLanguage,
                     subtitleLabel = effectiveRequest.subtitleLabel,
-                    startPositionMs = effectiveRequest.startPositionMs
+                    startPositionMs = effectiveRequest.startPositionMs,
+                    hlsIsFmp4 = server.lastHlsIsFmp4
                 )
             }
 
@@ -430,8 +451,12 @@ class UnifiedCastManager(context: Context) {
 
         if (castGeneration.get() != myGen) return Result.success(Unit)
 
-        if (castResult.isFailure && fallbackMuxed != null &&
-            (hasSeparateAudio || effectiveRequest.mediaUri.toString() != fallbackMuxed) &&
+        val primaryUrlStr = effectiveRequest.mediaUri.toString()
+        val primaryIsHlsReq = mimeType.equals("application/x-mpegURL", ignoreCase = true) || isLikelyHlsString(primaryUrlStr)
+        if (castResult.isFailure &&
+            fallbackMuxed != null &&
+            fallbackMuxed != primaryUrlStr &&
+            !(primaryIsHlsReq && isLikelyHlsString(fallbackMuxed)) &&
             fallbackTriggered.compareAndSet(false, true)
         ) {
             activeFallbackHandler = null
