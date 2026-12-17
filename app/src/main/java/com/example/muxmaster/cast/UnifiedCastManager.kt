@@ -407,7 +407,7 @@ class UnifiedCastManager(context: Context) {
                     subtitleLanguage = effectiveRequest.subtitleLanguage,
                     subtitleLabel = effectiveRequest.subtitleLabel,
                     startPositionMs = effectiveRequest.startPositionMs,
-                    hlsIsFmp4 = server.lastHlsIsFmp4
+                    hlsIsFmp4 = server.lastHlsIsFmp4 || isYouTubeStream
                 )
             }
 

@@ -295,9 +295,11 @@ class GoogleCastBridge(private val context: Context) {
         )
 
         val isLocalProxy = streamUrl.contains("/media") || streamUrl.contains("/remux/") || streamUrl.contains("/hls-proxy")
+        val isHlsMime = mimeType.equals("application/x-mpegURL", ignoreCase = true) || mimeType.contains("mpegurl", ignoreCase = true)
+        val hlsFmtTag = if (isHlsMime) " hlsFormat=${if (hlsIsFmp4) "FMP4" else "TS"}" else ""
         CastDiagLogger.log(
             "CAST",
-            "load -> device=${device.name} mode=${if (isLocalProxy) "PROXY" else "DIRECT"} mime=$mimeType streamType=BUFFERED startMs=$startPositionMs url=${CastDiagLogger.maskUrl(streamUrl)}"
+            "load -> device=${device.name} mode=${if (isLocalProxy) "PROXY" else "DIRECT"} mime=$mimeType$hlsFmtTag streamType=BUFFERED startMs=$startPositionMs url=${CastDiagLogger.maskUrl(streamUrl)}"
         )
         val myLoadGen = loadGeneration.incrementAndGet()
         loadingContentId = streamUrl
