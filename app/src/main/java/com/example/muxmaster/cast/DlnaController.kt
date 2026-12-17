@@ -2,6 +2,7 @@ package com.example.muxmaster.cast
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import android.util.Log
 import android.util.Xml
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -153,8 +154,9 @@ class DlnaController(private val context: Context) {
         mediaUrl: String,
         title: String,
         mimeType: String,
-        subtitleUrl: String? = null
-    ): Boolean = setAVTransportURIResult(device, mediaUrl, title, mimeType, subtitleUrl).isSuccess
+        subtitleUrl: String? = null,
+        contentLengthBytes: Long = -1L
+    ): Boolean = setAVTransportURIResult(device, mediaUrl, title, mimeType, subtitleUrl, contentLengthBytes).isSuccess
 
     /**
      * Vestel PF9090 ve diğer DLNA TV'ler için önce sessizce `Stop` dener,
@@ -166,20 +168,23 @@ class DlnaController(private val context: Context) {
         mediaUrl: String,
         title: String,
         mimeType: String,
-        subtitleUrl: String? = null
+        subtitleUrl: String? = null,
+        contentLengthBytes: Long = -1L
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val controlUrl = device.controlUrl
             ?: return@withContext Result.failure(IllegalStateException("DLNA kontrol adresi (controlURL) bulunamadı"))
 
         // Önceki oturumdan kalan kilidi temizlemek için sessizce Stop dene
-        runCatching { stop(device) }
+        val stopStartMs = System.currentTimeMillis()
+        val stopOk = runCatching { stop(device) }.getOrDefault(false)
+        CastDiagLogger.log("DLNA", "Stop (${device.name}) -> ok=$stopOk (${System.currentTimeMillis() - stopStartMs} ms) | controlURL=$controlUrl")
 
         // Vestel PF9090 ve katı UPnP TV'ler için kademeli DIDL-Lite uyumluluk denemeleri:
         // 1) Tam DLNA bayrakları + altyazı, 2) Basit MIME + altyazısız, 3) Genel wildcard (*), 4) Boş metadata
         val metadataCandidates = listOf(
-            buildDidlLiteMetadata(title, mediaUrl, mimeType, subtitleUrl, includeDlnaFeatures = true),
-            buildDidlLiteMetadata(title, mediaUrl, mimeType, subtitleUrl = null, includeDlnaFeatures = false),
-            buildDidlLiteMetadata(title, mediaUrl, mimeType = "*", subtitleUrl = null, includeDlnaFeatures = false),
+            buildDidlLiteMetadata(title, mediaUrl, mimeType, subtitleUrl, includeDlnaFeatures = true, contentLengthBytes = contentLengthBytes),
+            buildDidlLiteMetadata(title, mediaUrl, mimeType, subtitleUrl = null, includeDlnaFeatures = false, contentLengthBytes = contentLengthBytes),
+            buildDidlLiteMetadata(title, mediaUrl, mimeType = "*", subtitleUrl = null, includeDlnaFeatures = false, contentLengthBytes = contentLengthBytes),
             ""
         ).distinct()
 
@@ -193,11 +198,21 @@ class DlnaController(private val context: Context) {
                 append("<CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>")
                 append("</u:SetAVTransportURI>")
             }
+            val t0 = System.currentTimeMillis()
             val res = sendSoapActionDetailed(controlUrl, AV_TRANSPORT_SERVICE, "SetAVTransportURI", body)
+            val elapsedMs = System.currentTimeMillis() - t0
+            CastDiagLogger.log(
+                "DLNA",
+                "SetAVTransportURI (${device.name}) ok=${res.success} (${elapsedMs} ms) | URI=$mediaUrl | metaLen=${didl.length} | DIDL=${didl.replace("\n", " ").take(600)}${if (!res.success) " | err=${res.errorReason}" else ""}"
+            )
             if (res.success) {
                 return@withContext Result.success(Unit)
             }
             lastError = res.errorReason
+            Log.w(
+                "DlnaController",
+                "SetAVTransportURI failed on ${device.name} (metadataLen=${didl.length}, mime=$mimeType, size=$contentLengthBytes): ${res.errorReason}"
+            )
         }
         Result.failure(
             IllegalStateException("DLNA SetAVTransportURI başarısız: ${lastError ?: "Bilinmeyen SOAP hatası"}")
@@ -220,7 +235,12 @@ class DlnaController(private val context: Context) {
                 <Speed>1</Speed>
             </u:Play>
         """.trimIndent()
+        val playT0 = System.currentTimeMillis()
         val first = sendSoapActionDetailed(controlUrl, AV_TRANSPORT_SERVICE, "Play", bodyWithSpeed)
+        CastDiagLogger.log(
+            "DLNA",
+            "Play Speed=1 (${device.name}) ok=${first.success} (${System.currentTimeMillis() - playT0} ms)${if (!first.success) " | err=${first.errorReason}" else ""}"
+        )
         if (first.success) return@withContext Result.success(Unit)
 
         // Bazı TV'ler Play'e hata dönse bile akışı başlatmış olabiliyor -> GetTransportInfo ile kontrol et
@@ -401,6 +421,7 @@ class DlnaController(private val context: Context) {
 
             val resolvedAvUrl = URL(url, avControlPath).toString()
             val resolvedRcUrl = rcControlPath?.let { URL(url, it).toString() }
+            CastDiagLogger.log("DLNA", "Keşfedildi: ${friendlyName ?: modelName ?: url.host} | AVTransport=$resolvedAvUrl")
             val id = udn ?: locationUrl
             val name = friendlyName ?: modelName ?: url.host
 
@@ -457,6 +478,7 @@ class DlnaController(private val context: Context) {
                 doOutput = true
                 setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
                 setRequestProperty("SOAPACTION", "\"$serviceType#$actionName\"")
+                setRequestProperty("Connection", "close")
             }
             conn.outputStream.use { os ->
                 os.write(envelope.toByteArray(StandardCharsets.UTF_8))
@@ -476,6 +498,12 @@ class DlnaController(private val context: Context) {
                     if (!upnpDesc.isNullOrBlank()) append(": $upnpDesc")
                     else if (!faultStr.isNullOrBlank()) append(": $faultStr")
                 }
+                if (!respText.isNullOrBlank()) {
+                    Log.w("DlnaController", "SOAP Fault ($actionName) $detail -> ${respText.take(1024)}")
+                    CastDiagLogger.log("DLNA", "SOAP Fault ($actionName) HTTP $code | $detail | BODY=${respText.replace("\n", " ").take(1200)}")
+                } else {
+                    CastDiagLogger.log("DLNA", "SOAP Error ($actionName) $detail | empty body")
+                }
                 SoapResult(success = false, errorReason = detail)
             }
         } catch (e: Exception) {
@@ -490,7 +518,8 @@ class DlnaController(private val context: Context) {
         mediaUrl: String,
         mimeType: String,
         subtitleUrl: String?,
-        includeDlnaFeatures: Boolean = true
+        includeDlnaFeatures: Boolean = true,
+        contentLengthBytes: Long = -1L
     ): String {
         val safeTitle = escapeXml(title)
         val safeUrl = escapeXml(mediaUrl)
@@ -514,7 +543,7 @@ class DlnaController(private val context: Context) {
                 <item id="0" parentID="-1" restricted="1">
                     <dc:title>$safeTitle</dc:title>
                     <upnp:class>object.item.videoItem</upnp:class>
-                    <res protocolInfo="http-get:*:$mimeType:$fourthField">$safeUrl</res>
+                    <res protocolInfo="http-get:*:$mimeType:$fourthField"${if (contentLengthBytes > 0L) " size="$contentLengthBytes"" else ""}>$safeUrl</res>
                     $subTag
                 </item>
             </DIDL-Lite>

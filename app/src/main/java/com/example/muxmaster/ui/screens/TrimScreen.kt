@@ -657,7 +657,7 @@ private const val SCRUB_SAMPLE_MS = FrameClock.SCRUB_SAMPLE_MS
  */
 internal fun scrubSeekParametersFor(sampleMimeType: String?): SeekParameters =
     if (sampleMimeType == androidx.media3.common.MimeTypes.VIDEO_AV1) SeekParameters.CLOSEST_SYNC
-    else SeekParameters(250_000L, 250_000L)
+    else SeekParameters.EXACT
 
 /**
  * Zoom sonrası görünür pencerenin başlangıcı: verilen an (ör. seçimin başı) pencerenin
@@ -2964,10 +2964,13 @@ internal fun TrackMenuButtons(
                 }
             )
             HorizontalDivider()
-            if (youtubeAudioTracks.size > 1 && onSelectYoutubeAudioTrack != null) {
-                youtubeAudioTracks.forEach { ytTrack ->
+            val uniqueYtAudioTracks = remember(youtubeAudioTracks) {
+                youtubeAudioTracks.distinctBy { it.id }
+            }
+            if (uniqueYtAudioTracks.isNotEmpty() && onSelectYoutubeAudioTrack != null) {
+                uniqueYtAudioTracks.forEach { ytTrack ->
                     val isSel = ytTrack.id == selectedYoutubeAudioTrackId
-                    val label = if (ytTrack.isOriginal &&
+                    val baseLabel = if (ytTrack.isOriginal &&
                         !ytTrack.displayName.contains("original", ignoreCase = true) &&
                         !ytTrack.displayName.contains("orijinal", ignoreCase = true)
                     ) {
@@ -2975,14 +2978,116 @@ internal fun TrackMenuButtons(
                     } else {
                         ytTrack.displayName
                     }
-                    DropdownMenuItem(
-                        text = { Text(label, fontSize = 14.sp) },
-                        leadingIcon = { TickIcon(isSel) },
-                        onClick = {
-                            onSelectYoutubeAudioTrack(ytTrack)
-                            audioMenu = false
+                    val codecsList = buildList {
+                        if (!ytTrack.m4aUrl.isNullOrBlank()) add("M4A")
+                        if (!ytTrack.opusUrl.isNullOrBlank()) add("Opus")
+                    }
+                    val fullSubtitle = if (codecsList.isNotEmpty()) codecsList.joinToString(" · ") else "Ses"
+                    val dlM4aUrl = ytTrack.m4aUrl?.takeIf { it.isNotBlank() }
+                    val dlOpusUrl = ytTrack.opusUrl?.takeIf { it.isNotBlank() }
+                    val dlFallback = ytTrack.fallbackUrl?.takeIf { it.isNotBlank() }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onSelectYoutubeAudioTrack(ytTrack)
+                                audioMenu = false
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        TickIcon(isSel)
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(baseLabel, fontSize = 14.sp, maxLines = 1)
+                            Text(
+                                fullSubtitle,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
                         }
-                    )
+                        if (dlM4aUrl != null) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "M4A",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PlayerTurquoise,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(PlayerTurquoise.copy(alpha = 0.14f))
+                                    .clickable {
+                                        audioMenu = false
+                                        TrackDownloadManager.start(
+                                            ctx = ctx,
+                                            sourceUri = effectiveUri,
+                                            sourceTitle = sourceTitle,
+                                            youtubeAudioUrl = dlM4aUrl,
+                                            format = null,
+                                            streamIndex = 0,
+                                            trackDisplayLabel = "$baseLabel (M4A)",
+                                            isSubtitle = false,
+                                            totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L,
+                                            forcedExt = "m4a",
+                                            forcedMimeType = "audio/mp4"
+                                        )
+                                    }
+                                    .padding(horizontal = 7.dp, vertical = 4.dp)
+                            )
+                        }
+                        if (dlOpusUrl != null) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "Opus",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PlayerTurquoise,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(PlayerTurquoise.copy(alpha = 0.14f))
+                                    .clickable {
+                                        audioMenu = false
+                                        TrackDownloadManager.start(
+                                            ctx = ctx,
+                                            sourceUri = effectiveUri,
+                                            sourceTitle = sourceTitle,
+                                            youtubeAudioUrl = dlOpusUrl,
+                                            format = null,
+                                            streamIndex = 0,
+                                            trackDisplayLabel = "$baseLabel (Opus)",
+                                            isSubtitle = false,
+                                            totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L,
+                                            forcedExt = "opus",
+                                            forcedMimeType = "audio/opus"
+                                        )
+                                    }
+                                    .padding(horizontal = 7.dp, vertical = 4.dp)
+                            )
+                        }
+                        if (dlM4aUrl == null && dlOpusUrl == null && dlFallback != null) {
+                            Spacer(Modifier.width(6.dp))
+                            IconButton(
+                                onClick = {
+                                    audioMenu = false
+                                    TrackDownloadManager.start(
+                                        ctx = ctx,
+                                        sourceUri = effectiveUri,
+                                        sourceTitle = sourceTitle,
+                                        youtubeAudioUrl = dlFallback,
+                                        format = null,
+                                        streamIndex = 0,
+                                        trackDisplayLabel = baseLabel,
+                                        isSubtitle = false,
+                                        totalDurationMs = player.duration.takeIf { it > 0L } ?: 0L
+                                    )
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Filled.Download, "İndir", modifier = Modifier.size(17.dp))
+                            }
+                        }
+                    }
                 }
                 HorizontalDivider()
             }
@@ -5651,7 +5756,7 @@ private val SPEED_LIST = listOf(
     2.5f, 3f, 4f, 5f, 6f, 7f, 8f, 9f
 )
 
-private val CLEAN_SPEED_PRESETS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+private val CLEAN_SPEED_PRESETS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f, 4f, 5f, 6f, 8f)
 
 @Composable
 internal fun SpeedButton(
@@ -5774,36 +5879,47 @@ internal fun SpeedPanelPopup(
                 }
             }
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            val speedRows = remember { CLEAN_SPEED_PRESETS.chunked(6) }
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                CLEAN_SPEED_PRESETS.forEach { v ->
-                    val selected = abs(v - speed) < 0.001f
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(32.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (selected) PlayerTurquoise.copy(alpha = 0.22f) else Color(0xFF1D212B))
-                            .border(
-                                1.dp,
-                                if (selected) PlayerTurquoise.copy(alpha = 0.7f) else Color.Transparent,
-                                RoundedCornerShape(8.dp)
-                            )
-                            .clickable {
-                                onChange(v)
-                                onDismiss()
-                            }
+                speedRows.forEach { rowPresets ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = speedLabel(v),
-                            color = if (selected) PlayerTurquoise else Color(0xFFD5DAE3),
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            maxLines = 1
-                        )
+                        rowPresets.forEach { v ->
+                            val selected = abs(v - speed) < 0.001f
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(32.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) PlayerTurquoise.copy(alpha = 0.22f) else Color(0xFF1D212B))
+                                    .border(
+                                        1.dp,
+                                        if (selected) PlayerTurquoise.copy(alpha = 0.7f) else Color.Transparent,
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable {
+                                        onChange(v)
+                                        onDismiss()
+                                    }
+                            ) {
+                                Text(
+                                    text = speedLabel(v),
+                                    color = if (selected) PlayerTurquoise else Color(0xFFD5DAE3),
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        repeat((6 - rowPresets.size).coerceAtLeast(0)) {
+                            Spacer(Modifier.weight(1f))
+                        }
                     }
                 }
             }
@@ -8011,7 +8127,7 @@ private fun SingleOrFocusedPlayerContent(
                 holder.player.prepare()
             }
             holder.player.volume = if (holder.muted) 0f else 1f
-            holder.player.setPlaybackSpeed(holder.speed.coerceIn(0.25f, 4f))
+            holder.player.setPlaybackSpeed(holder.speed.coerceIn(0.25f, 9f))
         }
     }
 
@@ -8166,6 +8282,14 @@ private fun SingleOrFocusedPlayerContent(
             onDispose { holder.setTemporarySpeedHold(false) }
         }
 
+        val gestureDensity = LocalDensity.current
+        val gestureLayoutDir = androidx.compose.ui.platform.LocalLayoutDirection.current
+        val sysGestures = WindowInsets.systemGestures
+        val minEdgePx = with(gestureDensity) { 52.dp.toPx() }
+        val safeEdgeLeftPx = maxOf(sysGestures.getLeft(gestureDensity, gestureLayoutDir).toFloat(), minEdgePx)
+        val safeEdgeRightPx = maxOf(sysGestures.getRight(gestureDensity, gestureLayoutDir).toFloat(), minEdgePx)
+        val safeEdgeTopPx = maxOf(sysGestures.getTop(gestureDensity).toFloat(), minEdgePx)
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -8218,11 +8342,19 @@ private fun SingleOrFocusedPlayerContent(
                         }
                     )
                 }
-                .pointerInput(holder) {
+                .pointerInput(holder, safeEdgeLeftPx, safeEdgeRightPx, safeEdgeTopPx) {
                     val slop = viewConfiguration.touchSlop
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val startPos = down.position
+                        // Sistem hareketleri (sol/sağ kenardan geri çıkma, üst kenardan bildirim paneli)
+                        // için güvenli kenar boşluğunda başlayan dokunuşları tüketme, sisteme bırak.
+                        if (startPos.x < safeEdgeLeftPx ||
+                            startPos.x > size.width - safeEdgeRightPx ||
+                            startPos.y < safeEdgeTopPx
+                        ) {
+                            return@awaitEachGesture
+                        }
                         var isPinching = false
                         var isHorizontalSeeking = false
                         var isVerticalGesturing = false
@@ -8275,7 +8407,7 @@ private fun SingleOrFocusedPlayerContent(
                                 } else {
                                     // Normal görünümde tek parmak: yatay = sarma, dikey = parlaklık (sol) / ses (sağ)
                                     if (!isHorizontalSeeking && !isVerticalGesturing) {
-                                        if (abs(dxTotal) > slop * 1.2f && abs(dxTotal) > abs(dyTotal) * 1.15f) {
+                                        if (abs(dxTotal) > slop * 1.5f && abs(dxTotal) > abs(dyTotal) * 1.35f) {
                                             isHorizontalSeeking = true
                                             scrubOriginX = change.position.x
                                             scrubBaseMs = holder.currentAccuratePosition()
@@ -8319,9 +8451,11 @@ private fun SingleOrFocusedPlayerContent(
                                         // "en son istek kazanır" motorunda iptal edilir.
                                         holder.seekTo(scrubTargetMs, isLiveScrub = true)
                                     } else if (!isHorizontalSeeking && swipeGesturesEnabledState.value) {
-                                        if (!isVerticalGesturing && abs(dyTotal) > slop * 1.2f && abs(dyTotal) > abs(dxTotal) * 1.15f) {
+                                        val inLeftBrightnessZone = startPos.x >= safeEdgeLeftPx && startPos.x <= size.width * 0.44f
+                                        val inRightVolumeZone = startPos.x >= size.width * 0.56f && startPos.x <= size.width - safeEdgeRightPx
+                                        if (!isVerticalGesturing && (inLeftBrightnessZone || inRightVolumeZone) && abs(dyTotal) > slop * 1.25f && abs(dyTotal) > abs(dxTotal) * 1.25f) {
                                             isVerticalGesturing = true
-                                            verticalIsLeft = startPos.x < size.width / 2f
+                                            verticalIsLeft = inLeftBrightnessZone
                                             verticalOriginY = change.position.y
                                             interactionState.value()
                                             if (verticalIsLeft) {
@@ -9243,6 +9377,17 @@ private fun SingleOrFocusedPlayerContent(
                         targetUri.scheme.equals("https", ignoreCase = true)
 
                     fun launchCast(mimeType: String?) {
+                        // Cast başladığında telefonun arka planda video çözmesini ve ısınmasını
+                        // önlemek için yerel oynatıcı/decoder'ı anında durdur ve yüzeyi bırak.
+                        if (!castPlayback.playAudioOnPhone) {
+                            holder.player.clearVideoSurface()
+                            holder.player.pause()
+                            holder.player.playWhenReady = false
+                            holder.player.volume = 0f
+                            if (holder.player.playbackState != Player.STATE_IDLE) {
+                                holder.player.stop()
+                            }
+                        }
                         castManager.castMedia(
                             device = device,
                             request = CastMediaRequest(

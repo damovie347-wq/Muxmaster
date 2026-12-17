@@ -114,7 +114,11 @@ class CastForegroundService : Service() {
             runCatching {
                 val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
                 @Suppress("DEPRECATION")
-                val mode = WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
                 wifiLock = wm.createWifiLock(mode, "MuxMaster:CastWifiLock").apply {
                     setReferenceCounted(false)
                     acquire()

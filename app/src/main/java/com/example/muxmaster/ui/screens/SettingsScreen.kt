@@ -3,6 +3,12 @@ package com.example.muxmaster.ui.screens
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import com.example.muxmaster.cast.CastDiagLogger
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.text.font.FontFamily
+import android.widget.Toast
+import android.content.ClipboardManager
+import android.content.ClipData
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
@@ -543,6 +549,110 @@ fun SettingsScreen(
                             }) {
                                 Text(stringResource(R.string.settings_battery_action), color = PurpleLight, fontSize = 12.sp)
                             }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
+            // ── CAST / DLNA TANI LOGLARI ────────────────────────────────────
+            val diagEnabled by CastDiagLogger.enabled.collectAsState()
+            val diagVersion by CastDiagLogger.version.collectAsState()
+            val diagLines = remember(diagVersion, diagEnabled) {
+                if (diagEnabled || diagVersion > 0L) CastDiagLogger.snapshot() else emptyList()
+            }
+            val diagPreview = remember(diagLines) {
+                if (diagLines.isEmpty()) "Henüz kayıt yok. DLNA / Cast veya Proxy kullanıldığında olaylar burada listelenir."
+                else diagLines.takeLast(80).joinToString("\n")
+            }
+
+            Surface(
+                color = Surface,
+                border = BorderStroke(1.dp, Outline),
+                shape = SETTINGS_SHAPE_14,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Cast / DLNA Tanı Logları",
+                                color = TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "Hafif bellek içi halka tampon (en fazla 400 satır). Sorun yaşandığında kopyalayıp paylaşın.",
+                                color = TextMuted,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Switch(
+                            checked = diagEnabled,
+                            onCheckedChange = { enabled ->
+                                CastDiagLogger.setEnabled(context, enabled)
+                            }
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val text = CastDiagLogger.dumpText()
+                                if (text.isBlank()) {
+                                    Toast.makeText(context, "Kopyalanacak log yok", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("MuxMaster Cast Logs", text))
+                                    Toast.makeText(context, "${diagLines.size} satır kopyalandı", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = SETTINGS_SHAPE_10
+                        ) {
+                            Text("Tümünü Kopyala", color = PurpleLight, fontSize = 12.sp, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                CastDiagLogger.clear()
+                                Toast.makeText(context, "Loglar temizlendi", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = SETTINGS_SHAPE_10
+                        ) {
+                            Text("Temizle", color = TextSec, fontSize = 12.sp, maxLines = 1)
+                        }
+                    }
+
+                    if (diagEnabled || diagLines.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 84.dp, max = 220.dp)
+                                .clip(SETTINGS_SHAPE_10)
+                                .background(Color(0xFF0E1015))
+                                .border(0.5.dp, Outline, SETTINGS_SHAPE_10)
+                                .verticalScroll(rememberScrollState())
+                                .horizontalScroll(rememberScrollState())
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = diagPreview,
+                                color = Color(0xFFD0D7DE),
+                                fontSize = 10.sp,
+                                lineHeight = 14.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
                         }
                     }
                 }

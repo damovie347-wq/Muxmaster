@@ -1136,45 +1136,103 @@ class TrimViewModel(private val app: Application) : AndroidViewModel(app) {
                 val part = File(dir, "part_${stamp}_$index.$partExt")
                 part.delete()
 
-                var startSec = range.startMs / 1000.0
+                val startSec = range.startMs / 1000.0
                 val endSec = range.endMs / 1000.0
-                if (!video.isAudioOnly) {
-                    val key = withContext(Dispatchers.IO) {
+                val exactDurationSec = (endSec - startSec).coerceAtLeast(0.05)
+                val keySec: Double? = if (video.isAudioOnly) null else {
+                    withContext(Dispatchers.IO) {
                         runCatching {
                             TrackProber.findForwardKeyframeSec(
                                 video.cachePath, video.videoStreamIndex, startSec, endSec
                             )
                         }.getOrNull()
                     }
-                    if (key != null && key > startSec && key < endSec - 0.05) startSec = key
                 }
-                val durationSec = (endSec - startSec).coerceAtLeast(0.05)
-
-                val args = arrayOf(
-                    "-y",
-                    "-ss", fmt3(startSec),
-                    "-i", video.cachePath,
-                    "-t", fmt3(durationSec),
-                    // Sadece video/ses/altyazı/ek dosya: "0" ile gelen data/zmcd gibi
-                    // akışlar bazı kaynaklarda mkv'ye kopyalanamıyor ve parça
-                    // oluşturmayı başarısız ediyordu.
-                    "-map", "0:v?",
-                    "-map", "0:a?",
-                    "-map", "0:s?",
-                    "-map", "0:t?",
-                    "-c", "copy",
-                    "-map_chapters", "-1",
-                    "-avoid_negative_ts", "make_zero",
-                    part.absolutePath
-                )
                 val baseMs = doneMs
-                val rc = runFfmpegAsync(args, (durationSec * 1000).toLong()) { pct ->
+                var rc: Int? = null
+                val onPartProgress: (Int) -> Unit = { pct ->
                     val overall = ((baseMs + range.durationMs * pct / 100.0) / totalMs.toDouble() * 100.0).toInt()
                     trimProgress = overall.coerceIn(0, 96)
                     MuxForegroundService.update(
                         app, trimProgress,
                         "Parça ${index + 1}/${keep.size} kesiliyor… %$trimProgress"
                     )
+                }
+
+                // Akıllı Kesim (Smart Cut): Başlangıç keyframe üzerinde değilse yalnızca
+                // kısa baş GOP parçasını yeniden kodlayıp kalanını -c copy ile anında geçir.
+                // Böylece 60 sn videodan 0-20 sn silindiğinde 50 sn yerine tam 40 sn çıkar.
+                val needsFrameAccurateStart = !video.isAudioOnly &&
+                    (keySec == null || (keySec - startSec) > 0.040)
+                if (needsFrameAccurateStart &&
+                    video.pixFmt == "yuv420p" &&
+                    video.videoCodec.equals("H264", ignoreCase = true) &&
+                    withContext(Dispatchers.IO) { hasLibx264() }
+                ) {
+                    val smartOk = smartCut(video, startSec, keySec ?: endSec, endSec, part, onPartProgress)
+                    if (smartOk) {
+                        rc = 0
+                    } else {
+                        runCatching { part.delete() }
+                    }
+                }
+
+                if (rc == null) {
+                    val canCopyDirectly = video.isAudioOnly ||
+                        (keySec != null && (keySec - startSec) <= 0.040)
+                    val args = if (canCopyDirectly) {
+                        val copyStart = keySec ?: startSec
+                        val copyDur = (endSec - copyStart).coerceAtLeast(0.05)
+                        arrayOf(
+                            "-y",
+                            "-ss", fmt3(copyStart),
+                            "-i", video.cachePath,
+                            "-t", fmt3(copyDur),
+                            "-map", "0:v?",
+                            "-map", "0:a?",
+                            "-map", "0:s?",
+                            "-map", "0:t?",
+                            "-c", "copy",
+                            "-map_chapters", "-1",
+                            "-avoid_negative_ts", "make_zero",
+                            part.absolutePath
+                        )
+                    } else if (withContext(Dispatchers.IO) { hasLibx264() }) {
+                        // Evrensel milisaniye hassas kesim (smartCut desteklenmeyen kodekler için):
+                        // trim/atrim + setpts/asetpts=PTS-STARTPTS
+                        arrayOf(
+                            "-y",
+                            "-ss", fmt3(startSec),
+                            "-i", video.cachePath,
+                            "-t", fmt3(exactDurationSec),
+                            "-map", "0:v:0",
+                            "-map", "0:a?",
+                            "-vf", "setpts=PTS-STARTPTS",
+                            "-af", "asetpts=PTS-STARTPTS",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "192k",
+                            "-map_chapters", "-1",
+                            part.absolutePath
+                        )
+                    } else {
+                        val copyStart = keySec ?: startSec
+                        val copyDur = (endSec - copyStart).coerceAtLeast(0.05)
+                        arrayOf(
+                            "-y",
+                            "-ss", fmt3(copyStart),
+                            "-i", video.cachePath,
+                            "-t", fmt3(copyDur),
+                            "-map", "0:v?",
+                            "-map", "0:a?",
+                            "-map", "0:s?",
+                            "-map", "0:t?",
+                            "-c", "copy",
+                            "-map_chapters", "-1",
+                            "-avoid_negative_ts", "make_zero",
+                            part.absolutePath
+                        )
+                    }
+                    rc = runFfmpegAsync(args, (exactDurationSec * 1000).toLong(), onPartProgress)
                 }
                 doneMs += range.durationMs
                 if (rc == 0 && part.exists() && part.length() > 0L) {

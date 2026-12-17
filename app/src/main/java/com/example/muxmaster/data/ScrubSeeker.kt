@@ -39,7 +39,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 class ScrubSeeker(
     private val player: ExoPlayer,
     /** Bir sarmanın karesinin ekrana gelmesi için beklenecek en uzun süre (ms). */
-    private val settleTimeoutMs: Long = 250L,
+    private val settleTimeoutMs: Long = 420L,
     /** Art arda iki sarma arasındaki en küçük boşluk (ms). */
     private val minGapMs: Long = 0L
 ) {

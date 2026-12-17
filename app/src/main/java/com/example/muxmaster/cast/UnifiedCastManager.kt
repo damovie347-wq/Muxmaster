@@ -68,6 +68,7 @@ class UnifiedCastManager(context: Context) {
     private var activeFallbackHandler: (() -> Boolean)? = null
 
     init {
+        CastDiagLogger.init(appContext)
         CastServiceBus.onStopRequested = { stop() }
 
         googleCastBridge.setPlaybackCallbacks(object : GoogleCastBridge.PlaybackCallbacks {
@@ -390,12 +391,18 @@ class UnifiedCastManager(context: Context) {
             }
 
             CastProtocol.DLNA -> {
+                val contentLengthBytes = if (!isDirectUrl) {
+                    withContext(Dispatchers.IO) { server.getRegisteredContentLengthBytes() }
+                } else {
+                    -1L
+                }
                 val setResult = dlnaController.setAVTransportURIResult(
                     device = device,
                     mediaUrl = streamUrl,
                     title = effectiveRequest.title,
                     mimeType = mimeType,
-                    subtitleUrl = subtitleUrl
+                    subtitleUrl = subtitleUrl,
+                    contentLengthBytes = contentLengthBytes
                 )
                 if (setResult.isFailure) {
                     setResult

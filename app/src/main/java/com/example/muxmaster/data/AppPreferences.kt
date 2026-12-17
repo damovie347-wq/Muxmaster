@@ -19,6 +19,10 @@ class AppPreferences(context: Context) {
         get() = prefs.getString(KEY_THEME_MODE, "dark") ?: "dark"
         set(value) { prefs.edit().putString(KEY_THEME_MODE, value).apply() }
 
+    var castDiagLogsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CAST_DIAG_LOGS, false)
+        set(value) { prefs.edit().putBoolean(KEY_CAST_DIAG_LOGS, value).apply() }
+
     /**
      * Klasör kuyruğunda kalınan video numarası.
      *
@@ -46,5 +50,6 @@ class AppPreferences(context: Context) {
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_QUEUE_FOLDER = "queue_folder"
         private const val KEY_QUEUE_INDEX = "queue_index"
+        private const val KEY_CAST_DIAG_LOGS = "cast_diag_logs_enabled"
     }
 }

@@ -113,11 +113,17 @@ class GoogleCastBridge(private val context: Context) {
                     idleErrorDuringLoad = true
                     return
                 }
+                val mime = client.mediaInfo?.contentType
+                val errMsg = "Chromecast medya akışını oynatamadı (${mime ?: "bilinmeyen format"})"
                 Log.w(
                     "GoogleCastBridge",
-                    "Receiver reported IDLE_REASON_ERROR for content=$statusContentId mime=${client.mediaInfo?.contentType}"
+                    "Receiver reported IDLE_REASON_ERROR for content=$statusContentId mime=$mime customData=${status.customData}"
                 )
-                callbacks?.onMediaError("Chromecast medya akışını oynatamadı")
+                CastDiagLogger.log(
+                    "CAST",
+                    "MediaError playerState=${status.playerState} idleReason=${status.idleReason} mime=$mime url=${CastDiagLogger.maskUrl(statusContentId)} customData=${status.customData}"
+                )
+                callbacks?.onMediaError(errMsg)
                 return
             }
             val activeIds = status?.activeTrackIds?.toSet().orEmpty()
@@ -284,6 +290,11 @@ class GoogleCastBridge(private val context: Context) {
             startPositionMs = startPositionMs
         )
 
+        val isLocalProxy = streamUrl.contains("/media") || streamUrl.contains("/remux/") || streamUrl.contains("/hls-proxy")
+        CastDiagLogger.log(
+            "CAST",
+            "load -> device=${device.name} mode=${if (isLocalProxy) "PROXY" else "DIRECT"} mime=$mimeType streamType=BUFFERED startMs=$startPositionMs url=${CastDiagLogger.maskUrl(streamUrl)}"
+        )
         val myLoadGen = loadGeneration.incrementAndGet()
         loadingContentId = streamUrl
         idleErrorDuringLoad = false
@@ -305,6 +316,7 @@ class GoogleCastBridge(private val context: Context) {
             } else {
                 val msg = result.status.statusMessage?.takeIf { it.isNotBlank() } ?: "Medya yüklenemedi"
                 Log.w("GoogleCastBridge", "Cast load failed (${result.status.statusCode}): $msg")
+                CastDiagLogger.log("CAST", "load FAILED code=${result.status.statusCode} msg=$msg mime=$mimeType url=${CastDiagLogger.maskUrl(streamUrl)}")
                 loadDeferred.complete(
                     Result.failure(
                         IllegalStateException("Google Cast medya hatası (${result.status.statusCode}): $msg")

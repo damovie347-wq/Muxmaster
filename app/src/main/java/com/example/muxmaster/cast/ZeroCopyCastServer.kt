@@ -56,7 +56,7 @@ class ZeroCopyCastServer(private val context: Context) {
 
     companion object {
         private const val TAG = "ZeroCopyCastServer"
-        private const val TRANSFER_BUFFER_SIZE = 512 * 1024 // 512 KB pure-RAM buffer
+        private const val TRANSFER_BUFFER_SIZE = 512 * 1024 // 512 KB fixed RAM passthrough buffer (500 Mbps ready)
         private const val SOCKET_BUFFER_SIZE = 512 * 1024   // 512 KB
         private const val TRANSFER_CHUNK_SIZE = 8L * 1024L * 1024L // 8 MB per transferTo slice
         private const val MAX_HEADER_BYTES = 32 * 1024
@@ -374,6 +374,14 @@ class ZeroCopyCastServer(private val context: Context) {
     /**
      * Bellekteki aktif WebVTT altyazısını temizler.
      */
+    fun getRegisteredContentLengthBytes(): Long {
+        return when (val m = currentMedia) {
+            is MediaSource.LocalFile -> if (m.file.exists()) m.file.length() else -1L
+            is MediaSource.ContentUri -> if (m.sizeBytes > 0L) m.sizeBytes else queryContentLength(m.uri)
+            else -> -1L
+        }
+    }
+
     fun clearSubtitle() {
         currentSubtitleVtt = null
     }
@@ -389,7 +397,12 @@ class ZeroCopyCastServer(private val context: Context) {
         val prevBytes = lastRateSampleBytes.getAndSet(total)
         val elapsedMs = (now - prevTime).coerceAtLeast(1L)
         val deltaBytes = (total - prevBytes).coerceAtLeast(0L)
-        return (deltaBytes * 1000L) / elapsedMs
+        val bps = (deltaBytes * 1000L) / elapsedMs
+        if (bps > 0L) {
+            val mbps = (bps * 8.0) / 1_000_000.0
+            CastDiagLogger.log("PROXY", String.format(Locale.US, "Aktarım hızı ≈ %.1f Mbps", mbps))
+        }
+        return bps
     }
 
     fun clearMedia() {
@@ -429,7 +442,7 @@ class ZeroCopyCastServer(private val context: Context) {
         runCatching { channel.configureBlocking(true) }
         runCatching { channel.setOption(StandardSocketOptions.TCP_NODELAY, true) }
         runCatching { channel.setOption(StandardSocketOptions.SO_SNDBUF, SOCKET_BUFFER_SIZE) }
-        runCatching { channel.setOption(StandardSocketOptions.SO_RCVBUF, 64 * 1024) }
+        runCatching { channel.setOption(StandardSocketOptions.SO_RCVBUF, SOCKET_BUFFER_SIZE) }
         runCatching { channel.setOption(StandardSocketOptions.SO_KEEPALIVE, true) }
     }
 
@@ -440,6 +453,9 @@ class ZeroCopyCastServer(private val context: Context) {
                 val keepAlive = !req.connectionHeader.equals("close", ignoreCase = true) &&
                     req.httpVersion != "HTTP/1.0"
 
+                if (req.path == MEDIA_PATH || req.path.startsWith(REMUX_PATH_PREFIX) || req.path == HLS_PROXY_PATH) {
+                    CastDiagLogger.log("PROXY", "REQ ${req.method} ${req.path} Range=${req.rangeHeader ?: "-"} keepAlive=$keepAlive")
+                }
                 when {
                     req.method == "OPTIONS" -> {
                         sendOptionsResponse(client, keepAlive)
@@ -466,8 +482,9 @@ class ZeroCopyCastServer(private val context: Context) {
 
                 if (!keepAlive) break
             }
-        } catch (_: IOException) {
+        } catch (e: IOException) {
             // İstemci bağlantıyı kapattı veya seek sırasında iptal etti
+            CastDiagLogger.log("PROXY", "IOException: ${e.message ?: e.javaClass.simpleName}")
         } catch (_: Throwable) {
         } finally {
             activeClients.remove(client)
@@ -1139,6 +1156,11 @@ class ZeroCopyCastServer(private val context: Context) {
                     if (!isErrorStatus && !contentRange.isNullOrBlank()) {
                         append("Content-Range: $contentRange\r\n")
                     }
+                    if (!isErrorStatus) {
+                        val opFlag = if (acceptRanges.equals("bytes", ignoreCase = true)) "01" else "00"
+                        append("transferMode.dlna.org: Streaming\r\n")
+                        append("contentFeatures.dlna.org: DLNA.ORG_OP=$opFlag;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
+                    }
                     append("Connection: ").append(if (useKeepAlive) "keep-alive" else "close").append("\r\n\r\n")
                 }
                 writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
@@ -1335,6 +1357,10 @@ class ZeroCopyCastServer(private val context: Context) {
             append("Connection: ").append(if (keepAlive) "keep-alive" else "close").append("\r\n\r\n")
         }
         writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
+        CastDiagLogger.log(
+            "PROXY",
+            "RESP ${if (isPartial) 206 else 200} mime=$mimeType len=$contentLength${if (isPartial) " range=$start-$end/$total" else ""} transferMode=Streaming DLNA.ORG_OP=01"
+        )
     }
 
     private fun send416(client: SocketChannel, total: Long, keepAlive: Boolean) {
@@ -1370,7 +1396,7 @@ class ZeroCopyCastServer(private val context: Context) {
                 totalBytesTransferred.addAndGet(transferred)
             } else {
                 // Geçici backpressure durumunda kısa bekleme
-                Thread.sleep(1)
+                Thread.yield()
                 if (pos >= fc.size()) break
             }
         }
@@ -1396,7 +1422,7 @@ class ZeroCopyCastServer(private val context: Context) {
         while (buf.hasRemaining()) {
             val written = dest.write(buf)
             if (written == 0) {
-                Thread.sleep(1)
+                Thread.yield()
             }
         }
     }
