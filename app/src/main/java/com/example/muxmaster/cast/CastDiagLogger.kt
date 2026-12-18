@@ -18,10 +18,10 @@ import kotlinx.coroutines.flow.asStateFlow
  * - Hassas URL sorgu parametrelerini (sig/signature/token/key/auth) maskeler.
  */
 object CastDiagLogger {
-    private const val MAX_ENTRIES = 400
+    private const val MAX_ENTRIES = 800
     private val SENSITIVE_PARAMS = setOf(
         "sig", "signature", "lsig", "s", "token", "access_token",
-        "key", "api_key", "auth", "cookie", "session"
+        "key", "api_key", "auth", "cookie", "session", "pot", "ip", "ei", "mh", "sparams"
     )
 
     private val lock = Any()
@@ -114,6 +114,42 @@ object CastDiagLogger {
             }
         } catch (_: Exception) {
             rawUrl.take(120)
+        }
+    }
+
+    /**
+     * URL'deki hassas verileri gizleyerek teşhis için en kritik bilgileri tek satırda özetler:
+     * host, c (istemci), itag, mime, expire kalan süre (sn) ve path sonu.
+     */
+    fun maskStreamMeta(rawUrl: String?): String {
+        if (rawUrl.isNullOrBlank()) return "-"
+        return try {
+            val uri = Uri.parse(rawUrl)
+            val host = uri.host.orEmpty().take(32).ifBlank { "-" }
+            val path = uri.encodedPath.orEmpty()
+            val cParam = uri.getQueryParameter("c")
+                ?: Regex("""/c/([^/]+)""").find(path)?.groupValues?.getOrNull(1)
+            val itag = uri.getQueryParameter("itag")
+                ?: Regex("""/itag/(\d+)""").find(path)?.groupValues?.getOrNull(1)
+            val mime = uri.getQueryParameter("mime")
+                ?: Regex("""/mime/([^/]+)""").find(path)?.groupValues?.getOrNull(1)
+            val expireSec = (uri.getQueryParameter("expire")
+                ?: Regex("""/expire/(\d+)""").find(path)?.groupValues?.getOrNull(1))?.toLongOrNull()
+            val expTag = if (expireSec != null) {
+                val rem = expireSec - (System.currentTimeMillis() / 1000L)
+                "exp=${rem}s"
+            } else null
+            val tail = path.substringAfterLast('/').take(24).ifBlank { "-" }
+            buildList {
+                add("host=$host")
+                if (!cParam.isNullOrBlank()) add("c=$cParam")
+                if (!itag.isNullOrBlank()) add("itag=$itag")
+                if (!mime.isNullOrBlank()) add("mime=${mime.take(20)}")
+                if (expTag != null) add(expTag)
+                add("tail=$tail")
+            }.joinToString(" ")
+        } catch (_: Exception) {
+            rawUrl.take(60)
         }
     }
 }

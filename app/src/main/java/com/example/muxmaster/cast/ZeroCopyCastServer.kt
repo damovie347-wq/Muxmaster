@@ -64,6 +64,7 @@ class ZeroCopyCastServer(private val context: Context) {
         private const val PROXY_CONNECT_TIMEOUT_MS = 8_000
         private const val PROXY_READ_TIMEOUT_MS = 20_000
         private const val REMUX_FIRST_BYTE_TIMEOUT_MS = 15_000L
+        private const val YT_UPSTREAM_CHUNK_BYTES = 4L * 1024L * 1024L // Telefon oynatıcısıyla aynı: 4 MiB sınırlı Range parçaları
 
         private fun isWebmVideoUrl(videoUrl: String?): Boolean {
             val v = Uri.decode(videoUrl.orEmpty()).lowercase(Locale.US)
@@ -724,6 +725,15 @@ class ZeroCopyCastServer(private val context: Context) {
                 pipeIn = openedStream
             }
             if (firstReadResult <= 0) {
+                val tailLogs = session.allLogsAsString.orEmpty()
+                    .replace('\n', ' ')
+                    .replace('\r', ' ')
+                    .takeLast(320)
+                    .trim()
+                CastDiagLogger.log(
+                    "REMUX",
+                    "FAIL mime=${media.mimeType} firstRead=$firstReadResult rc=${session.returnCode} video=[${CastDiagLogger.maskStreamMeta(media.videoUrl)}] audio=[${CastDiagLogger.maskStreamMeta(media.audioUrl)}] ffmpeg=${tailLogs.ifBlank { "-" }}"
+                )
                 Log.w(
                     TAG,
                     "RemoteRemux failed (firstRead=$firstReadResult, rc=${session.returnCode}). " +
@@ -1106,11 +1116,59 @@ class ZeroCopyCastServer(private val context: Context) {
         keepAlive: Boolean,
         checkHlsManifest: Boolean = true
     ): Boolean {
+        // googlevideo DASH/progressive akışları: açık uçlu (bytes=N-) Range yerine, telefondaki oynatıcının
+        // yaptığı gibi sınırlı parçalarla çek. Beklenmeyen durumda (null) eski yola düşülür.
+        if (req.method == "GET" && isGoogleVideoPlaybackUrl(targetUrl)) {
+            val handled = serveYouTubeChunked(client, req, targetUrl, customHeaders, fallbackMimeType, keepAlive)
+            if (handled != null) return handled
+        }
         var conn: HttpURLConnection? = null
         try {
             conn = openRemoteConnection(targetUrl, req.method, req.rangeHeader, customHeaders)
             var finalUrl = conn.url?.toString() ?: targetUrl
             var status = conn.responseCode
+            if (status == 403 && YouTubeResolver.isYouTubeStreamUrl(finalUrl)) {
+                val diagClient = Regex("""[?&]c=([^&]+)""").find(finalUrl)?.groupValues?.getOrNull(1)
+                    ?: Regex("""/c/([^/]+)""").find(finalUrl)?.groupValues?.getOrNull(1)
+                    ?: "none"
+                val initHdr = YouTubeResolver.buildStreamHeaders(finalUrl, customHeaders)
+                val initUa = shortUaTag(initHdr["User-Agent"])
+                val initRef = initHdr.keys.any { it.equals("Referer", ignoreCase = true) }
+                CastDiagLogger.log("PROXY", "403 DIAG meta=[${CastDiagLogger.maskStreamMeta(finalUrl)}] ua=$initUa ref=$initRef range=${req.rangeHeader ?: "-"}")
+
+                val retryRange = if (req.rangeHeader.equals("bytes=0-", ignoreCase = true)) "bytes=0-4194303" else req.rangeHeader
+                val candidates = listOf(
+                    "noRange" to (null as String? to initHdr),
+                    "bounded" to (retryRange to initHdr),
+                    "vr" to (req.rangeHeader to mapOf("User-Agent" to YouTubeResolver.ANDROID_VR_UA)),
+                    "ios" to (req.rangeHeader to mapOf("User-Agent" to YouTubeResolver.IOS_UA)),
+                    "web" to (req.rangeHeader to mapOf(
+                        "User-Agent" to YouTubeResolver.USER_AGENT,
+                        "Referer" to "https://www.youtube.com/",
+                        "Origin" to "https://www.youtube.com"
+                    ))
+                )
+                for ((label, pair) in candidates) {
+                    val (rHdr, hdrMap) = pair
+                    if (label == "noRange" && req.rangeHeader.isNullOrBlank()) continue
+                    if (label == "bounded" && rHdr == req.rangeHeader) continue
+                    val attemptConn = runCatching {
+                        openRemoteConnectionRaw(targetUrl, req.method, rHdr, hdrMap)
+                    }.getOrNull() ?: continue
+                    val attemptCode = runCatching { attemptConn.responseCode }.getOrDefault(0)
+                    if (attemptCode in 200..299) {
+                        conn?.disconnect()
+                        conn = attemptConn
+                        finalUrl = attemptConn.url?.toString() ?: targetUrl
+                        status = attemptCode
+                        CastDiagLogger.log("PROXY", "403 RECOVERED via=$label status=$status c=$diagClient")
+                        break
+                    } else {
+                        CastDiagLogger.log("PROXY", "403 RETRY label=$label -> code=$attemptCode")
+                        attemptConn.disconnect()
+                    }
+                }
+            }
             var rawContentType = conn.contentType ?: fallbackMimeType
             var contentLength = conn.contentLengthLong
             var contentRange = conn.getHeaderField("Content-Range")
@@ -1173,7 +1231,22 @@ class ZeroCopyCastServer(private val context: Context) {
                     append("Connection: ").append(if (useKeepAlive) "keep-alive" else "close").append("\r\n\r\n")
                 }
                 writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
-                CastDiagLogger.log("PROXY", "RES ${req.method} ${req.path} ext=${guessExtForLog(finalUrl)} status=$status ct=$headCt len=$contentLength tag=${safeUrlTag(finalUrl)}")
+                val errSnippet = if (isErrorStatus) {
+                    runCatching {
+                        conn.errorStream?.use { es ->
+                            val buf = ByteArray(256)
+                            val n = es.read(buf)
+                            if (n > 0) String(buf, 0, n, StandardCharsets.UTF_8)
+                                .replace('\n', ' ')
+                                .replace('\r', ' ')
+                                .trim()
+                            else ""
+                        }.orEmpty()
+                    }.getOrDefault("")
+                } else ""
+                val errPart = if (errSnippet.isNotBlank()) " err=${errSnippet.take(180)}" else ""
+                val metaPart = if (isErrorStatus) " meta=[${CastDiagLogger.maskStreamMeta(finalUrl)}]" else ""
+                CastDiagLogger.log("PROXY", "RES ${req.method} ${req.path} ext=${guessExtForLog(finalUrl)} status=$status ct=$headCt len=$contentLength tag=${safeUrlTag(finalUrl)}$metaPart$errPart")
                 return useKeepAlive
             }
 
@@ -1263,6 +1336,144 @@ class ZeroCopyCastServer(private val context: Context) {
             return useKeepAlive
         } finally {
             conn?.disconnect()
+        }
+    }
+
+    /** googlevideo DASH/progressive akış adresi mi? (HLS segment yolları `/videoplayback/...` ile devam eder; onlar hariç.) */
+    private fun isGoogleVideoPlaybackUrl(url: String): Boolean {
+        val host = runCatching { Uri.parse(url).host?.lowercase(Locale.US) }.getOrNull() ?: return false
+        if (host != "googlevideo.com" && !host.endsWith(".googlevideo.com")) return false
+        val pathOnly = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        return pathOnly.endsWith("/videoplayback")
+    }
+
+    /** `bytes=START-` veya `bytes=START-END` -> (START, END | -1). Sonek (`bytes=-N`) ve bozuk değerlerde null. */
+    private fun parseOpenRange(header: String?): Pair<Long, Long>? {
+        if (header.isNullOrBlank()) return null
+        val spec = header.trim()
+        if (!spec.startsWith("bytes=", ignoreCase = true)) return null
+        val part = spec.substring(6).substringBefore(',').trim()
+        val dash = part.indexOf('-')
+        if (dash <= 0) return null
+        val start = part.substring(0, dash).trim().toLongOrNull() ?: return null
+        val endStr = part.substring(dash + 1).trim()
+        val end = if (endStr.isEmpty()) -1L else (endStr.toLongOrNull() ?: return null)
+        if (start < 0L || (end >= 0L && end < start)) return null
+        return start to end
+    }
+
+    private fun openYouTubeChunk(
+        targetUrl: String,
+        pos: Long,
+        chunkEnd: Long,
+        customHeaders: Map<String, String>
+    ): HttpURLConnection {
+        val c = openRemoteConnection(targetUrl, "GET", "bytes=$pos-$chunkEnd", customHeaders)
+        val st = c.responseCode
+        if (st != 206) {
+            c.disconnect()
+            throw IOException("YouTube parça isteği HTTP $st (pos=$pos)")
+        }
+        return c
+    }
+
+    /**
+     * googlevideo `/videoplayback` isteğini sınırlı `Range` parçalarıyla (4 MiB) çekip istemciye (TV / FFmpeg)
+     * tek ve kesintisiz bir yanıt olarak sunar. İstemci semantiği değişmez: istenen aralık aynen döner.
+     * İlk parça beklenmedik biçimde 206 dönmezse (403, 200, 416...) `null` döner; çağıran eski yola düşer,
+     * hata orada günlüğe yazılıp istemciye iletilir.
+     */
+    private fun serveYouTubeChunked(
+        client: SocketChannel,
+        req: HttpRequest,
+        targetUrl: String,
+        customHeaders: Map<String, String>,
+        fallbackMimeType: String,
+        keepAlive: Boolean
+    ): Boolean? {
+        val hasRange = !req.rangeHeader.isNullOrBlank()
+        val range = if (hasRange) parseOpenRange(req.rangeHeader) else (0L to -1L)
+        if (range == null) return null
+        val start = range.first
+        val requestedEnd = range.second
+        val firstEnd = if (requestedEnd >= 0L) {
+            minOf(requestedEnd, start + YT_UPSTREAM_CHUNK_BYTES - 1L)
+        } else {
+            start + YT_UPSTREAM_CHUNK_BYTES - 1L
+        }
+
+        var firstConn: HttpURLConnection? = null
+        try {
+            firstConn = openRemoteConnection(targetUrl, "GET", "bytes=$start-$firstEnd", customHeaders)
+            val status = firstConn.responseCode
+            if (status != 206) {
+                CastDiagLogger.log("PROXY", "YT-CHUNK ilk istek http=$status start=$start -> standart yol tag=${safeUrlTag(targetUrl)}")
+                return null
+            }
+            val contentRange = firstConn.getHeaderField("Content-Range")
+            val total = contentRange?.substringAfterLast('/')?.trim()?.toLongOrNull()
+            if (total == null || total <= 0L || start >= total) {
+                CastDiagLogger.log("PROXY", "YT-CHUNK toplam boyut okunamadı (Content-Range=${contentRange ?: "-"}) -> standart yol")
+                return null
+            }
+            val endInclusive = if (requestedEnd >= 0L && requestedEnd < total) requestedEnd else total - 1L
+            val contentLength = endInclusive - start + 1L
+            val finalUrl = firstConn.url?.toString() ?: targetUrl
+            val contentType = resolveProxyContentType(finalUrl, firstConn.contentType ?: fallbackMimeType, isManifest = false)
+
+            val headerStr = buildString {
+                append(if (hasRange) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
+                append("Content-Type: $contentType\r\n")
+                appendCorsHeaders()
+                append("Accept-Ranges: bytes\r\n")
+                append("Content-Length: $contentLength\r\n")
+                if (hasRange) {
+                    append("Content-Range: bytes $start-$endInclusive/$total\r\n")
+                }
+                append("Connection: ").append(if (keepAlive) "keep-alive" else "close").append("\r\n\r\n")
+            }
+            writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
+            CastDiagLogger.log(
+                "PROXY",
+                "RES GET ${req.path} YT-CHUNK status=${if (hasRange) 206 else 200} ct=$contentType len=$contentLength total=$total tag=${safeUrlTag(finalUrl)}"
+            )
+
+            val buf = ByteArray(TRANSFER_BUFFER_SIZE)
+            var pos = start
+            var pending: HttpURLConnection? = firstConn
+            firstConn = null
+            while (pos <= endInclusive && running.get() && client.isOpen) {
+                val chunkEnd = minOf(endInclusive, pos + YT_UPSTREAM_CHUNK_BYTES - 1L)
+                // Sonraki parçalar yönlendirme (302) sonrası nihai adresten istenir (her parçada ek bir atlama olmaz);
+                // o başarısız olursa özgün adrese dönülür.
+                val c: HttpURLConnection = pending ?: try {
+                    openYouTubeChunk(finalUrl, pos, chunkEnd, customHeaders)
+                } catch (_: IOException) {
+                    openYouTubeChunk(targetUrl, pos, chunkEnd, customHeaders)
+                }
+                pending = null
+                val before = pos
+                try {
+                    val input = c.inputStream
+                    var chunkRemaining = chunkEnd - pos + 1L
+                    while (chunkRemaining > 0L && running.get() && client.isOpen) {
+                        val n = input.read(buf, 0, minOf(buf.size.toLong(), chunkRemaining).toInt())
+                        if (n <= 0) break
+                        writeAll(client, buf, 0, n)
+                        totalBytesTransferred.addAndGet(n.toLong())
+                        pos += n
+                        chunkRemaining -= n
+                    }
+                } finally {
+                    c.disconnect()
+                }
+                if (pos == before && running.get() && client.isOpen) {
+                    throw IOException("YouTube parça yanıtı boş (pos=$pos)")
+                }
+            }
+            return keepAlive
+        } finally {
+            firstConn?.disconnect()
         }
     }
 
@@ -1361,6 +1572,49 @@ class ZeroCopyCastServer(private val context: Context) {
             }
         }
         return null
+    }
+
+    private fun shortUaTag(ua: String?): String = when {
+        ua.isNullOrBlank() -> "EMPTY"
+        ua.contains("vr.oculus", ignoreCase = true) -> "VR"
+        ua.contains("ios.youtube", ignoreCase = true) -> "IOS"
+        ua.contains("android.youtube", ignoreCase = true) -> "AND"
+        else -> "WEB"
+    }
+
+    private fun openRemoteConnectionRaw(
+        targetUrl: String,
+        method: String,
+        rangeHeader: String?,
+        exactHeaders: Map<String, String>,
+        redirectDepth: Int = 0
+    ): HttpURLConnection {
+        val url = URL(targetUrl)
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = if (method == "HEAD") "HEAD" else "GET"
+            instanceFollowRedirects = false
+            connectTimeout = PROXY_CONNECT_TIMEOUT_MS
+            readTimeout = PROXY_READ_TIMEOUT_MS
+            for ((k, v) in exactHeaders) {
+                setRequestProperty(k, v)
+            }
+            if (!exactHeaders.keys.any { it.equals("Accept-Encoding", ignoreCase = true) }) {
+                setRequestProperty("Accept-Encoding", "identity")
+            }
+            if (!rangeHeader.isNullOrBlank()) {
+                setRequestProperty("Range", rangeHeader)
+            }
+        }
+        val code = conn.responseCode
+        if (code in 301..308 && code != 304 && redirectDepth < 5) {
+            val location = conn.getHeaderField("Location")
+            conn.disconnect()
+            if (!location.isNullOrBlank()) {
+                val resolved = URL(url, location).toString()
+                return openRemoteConnectionRaw(resolved, method, rangeHeader, exactHeaders, redirectDepth + 1)
+            }
+        }
+        return conn
     }
 
     private fun openRemoteConnection(

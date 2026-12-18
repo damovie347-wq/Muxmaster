@@ -9326,6 +9326,25 @@ private fun SingleOrFocusedPlayerContent(
                             ?: rawSelectedQ?.fallbackMuxedUrl
                     } else null
                     val fallbackMuxedUrl = bestMuxedUrl ?: if (!useYtHlsManifest) availableHlsManifestUrl else null
+                    // YouTube istemci URL'leri (ANDROID_VR / IOS...) aniden 403 verebilir: Cast başlamadan önce
+                    // seçilen çiftin yedekleri doğrulanır (bkz. YouTubeCastProbe) ve ilk çalışan kullanılır.
+                    val ytAlternateStreams = if (
+                        holder.isYouTube && selectedQ != null && !useYtHlsManifest && !selectedQ.isHls
+                    ) {
+                        selectedQ.castAlternateStreams(
+                            primaryVideoUrl = targetUrlStr,
+                            primaryAudioUrl = audioUrl,
+                            muxedUrls = holder.youtubeQualities
+                                .filter { it.isMuxed && !it.isHls && it.videoUrl.isNotBlank() }
+                                .sortedWith(
+                                    compareByDescending<YouTubeQuality> { it.codec == "H.264" }
+                                        .thenByDescending { it.height }
+                                )
+                                .map { it.videoUrl }
+                        )
+                    } else {
+                        emptyList()
+                    }
                     val initialAudioTracks = buildList<CastTrackInfo> {
                         var idx = 0
                         holder.tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.forEach { group ->
@@ -9413,7 +9432,8 @@ private fun SingleOrFocusedPlayerContent(
                                 audioUrl = if (useYtHlsManifest) null else audioUrl,
                                 fallbackMuxedUrl = fallbackMuxedUrl,
                                 initialAudioTracks = initialAudioTracks,
-                                initialSubtitleTracks = initialSubtitleTracks
+                                initialSubtitleTracks = initialSubtitleTracks,
+                                alternateStreams = ytAlternateStreams
                             )
                         )
                     }

@@ -92,6 +92,11 @@ data class YouTubeQuality(
      * TV Cast için (videoUrl, audioUrl) çiftini döner.
      * Varsayılan olarak TV uyumluluğu en yüksek olan M4A (AAC) ses akışını tercih eder;
      * muxed veya HLS akışlarda `audioUrl` `null` döner.
+     *
+     * Telefon oynatıcısının kanıtlanmış (NewPipe birincil) akışını kullanır. ANDROID_VR / IOS
+     * çiftleri artık birincil seçilmez: YouTube 2026-08-17'den beri ANDROID_VR 1.65.10 URL'lerine
+     * (PO token olmadan) 403 döndürüyor; IOS URL'leri de ilk ~1 MiB sonrası 403 verebiliyor.
+     * Bu çiftler yalnızca [castAlternateStreams] içinde yedek olarak (doğrulanarak) denenir.
      */
     fun resolveCastStream(
         pref: YouTubeAudioPreference = YouTubeAudioPreference.M4A,
@@ -99,25 +104,10 @@ data class YouTubeQuality(
         selectedTrack: YouTubeAudioTrack? = null
     ): Pair<String, String?> {
         if (isMuxed || isHls) return videoUrl to null
-        val preferredPair = if (!YouTubeResolver.isAndroidVrStreamUrl(videoUrl) &&
-            !videoUrl.contains("c=IOS", ignoreCase = true)
-        ) {
-            fallbackPairs.firstOrNull {
-                !it.isHls && !it.isMuxed &&
-                    (YouTubeResolver.isAndroidVrStreamUrl(it.videoUrl) ||
-                        it.videoUrl.contains("c=IOS", ignoreCase = true)) &&
-                    (it.m4aAudioUrl != null || it.audioUrl != null)
-            }
-        } else null
-
-        val chosenVideoUrl = preferredPair?.videoUrl ?: videoUrl
+        val chosenVideoUrl = videoUrl
         val trackAudio = selectedTrack?.resolveCastUrl()
         if (trackAudio != null) {
             return chosenVideoUrl to trackAudio
-        }
-        if (preferredPair != null) {
-            val pairAudio = preferredPair.m4aAudioUrl ?: preferredPair.audioUrl ?: preferredPair.opusAudioUrl
-            if (pairAudio != null) return chosenVideoUrl to pairAudio
         }
         val isWebmVideo = codec == "VP9" || codec == "VP8" ||
             YouTubeResolver.containerExtensionForUrl(chosenVideoUrl) == "webm"
@@ -127,6 +117,40 @@ data class YouTubeQuality(
         val (resolvedAudio, _, _) = resolveAudio(pref, opusSupported)
         return chosenVideoUrl to (resolvedAudio ?: m4aAudioUrl ?: audioUrl ?: opusAudioUrl)
     }
+
+    /**
+     * Cast için, [resolveCastStream] sonucunun yedekleri: `(videoUrl, audioUrl?)`, `audioUrl == null` -> muxed.
+     * Sıra: aynı kalitenin diğer istemci çiftleri (ANDROID_VR / IOS en sona) -> muxed (360p/720p) yedekler.
+     * Hepsi Cast başlamadan önce [com.example.muxmaster.cast.YouTubeCastProbe] ile doğrulanır; böylece
+     * YouTube'un bir istemciyi kapatması (403) Cast'i bozmaz.
+     */
+    fun castAlternateStreams(
+        primaryVideoUrl: String,
+        primaryAudioUrl: String?,
+        muxedUrls: List<String> = emptyList()
+    ): List<Pair<String, String?>> {
+        if (isHls) return emptyList()
+        fun isBrokenProne(url: String): Boolean =
+            YouTubeResolver.isAndroidVrStreamUrl(url) || url.contains("c=IOS", ignoreCase = true)
+
+        val sameQuality = ArrayList<Pair<String, String?>>()
+        for (p in fallbackPairs) {
+            if (p.isHls) continue
+            if (p.isMuxed) {
+                sameQuality.add(p.videoUrl to null)
+            } else {
+                val a = p.m4aAudioUrl ?: p.audioUrl ?: p.opusAudioUrl
+                if (a != null) sameQuality.add(p.videoUrl to a)
+            }
+        }
+        val healthyFirst = sameQuality.filter { !isBrokenProne(it.first) } +
+            sameQuality.filter { isBrokenProne(it.first) }
+        val primary = primaryVideoUrl to primaryAudioUrl
+        return (healthyFirst + muxedUrls.filter { it.isNotBlank() }.map { it to null })
+            .filter { it != primary && it.first.isNotBlank() }
+            .distinct()
+    }
+
     fun resolveAudio(
         pref: YouTubeAudioPreference,
         opusSupported: Boolean

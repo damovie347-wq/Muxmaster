@@ -231,14 +231,30 @@ class UnifiedCastManager(context: Context) {
     ): Result<Unit> {
         val myGen = castGeneration.incrementAndGet()
         pollingJob?.cancel()
-        val normalizedHeaders = YouTubeResolver.buildStreamHeaders(
-            request.mediaUri.toString(),
-            request.headers
-        )
-        val effectiveRequest = if (normalizedHeaders == request.headers) {
-            request
+        // YouTube: URL'ler istemciye bağlıdır ve YouTube bir istemciyi aniden kapatabilir (403).
+        // Yayını başlatmadan önce çiftleri vekilin kullanacağı başlıklarla doğrula, ilk çalışanı seç.
+        val probedRequest = if (request.alternateStreams.isNotEmpty()) {
+            _playbackState.update {
+                it.copy(
+                    connectionState = CastConnectionState.CONNECTING,
+                    activeDevice = device,
+                    mediaTitle = request.title,
+                    isBuffering = true
+                )
+            }
+            withContext(Dispatchers.IO) { YouTubeCastProbe.chooseWorkingStream(request) }
         } else {
-            request.copy(headers = normalizedHeaders)
+            request
+        }
+        if (castGeneration.get() != myGen) return Result.success(Unit)
+        val normalizedHeaders = YouTubeResolver.buildStreamHeaders(
+            probedRequest.mediaUri.toString(),
+            probedRequest.headers
+        )
+        val effectiveRequest = if (normalizedHeaders == probedRequest.headers) {
+            probedRequest
+        } else {
+            probedRequest.copy(headers = normalizedHeaders)
         }
         lastRequest = effectiveRequest
         activeAudioRemuxIndex = null
@@ -278,6 +294,10 @@ class UnifiedCastManager(context: Context) {
             !isYouTubeStream &&
             !hasSeparateAudio
 
+        CastDiagLogger.log(
+            "CAST",
+            "PLAN device=${device.name} proto=${device.protocol} yt=$isYouTubeStream direct=$isDirectUrl sepAudio=$hasSeparateAudio hasFb=${fallbackMuxed != null} reqMime=${effectiveRequest.mimeType ?: "-"} v=[${CastDiagLogger.maskStreamMeta(effectiveRequest.mediaUri.toString())}] a=[${CastDiagLogger.maskStreamMeta(effectiveRequest.audioUrl)}] fb=[${CastDiagLogger.maskStreamMeta(fallbackMuxed)}]"
+        )
         val seededAudioId = effectiveRequest.initialAudioTracks.firstOrNull { it.isSelected }?.id
             ?: effectiveRequest.initialAudioTracks.firstOrNull()?.id
         val seededSubId = effectiveRequest.initialSubtitleTracks.firstOrNull { it.isSelected }?.id
@@ -322,6 +342,7 @@ class UnifiedCastManager(context: Context) {
             } else {
                 "video/mp4"
             }
+            CastDiagLogger.log("CAST", "FALLBACK start mime=$fallbackMime fb=[${CastDiagLogger.maskStreamMeta(fallbackMuxed)}]")
             scope.launch {
                 if (castGeneration.get() != myGen) return@launch
                 castMediaInternal(

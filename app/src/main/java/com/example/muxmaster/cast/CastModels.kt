@@ -49,6 +49,9 @@ data class CastDevice(
  *   Dolu olduğunda yerel sunucu üzerinden sıfır-transcode canlı remux başlatılır.
  * @property fallbackMuxedUrl Ayrık DASH remux başarısız olursa veya zaman aşımına uğrarsa
  *   otomatik olarak kullanılacak ses+görüntü birleşik (muxed MP4) yedek akış URL'si.
+ * @property alternateStreams YouTube için, [mediaUri]/[audioUrl] çiftinin yedekleri `(videoUrl, audioUrl?)`
+ *   (`audioUrl == null` -> muxed). Cast başlamadan önce [YouTubeCastProbe] ile doğrulanır; ilk çalışan
+ *   çift kullanılır. Boşsa hiçbir ön doğrulama yapılmaz (eski davranış).
  */
 data class CastMediaRequest(
     val mediaUri: Uri,
@@ -64,7 +67,8 @@ data class CastMediaRequest(
     val audioUrl: String? = null,
     val fallbackMuxedUrl: String? = null,
     val initialAudioTracks: List<CastTrackInfo> = emptyList(),
-    val initialSubtitleTracks: List<CastTrackInfo> = emptyList()
+    val initialSubtitleTracks: List<CastTrackInfo> = emptyList(),
+    val alternateStreams: List<Pair<String, String?>> = emptyList()
 )
 
 /**
