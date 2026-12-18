@@ -383,16 +383,11 @@ class UnifiedCastManager(context: Context) {
             withContext(Dispatchers.IO) {
                 if (isDirectUrl) {
                     server.clearMedia()
-                    val subUrl = when {
-                        effectiveRequest.subtitleUri != null -> {
-                            server.start()
-                            server.updateSubtitle(effectiveRequest.subtitleUri)
-                        }
-                        !effectiveRequest.subtitleSourceUrl.isNullOrBlank() -> {
-                            server.start()
-                            server.updateSubtitleFromUrl(effectiveRequest.subtitleSourceUrl)
-                        }
-                        else -> null
+                    val subUrl = if (effectiveRequest.subtitleUri != null) {
+                        server.start()
+                        server.updateSubtitle(effectiveRequest.subtitleUri)
+                    } else {
+                        null
                     }
                     effectiveRequest.mediaUri.toString() to subUrl
                 } else {

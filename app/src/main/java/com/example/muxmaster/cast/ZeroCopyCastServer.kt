@@ -272,8 +272,6 @@ class ZeroCopyCastServer(private val context: Context) {
 
         currentSubtitleVtt = request.subtitleUri?.let { subUri ->
             runCatching { SrtToVttConverter.convertFromUri(context, subUri) }.getOrNull()
-        } ?: request.subtitleSourceUrl?.takeIf { it.isNotBlank() }?.let { remoteUrl ->
-            fetchRemoteSubtitleVtt(remoteUrl)
         }
 
         val mediaUrl = "http://$ip:$port$mediaPath"
@@ -399,8 +397,8 @@ class ZeroCopyCastServer(private val context: Context) {
         val conn = (URL(subtitleUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             instanceFollowRedirects = true
-            connectTimeout = 7_000
-            readTimeout = 10_000
+            connectTimeout = 2_500
+            readTimeout = 4_000
             useCaches = false
             for ((k, v) in YouTubeResolver.buildStreamHeaders(subtitleUrl)) {
                 setRequestProperty(k, v)

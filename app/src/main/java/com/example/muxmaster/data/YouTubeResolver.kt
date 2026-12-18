@@ -295,21 +295,13 @@ object YouTubeResolver {
     const val ANDROID_UA =
         "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip"
 
-    const val VISIONOS_UA =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
-
     fun isAndroidVrStreamUrl(url: String?): Boolean =
         url != null && (url.contains("c=ANDROID_VR", ignoreCase = true) ||
             url.contains("/c/ANDROID_VR", ignoreCase = true))
 
-    fun isVisionOsStreamUrl(url: String?): Boolean =
-        url != null && (url.contains("c=VISIONOS", ignoreCase = true) ||
-            url.contains("/c/VISIONOS", ignoreCase = true))
-
     fun isMobileClientStreamUrl(url: String?): Boolean {
         if (url == null) return false
         return isAndroidVrStreamUrl(url) ||
-            isVisionOsStreamUrl(url) ||
             url.contains("c=IOS", ignoreCase = true) ||
             url.contains("/c/IOS", ignoreCase = true) ||
             url.contains("c=ANDROID", ignoreCase = true) ||
@@ -319,7 +311,6 @@ object YouTubeResolver {
     fun userAgentForStreamUrl(url: String?): String = when {
         url == null -> USER_AGENT
         isAndroidVrStreamUrl(url) -> ANDROID_VR_UA
-        isVisionOsStreamUrl(url) -> VISIONOS_UA
         url.contains("c=IOS", ignoreCase = true) || url.contains("/c/IOS", ignoreCase = true) -> IOS_UA
         url.contains("c=ANDROID", ignoreCase = true) || url.contains("/c/ANDROID", ignoreCase = true) -> ANDROID_UA
         else -> USER_AGENT
