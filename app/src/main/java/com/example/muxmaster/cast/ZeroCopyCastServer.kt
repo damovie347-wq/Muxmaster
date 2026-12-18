@@ -1124,9 +1124,10 @@ class ZeroCopyCastServer(private val context: Context) {
         }
         var conn: HttpURLConnection? = null
         try {
-            conn = openRemoteConnection(targetUrl, req.method, req.rangeHeader, customHeaders)
-            var finalUrl = conn.url?.toString() ?: targetUrl
-            var status = conn.responseCode
+            var activeConn: HttpURLConnection = openRemoteConnection(targetUrl, req.method, req.rangeHeader, customHeaders)
+            conn = activeConn
+            var finalUrl = activeConn.url?.toString() ?: targetUrl
+            var status = activeConn.responseCode
             if (status == 403 && YouTubeResolver.isYouTubeStreamUrl(finalUrl)) {
                 val diagClient = Regex("""[?&]c=([^&]+)""").find(finalUrl)?.groupValues?.getOrNull(1)
                     ?: Regex("""/c/([^/]+)""").find(finalUrl)?.groupValues?.getOrNull(1)
@@ -1137,8 +1138,8 @@ class ZeroCopyCastServer(private val context: Context) {
                 CastDiagLogger.log("PROXY", "403 DIAG meta=[${CastDiagLogger.maskStreamMeta(finalUrl)}] ua=$initUa ref=$initRef range=${req.rangeHeader ?: "-"}")
 
                 val retryRange = if (req.rangeHeader.equals("bytes=0-", ignoreCase = true)) "bytes=0-4194303" else req.rangeHeader
-                val candidates = listOf(
-                    "noRange" to (null as String? to initHdr),
+                val candidates: List<Pair<String, Pair<String?, Map<String, String>>>> = listOf(
+                    "noRange" to (null to initHdr),
                     "bounded" to (retryRange to initHdr),
                     "vr" to (req.rangeHeader to mapOf("User-Agent" to YouTubeResolver.ANDROID_VR_UA)),
                     "ios" to (req.rangeHeader to mapOf("User-Agent" to YouTubeResolver.IOS_UA)),
@@ -1157,8 +1158,9 @@ class ZeroCopyCastServer(private val context: Context) {
                     }.getOrNull() ?: continue
                     val attemptCode = runCatching { attemptConn.responseCode }.getOrDefault(0)
                     if (attemptCode in 200..299) {
-                        conn?.disconnect()
-                        conn = attemptConn
+                        activeConn.disconnect()
+                        activeConn = attemptConn
+                        conn = activeConn
                         finalUrl = attemptConn.url?.toString() ?: targetUrl
                         status = attemptCode
                         CastDiagLogger.log("PROXY", "403 RECOVERED via=$label status=$status c=$diagClient")
@@ -1169,23 +1171,24 @@ class ZeroCopyCastServer(private val context: Context) {
                     }
                 }
             }
-            var rawContentType = conn.contentType ?: fallbackMimeType
-            var contentLength = conn.contentLengthLong
-            var contentRange = conn.getHeaderField("Content-Range")
-            var acceptRanges = conn.getHeaderField("Accept-Ranges") ?: "bytes"
+            var rawContentType = activeConn.contentType ?: fallbackMimeType
+            var contentLength = activeConn.contentLengthLong
+            var contentRange = activeConn.getHeaderField("Content-Range")
+            var acceptRanges = activeConn.getHeaderField("Accept-Ranges") ?: "bytes"
 
             if (req.method == "HEAD" && status !in 200..299) {
-                conn.disconnect()
-                conn = openRemoteConnection(targetUrl, "GET", "bytes=0-0", customHeaders)
-                finalUrl = conn.url?.toString() ?: targetUrl
-                val probeStatus = conn.responseCode
+                activeConn.disconnect()
+                activeConn = openRemoteConnection(targetUrl, "GET", "bytes=0-0", customHeaders)
+                conn = activeConn
+                finalUrl = activeConn.url?.toString() ?: targetUrl
+                val probeStatus = activeConn.responseCode
                 if (probeStatus in 200..299) {
                     status = 200
-                    rawContentType = conn.contentType ?: fallbackMimeType
-                    contentRange = conn.getHeaderField("Content-Range")
-                    acceptRanges = conn.getHeaderField("Accept-Ranges") ?: "bytes"
+                    rawContentType = activeConn.contentType ?: fallbackMimeType
+                    contentRange = activeConn.getHeaderField("Content-Range")
+                    acceptRanges = activeConn.getHeaderField("Accept-Ranges") ?: "bytes"
                     val totalFromRange = contentRange?.substringAfterLast('/')?.trim()?.toLongOrNull()
-                    contentLength = totalFromRange ?: conn.contentLengthLong
+                    contentLength = totalFromRange ?: activeConn.contentLengthLong
                 } else {
                     status = probeStatus
                 }
@@ -1210,7 +1213,7 @@ class ZeroCopyCastServer(private val context: Context) {
                 val effectiveAcceptRanges = if (isHeadManifest) "none" else acceptRanges
                 val useKeepAlive = !isErrorStatus && keepAlive && (req.method == "HEAD" || contentLength >= 0L)
                 val headerStr = buildString {
-                    val reason = if (status == 206) "Partial Content" else conn.responseMessage ?: "OK"
+                    val reason = if (status == 206) "Partial Content" else activeConn.responseMessage ?: "OK"
                     append("HTTP/1.1 $status $reason\r\n")
                     append("Content-Type: $headCt\r\n")
                     appendCorsHeaders()
@@ -1233,7 +1236,7 @@ class ZeroCopyCastServer(private val context: Context) {
                 writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
                 val errSnippet = if (isErrorStatus) {
                     runCatching {
-                        conn.errorStream?.use { es ->
+                        activeConn.errorStream?.use { es ->
                             val buf = ByteArray(256)
                             val n = es.read(buf)
                             if (n > 0) String(buf, 0, n, StandardCharsets.UTF_8)
@@ -1257,7 +1260,7 @@ class ZeroCopyCastServer(private val context: Context) {
                     (contentLength in 1L..MAX_HLS_MANIFEST_BYTES.toLong())
                 )
 
-            val pushback = PushbackInputStream(conn.inputStream, 32)
+            val pushback = PushbackInputStream(activeConn.inputStream, 32)
             var isManifest = false
             if (shouldCheckHls) {
                 val peekBuf = ByteArray(32)
@@ -1315,7 +1318,7 @@ class ZeroCopyCastServer(private val context: Context) {
             CastDiagLogger.log("PROXY", "RES GET ${req.path} ext=${guessExtForLog(finalUrl)} status=$status ct=$finalContentType len=$contentLength")
             val useKeepAlive = keepAlive && contentLength >= 0L
             val headerStr = buildString {
-                val reason = if (status == 206) "Partial Content" else conn.responseMessage ?: "OK"
+                val reason = if (status == 206) "Partial Content" else activeConn.responseMessage ?: "OK"
                 append("HTTP/1.1 $status $reason\r\n")
                 append("Content-Type: $finalContentType\r\n")
                 appendCorsHeaders()
