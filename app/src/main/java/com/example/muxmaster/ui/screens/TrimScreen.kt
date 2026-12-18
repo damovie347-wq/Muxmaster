@@ -9268,7 +9268,13 @@ private fun SingleOrFocusedPlayerContent(
                     holder.youtubeQualities.firstOrNull { it.label == holder.selectedQualityLabel }
                         ?: holder.youtubeQualities.firstOrNull()
                 } else null
-                val selectedQ = if (rawSelectedQ != null && rawSelectedQ.codec != "H.264" && !rawSelectedQ.isHls) {
+                val selectedQ = if (
+                    rawSelectedQ != null &&
+                    device.protocol != com.example.muxmaster.cast.CastProtocol.GOOGLE_CAST &&
+                    rawSelectedQ.codec != "H.264" &&
+                    !rawSelectedQ.isHls
+                ) {
+                    // DLNA / AirPlay için güvenli H.264 seçimi; Google Cast'te seçilen kodek (H.264 / VP9 / AV1) korunur
                     holder.youtubeQualities.firstOrNull {
                         it.codec == "H.264" && it.height == rawSelectedQ.height && (!it.isMuxed && it.m4aAudioUrl != null || it.isMuxed)
                     } ?: holder.youtubeQualities.firstOrNull {
@@ -9286,8 +9292,12 @@ private fun SingleOrFocusedPlayerContent(
                     ?: rawSelectedQ?.hlsManifestUrl
                     ?: holder.youtubeQualities.firstNotNullOfOrNull { it.hlsManifestUrl }
                 val isCustomDubSelected = selectedYtAudioTrack != null && !selectedYtAudioTrack.isOriginal
+                val hasDirectOrRemuxPair = selectedQ != null &&
+                    !selectedQ.isHls &&
+                    (selectedQ.isMuxed || audioUrl != null)
                 val useYtHlsManifest = selectedQ != null &&
                     availableHlsManifestUrl != null &&
+                    !hasDirectOrRemuxPair &&
                     ((device.protocol == com.example.muxmaster.cast.CastProtocol.GOOGLE_CAST && !isCustomDubSelected) ||
                         (!selectedQ.isMuxed && audioUrl == null))
                 val effectiveYtUrl = if (useYtHlsManifest) availableHlsManifestUrl else (castPair?.first ?: selectedQ?.videoUrl)

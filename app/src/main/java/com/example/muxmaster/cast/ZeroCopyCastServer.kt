@@ -57,8 +57,8 @@ class ZeroCopyCastServer(private val context: Context) {
     companion object {
         private const val TAG = "ZeroCopyCastServer"
         private const val TRANSFER_BUFFER_SIZE = 512 * 1024 // 512 KB fixed RAM passthrough buffer (500 Mbps ready)
-        private const val SOCKET_BUFFER_SIZE = 512 * 1024   // 512 KB
-        private const val TRANSFER_CHUNK_SIZE = 8L * 1024L * 1024L // 8 MB per transferTo slice
+        private const val SOCKET_BUFFER_SIZE = 1024 * 1024   // 1 MB Wi-Fi 6 burst buffer
+        private const val TRANSFER_CHUNK_SIZE = 16L * 1024L * 1024L // 16 MB per transferTo slice
         private const val MAX_HEADER_BYTES = 32 * 1024
         private const val MAX_HLS_MANIFEST_BYTES = 4 * 1024 * 1024
         private const val PROXY_CONNECT_TIMEOUT_MS = 8_000
@@ -83,7 +83,10 @@ class ZeroCopyCastServer(private val context: Context) {
         }
 
         fun remuxMimeType(videoUrl: String?, audioUrl: String?): String {
-            return if (isWebmRemuxPair(videoUrl, audioUrl)) "video/x-matroska" else "video/mp4"
+            val webmVideo = isWebmVideoUrl(videoUrl)
+            val webmAudio = isWebmAudioUrl(audioUrl)
+            // H.264+AAC ve AV1+AAC -> fMP4; VP9/Opus kombinasyonları -> Matroska (zero-transcode)
+            return if (webmVideo || webmAudio) "video/x-matroska" else "video/mp4"
         }
 
         fun isRemuxLikelyIncompatible(
@@ -92,12 +95,14 @@ class ZeroCopyCastServer(private val context: Context) {
             protocol: CastProtocol = CastProtocol.GOOGLE_CAST
         ): Boolean {
             val v = Uri.decode(videoUrl.orEmpty()).lowercase(Locale.US)
-            if (v.contains("av01")) return true
-            if (isWebmRemuxPair(videoUrl, audioUrl)) {
-                return protocol == CastProtocol.AIRPLAY
-            }
             val webmVideo = isWebmVideoUrl(videoUrl)
             val webmAudio = isWebmAudioUrl(audioUrl)
+            // Google Cast (Chromecast / Google TV): H.264, VP9 ve AV1 cihaz destekliyorsa doğrudan zero-transcode geçir
+            if (protocol == CastProtocol.GOOGLE_CAST) {
+                return false
+            }
+            // DLNA / AirPlay: WebM/Opus ve AV1 için güvenli yedek akışa düş
+            if (v.contains("av01")) return true
             return webmVideo || webmAudio
         }
 
@@ -449,6 +454,7 @@ class ZeroCopyCastServer(private val context: Context) {
         runCatching { channel.setOption(StandardSocketOptions.SO_SNDBUF, SOCKET_BUFFER_SIZE) }
         runCatching { channel.setOption(StandardSocketOptions.SO_RCVBUF, SOCKET_BUFFER_SIZE) }
         runCatching { channel.setOption(StandardSocketOptions.SO_KEEPALIVE, true) }
+        runCatching { channel.setOption(StandardSocketOptions.IP_TOS, 0xB8) }
     }
 
     private fun handleClientLoop(client: SocketChannel) {
@@ -653,7 +659,7 @@ class ZeroCopyCastServer(private val context: Context) {
             return false
         }
 
-        if (isRemuxLikelyIncompatible(media.videoUrl, media.audioUrl)) {
+        if (isRemuxLikelyIncompatible(media.videoUrl, media.audioUrl, CastProtocol.GOOGLE_CAST)) {
             lastRemuxFailed.set(true)
             onRemuxFailed?.invoke()
             sendSimpleStatus(client, 502, "Bad Gateway", false)
@@ -1144,7 +1150,7 @@ class ZeroCopyCastServer(private val context: Context) {
                 val isHeadManifest = isHlsUrl(finalUrl) || rawContentType.contains("mpegurl", ignoreCase = true)
                 val headCt = resolveProxyContentType(finalUrl, rawContentType, isManifest = isHeadManifest)
                 val effectiveAcceptRanges = if (isHeadManifest) "none" else acceptRanges
-                val useKeepAlive = !isErrorStatus && keepAlive && contentLength >= 0L
+                val useKeepAlive = !isErrorStatus && keepAlive && (req.method == "HEAD" || contentLength >= 0L)
                 val headerStr = buildString {
                     val reason = if (status == 206) "Partial Content" else conn.responseMessage ?: "OK"
                     append("HTTP/1.1 $status $reason\r\n")
@@ -1206,7 +1212,12 @@ class ZeroCopyCastServer(private val context: Context) {
                 ) {
                     lastHlsIsFmp4 = true
                 }
-                val rewritten = rewriteHlsManifest(manifestText, finalUrl)
+                val normalizedManifest = if (isMaster && YouTubeResolver.isYouTubeStreamUrl(finalUrl)) {
+                    filterYouTubeMasterPlaylistForCast(manifestText)
+                } else {
+                    manifestText
+                }
+                val rewritten = rewriteHlsManifest(normalizedManifest, finalUrl)
                 val outBytes = rewritten.toByteArray(StandardCharsets.UTF_8)
                 val lineCount = manifestText.count { it == '\n' } + 1
                 CastDiagLogger.log(
@@ -1266,6 +1277,44 @@ class ZeroCopyCastServer(private val context: Context) {
             total += n
         }
         return baos.toByteArray()
+    }
+
+    /**
+     * YouTube HLS master playlist'i aynı anda TS (H.264/AAC) ve fMP4/VP9 (itag=60x) varyantlarını
+     * karıştırdığında Chromecast Default Media Receiver `IDLE_REASON_ERROR` veriyor.
+     * H.264 (`avc1`) varyantları mevcutsa yalnızca onları ve ses/meta satırlarını bırakır.
+     */
+    private fun filterYouTubeMasterPlaylistForCast(manifest: String): String {
+        val lines = manifest.lines()
+        val hasAvc1 = lines.any { line ->
+            line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) &&
+                line.contains("avc1", ignoreCase = true)
+        }
+        if (!hasAvc1) return manifest
+        val out = ArrayList<String>(lines.size)
+        var skipNextUri = false
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) {
+                val isAvc1 = trimmed.contains("avc1", ignoreCase = true)
+                val isIncompatible = trimmed.contains("vp09", ignoreCase = true) ||
+                    trimmed.contains("vp9", ignoreCase = true) ||
+                    trimmed.contains("av01", ignoreCase = true)
+                if (isAvc1 && !isIncompatible) {
+                    out.add(line)
+                    skipNextUri = false
+                } else {
+                    skipNextUri = true
+                }
+                continue
+            }
+            if (skipNextUri && trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+                skipNextUri = false
+                continue
+            }
+            out.add(line)
+        }
+        return out.joinToString("\n")
     }
 
     private fun rewriteHlsManifest(manifest: String, baseUrl: String): String {
