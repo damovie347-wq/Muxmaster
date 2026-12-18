@@ -714,13 +714,8 @@ class ZeroCopyCastServer(private val context: Context) {
             add("-loglevel"); add("warning")
             add("-nostdin")
             add("-threads"); add("2")
-            if (isRemoteInput) {
-                add("-analyzeduration"); add("1000000")
-                add("-probesize"); add("1000000")
-            } else {
-                add("-analyzeduration"); add("400000")
-                add("-probesize"); add("400000")
-            }
+            add("-analyzeduration"); add("1500000")
+            add("-probesize"); add("1500000")
             add("-reconnect"); add("1")
             add("-reconnect_streamed"); add("1")
             add("-reconnect_delay_max"); add("2")
@@ -881,8 +876,13 @@ class ZeroCopyCastServer(private val context: Context) {
                 add("-threads"); add("2")
             }
             add("-fflags"); add("+fastseek+genpts")
-            add("-analyzeduration"); add("1500000")
-            add("-probesize"); add("1500000")
+            if (isRemoteInput) {
+                add("-analyzeduration"); add("1000000")
+                add("-probesize"); add("1000000")
+            } else {
+                add("-analyzeduration"); add("400000")
+                add("-probesize"); add("400000")
+            }
             if (media.startPositionMs > 500L) {
                 add("-ss"); add(String.format(Locale.US, "%.3f", media.startPositionMs / 1000.0))
             }
