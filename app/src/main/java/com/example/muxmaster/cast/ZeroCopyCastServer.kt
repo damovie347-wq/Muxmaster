@@ -131,7 +131,8 @@ class ZeroCopyCastServer(private val context: Context) {
             val videoUrl: String,
             val audioUrl: String,
             val headers: Map<String, String>,
-            val mimeType: String
+            val mimeType: String,
+            val startPositionMs: Long = 0L
         ) : MediaSource()
         data class SingleSourceAudioRemux(
             val path: String,
@@ -283,6 +284,39 @@ class ZeroCopyCastServer(private val context: Context) {
      * Aktif yayın sırasında veya Direct URL modunda yalnızca altyazı dosyasını
      * günceller ve `/subtitle.vtt` adresini döner. [subtitleUri] `null` ise altyazıyı temizler.
      */
+    fun registerRemoteRemuxSeek(
+        request: CastMediaRequest,
+        startPositionMs: Long
+    ): Pair<String, String?> {
+        val port = if (running.get() && boundPort > 0) boundPort else start()
+        val ip = getLocalIpv4Address() ?: "127.0.0.1"
+        cancelAllRemuxSessions()
+        lastRemuxFailed.set(false)
+
+        val videoUrl = request.mediaUri.toString()
+        val audioUrl = request.audioUrl?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("RemoteRemux seek için ses URL'si yok")
+        val mime = remuxMimeType(videoUrl, audioUrl)
+        val ext = when (mime) {
+            "video/x-matroska" -> "mkv"
+            "video/webm" -> "webm"
+            else -> "mp4"
+        }
+        val remuxId = remuxIdCounter.incrementAndGet()
+        val mediaPath = "$REMUX_PATH_PREFIX$remuxId.$ext"
+        currentMedia = MediaSource.RemoteRemux(
+            path = mediaPath,
+            videoUrl = videoUrl,
+            audioUrl = audioUrl,
+            headers = request.headers,
+            mimeType = mime,
+            startPositionMs = startPositionMs.coerceAtLeast(0L)
+        )
+        val mediaUrl = "http://$ip:$port$mediaPath"
+        val subtitleUrl = if (currentSubtitleVtt != null) "http://$ip:$port$SUBTITLE_PATH" else null
+        return mediaUrl to subtitleUrl
+    }
+
     fun registerAudioTrackRemux(
         request: CastMediaRequest,
         audioStreamIndex: Int,
@@ -714,11 +748,20 @@ class ZeroCopyCastServer(private val context: Context) {
             add("-threads"); add("2")
             add("-analyzeduration"); add("1500000")
             add("-probesize"); add("1500000")
+            val seekSec = if (media.startPositionMs > 500L) {
+                String.format(Locale.US, "%.3f", media.startPositionMs / 1000.0)
+            } else null
+            if (seekSec != null) {
+                add("-ss"); add(seekSec)
+            }
             add("-reconnect"); add("1")
             add("-reconnect_streamed"); add("1")
             add("-reconnect_delay_max"); add("2")
             add("-rw_timeout"); add("15000000")
             add("-i"); add(localVideoUrl)
+            if (seekSec != null) {
+                add("-ss"); add(seekSec)
+            }
             add("-reconnect"); add("1")
             add("-reconnect_streamed"); add("1")
             add("-reconnect_delay_max"); add("2")

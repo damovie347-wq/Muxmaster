@@ -61,6 +61,7 @@ class UnifiedCastManager(context: Context) {
     private var lastRequest: CastMediaRequest? = null
     private var lastMimeType: String = "video/mp4"
     private var activeAudioRemuxIndex: Int? = null
+    private var isRemoteRemuxActive: Boolean = false
     private var remuxBasePositionMs: Long = 0L
     private var preservedTotalDurationMs: Long = 0L
     private val castGeneration = AtomicLong(0L)
@@ -103,7 +104,7 @@ class UnifiedCastManager(context: Context) {
                             for (t in subtitleTracks) byId[t.id] = t
                             byId.values.toList()
                         }
-                        val effectivePos = if (activeAudioRemuxIndex != null) {
+                        val effectivePos = if (activeAudioRemuxIndex != null || isRemoteRemuxActive) {
                             remuxBasePositionMs + positionMs.coerceAtLeast(0L)
                         } else {
                             positionMs
@@ -258,6 +259,7 @@ class UnifiedCastManager(context: Context) {
         }
         lastRequest = effectiveRequest
         activeAudioRemuxIndex = null
+        isRemoteRemuxActive = false
         remuxBasePositionMs = 0L
         preservedTotalDurationMs = effectiveRequest.durationMs.coerceAtLeast(0L)
 
@@ -282,6 +284,7 @@ class UnifiedCastManager(context: Context) {
         val hasSeparateAudio = !effectiveRequest.audioUrl.isNullOrBlank() && isHttp
         val fallbackMuxed = effectiveRequest.fallbackMuxedUrl?.takeIf { it.isNotBlank() }
         val isYouTubeStream = YouTubeResolver.isYouTubeStreamUrl(rawMediaStr)
+        isRemoteRemuxActive = hasSeparateAudio
 
         // Desteklenmeyen codec kombinasyonlarında (ör. AV1 veya VP9+AAC/AirPlay) doğrudan muxed MP4 yedeğe geç
         if (hasSeparateAudio && fallbackMuxed != null &&
@@ -612,6 +615,13 @@ class UnifiedCastManager(context: Context) {
             startAudioTrackRemuxStream(device, req, remuxIdx, clamped)
             return
         }
+        if (isRemoteRemuxActive) {
+            val req = lastRequest
+            if (req != null && !req.audioUrl.isNullOrBlank()) {
+                seekRemoteRemuxStream(device, req, clamped)
+                return
+            }
+        }
         _playbackState.update { it.copy(positionMs = clamped) }
         scope.launch {
             when (device.protocol) {
@@ -684,6 +694,85 @@ class UnifiedCastManager(context: Context) {
             .let { if (it >= 0) it else trackId.toInt().coerceAtLeast(0) }
         val resumePosMs = state.positionMs.coerceAtLeast(0L)
         startAudioTrackRemuxStream(device, req, audioIndex, resumePosMs)
+    }
+
+    private var remoteSeekJob: kotlinx.coroutines.Job? = null
+
+    private fun seekRemoteRemuxStream(
+        device: CastDevice,
+        req: CastMediaRequest,
+        targetPosMs: Long
+    ) {
+        val state = _playbackState.value
+        if (preservedTotalDurationMs <= 0L && state.durationMs > 0L) {
+            preservedTotalDurationMs = state.durationMs
+        }
+        remuxBasePositionMs = targetPosMs.coerceAtLeast(0L)
+        _playbackState.update {
+            it.copy(
+                isBuffering = true,
+                positionMs = remuxBasePositionMs,
+                durationMs = if (preservedTotalDurationMs > 0L) preservedTotalDurationMs else it.durationMs
+            )
+        }
+        remoteSeekJob?.cancel()
+        remoteSeekJob = scope.launch {
+            delay(180L)
+            val (remuxUrl, subUrl) = withContext(Dispatchers.IO) {
+                server.start()
+                server.registerRemoteRemuxSeek(req, remuxBasePositionMs)
+            }
+            val mime = ZeroCopyCastServer.remuxMimeType(req.mediaUri.toString(), req.audioUrl)
+            lastMimeType = mime
+            val result: Result<Unit> = when (device.protocol) {
+                CastProtocol.GOOGLE_CAST -> {
+                    googleCastBridge.castMedia(
+                        device = device,
+                        streamUrl = remuxUrl,
+                        title = state.mediaTitle,
+                        mimeType = mime,
+                        subtitleUrl = subUrl ?: state.subtitleUrl,
+                        subtitleLanguage = req.subtitleLanguage,
+                        subtitleLabel = state.subtitleLabel ?: req.subtitleLabel,
+                        startPositionMs = 0L
+                    )
+                }
+                CastProtocol.DLNA -> {
+                    val setRes = dlnaController.setAVTransportURIResult(
+                        device = device,
+                        mediaUrl = remuxUrl,
+                        title = state.mediaTitle,
+                        mimeType = mime,
+                        subtitleUrl = subUrl ?: state.subtitleUrl
+                    )
+                    if (setRes.isFailure) setRes else {
+                        delay(200L)
+                        dlnaController.playResult(device)
+                    }
+                }
+                CastProtocol.AIRPLAY -> airPlayDiscovery.playUrl(device, remuxUrl, 0.0)
+            }
+            result.fold(
+                onSuccess = {
+                    _playbackState.update {
+                        it.copy(
+                            isBuffering = false,
+                            isPlaying = true,
+                            isDirectUrl = false,
+                            streamUrl = remuxUrl
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _playbackState.update {
+                        it.copy(
+                            isBuffering = false,
+                            errorMessage = err.message ?: "İleri/geri sarma başarısız"
+                        )
+                    }
+                }
+            )
+        }
     }
 
     private fun startAudioTrackRemuxStream(
@@ -1066,7 +1155,7 @@ class UnifiedCastManager(context: Context) {
                             if (posDur != null) {
                                 val nextDur = if (posDur.second > 0L) posDur.second else current.durationMs
                                 _playbackState.update { s ->
-                                    val effPos = if (activeAudioRemuxIndex != null) {
+                                    val effPos = if (activeAudioRemuxIndex != null || isRemoteRemuxActive) {
                                         remuxBasePositionMs + posDur.first.coerceAtLeast(0L)
                                     } else {
                                         posDur.first
