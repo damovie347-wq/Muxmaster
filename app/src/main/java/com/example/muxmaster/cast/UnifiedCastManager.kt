@@ -110,7 +110,8 @@ class UnifiedCastManager(context: Context) {
                             positionMs
                         }
                         val effectiveDur = when {
-                            activeAudioRemuxIndex != null && preservedTotalDurationMs > 0L -> preservedTotalDurationMs
+                            (activeAudioRemuxIndex != null || isRemoteRemuxActive) && preservedTotalDurationMs > 0L ->
+                                maxOf(preservedTotalDurationMs, durationMs)
                             durationMs > 0L -> durationMs
                             else -> state.durationMs
                         }
@@ -637,8 +638,14 @@ class UnifiedCastManager(context: Context) {
      */
     fun seekBy(deltaMs: Long) {
         val state = _playbackState.value
-        val maxDur = if (state.durationMs > 0L) state.durationMs else Long.MAX_VALUE
-        val target = (state.positionMs + deltaMs).coerceIn(0L, maxDur)
+        val knownDur = maxOf(state.durationMs, preservedTotalDurationMs, lastRequest?.durationMs ?: 0L)
+        val maxDur = if (knownDur > 0L) knownDur else Long.MAX_VALUE
+        val basePos = if (isRemoteRemuxActive && state.isBuffering && remuxBasePositionMs > 0L) {
+            remuxBasePositionMs
+        } else {
+            state.positionMs
+        }
+        val target = (basePos + deltaMs).coerceIn(0L, maxDur)
         seekTo(target)
     }
 
@@ -681,17 +688,22 @@ class UnifiedCastManager(context: Context) {
             )
         }
 
-        if (device.protocol == CastProtocol.GOOGLE_CAST &&
-            activeAudioRemuxIndex == null &&
-            googleCastBridge.hasMediaTrack(trackId)
-        ) {
-            googleCastBridge.setActiveAudioTrack(trackId)
-            return
+        val audioIndex = state.audioTracks.indexOfFirst { it.id == trackId }
+            .let { if (it >= 0) it else trackId.toInt().coerceAtLeast(0) }
+        val selectedTrack = state.audioTracks.firstOrNull { it.id == trackId }
+        if (device.protocol == CastProtocol.GOOGLE_CAST && activeAudioRemuxIndex == null) {
+            val receiverAudioId = googleCastBridge.findAudioTrackId(
+                requestedId = trackId,
+                fallbackIndex = audioIndex,
+                language = selectedTrack?.language
+            )
+            if (receiverAudioId != null) {
+                googleCastBridge.setActiveAudioTrack(receiverAudioId)
+                return
+            }
         }
 
         val req = lastRequest ?: return
-        val audioIndex = state.audioTracks.indexOfFirst { it.id == trackId }
-            .let { if (it >= 0) it else trackId.toInt().coerceAtLeast(0) }
         val resumePosMs = state.positionMs.coerceAtLeast(0L)
         startAudioTrackRemuxStream(device, req, audioIndex, resumePosMs)
     }
@@ -704,8 +716,9 @@ class UnifiedCastManager(context: Context) {
         targetPosMs: Long
     ) {
         val state = _playbackState.value
-        if (preservedTotalDurationMs <= 0L && state.durationMs > 0L) {
-            preservedTotalDurationMs = state.durationMs
+        val bestKnownDur = maxOf(preservedTotalDurationMs, state.durationMs, req.durationMs)
+        if (bestKnownDur > preservedTotalDurationMs) {
+            preservedTotalDurationMs = bestKnownDur
         }
         remuxBasePositionMs = targetPosMs.coerceAtLeast(0L)
         _playbackState.update {
@@ -790,7 +803,9 @@ class UnifiedCastManager(context: Context) {
         val useMatroska = device.protocol == CastProtocol.GOOGLE_CAST || device.protocol == CastProtocol.DLNA
         val remuxMime = if (useMatroska) "video/x-matroska" else "video/mp4"
 
-        scope.launch {
+        remoteSeekJob?.cancel()
+        remoteSeekJob = scope.launch {
+            delay(180L)
             _playbackState.update {
                 it.copy(
                     isBuffering = true,
@@ -1160,8 +1175,8 @@ class UnifiedCastManager(context: Context) {
                                     } else {
                                         posDur.first
                                     }
-                                    val effDur = if (activeAudioRemuxIndex != null && preservedTotalDurationMs > 0L) {
-                                        preservedTotalDurationMs
+                                    val effDur = if ((activeAudioRemuxIndex != null || isRemoteRemuxActive) && preservedTotalDurationMs > 0L) {
+                                        maxOf(preservedTotalDurationMs, nextDur)
                                     } else {
                                         nextDur
                                     }
@@ -1172,7 +1187,13 @@ class UnifiedCastManager(context: Context) {
                                         transferRateBytesPerSec = rateBytes
                                     )
                                 }
-                                checkLoopRestart(posDur.first, nextDur)
+                                val loopPos = if (activeAudioRemuxIndex != null || isRemoteRemuxActive) {
+                                    remuxBasePositionMs + posDur.first.coerceAtLeast(0L)
+                                } else posDur.first
+                                val loopDur = if ((activeAudioRemuxIndex != null || isRemoteRemuxActive) && preservedTotalDurationMs > 0L) {
+                                    maxOf(preservedTotalDurationMs, nextDur)
+                                } else nextDur
+                                checkLoopRestart(loopPos, loopDur)
                             } else if (!current.isDirectUrl) {
                                 _playbackState.update { it.copy(transferRateBytesPerSec = rateBytes) }
                             }

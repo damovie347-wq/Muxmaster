@@ -406,6 +406,18 @@ class GoogleCastBridge(private val context: Context) {
         return tracks.any { it.id == trackId }
     }
 
+    fun findAudioTrackId(requestedId: Long, fallbackIndex: Int, language: String?): Long? {
+        val audioTracks = currentRemoteMediaClient()?.mediaInfo?.mediaTracks
+            ?.filter { it.type == MediaTrack.TYPE_AUDIO }
+            ?: return null
+        if (audioTracks.isEmpty()) return null
+        audioTracks.firstOrNull { it.id == requestedId }?.let { return it.id }
+        if (!language.isNullOrBlank()) {
+            audioTracks.firstOrNull { it.language.equals(language, ignoreCase = true) }?.let { return it.id }
+        }
+        return audioTracks.getOrNull(fallbackIndex)?.id
+    }
+
     fun setActiveSubtitleTrack(trackId: Long?) {
         if (trackId == null) {
             setSubtitleEnabled(false)
