@@ -109,7 +109,7 @@ class ZeroCopyCastServer(private val context: Context) {
         const val REMUX_PATH_PREFIX = "/remux/"
         const val REMUX_INPUT_PATH = "/remux-input"
         const val HLS_PROXY_PATH = "/hls-proxy"
-        private val URI_ATTR_REGEX = Regex("""URI="([^"]+)"""")
+        private val URI_ATTR_REGEX = Regex("""URI="([^"]+)"""", RegexOption.IGNORE_CASE)
     }
 
     private sealed class MediaSource {
@@ -1141,14 +1141,16 @@ class ZeroCopyCastServer(private val context: Context) {
 
             if (req.method == "HEAD" || status !in 200..299) {
                 val isErrorStatus = status !in 200..299
-                val headCt = resolveProxyContentType(finalUrl, rawContentType, isManifest = false)
+                val isHeadManifest = isHlsUrl(finalUrl) || rawContentType.contains("mpegurl", ignoreCase = true)
+                val headCt = resolveProxyContentType(finalUrl, rawContentType, isManifest = isHeadManifest)
+                val effectiveAcceptRanges = if (isHeadManifest) "none" else acceptRanges
                 val useKeepAlive = !isErrorStatus && keepAlive && contentLength >= 0L
                 val headerStr = buildString {
                     val reason = if (status == 206) "Partial Content" else conn.responseMessage ?: "OK"
                     append("HTTP/1.1 $status $reason\r\n")
                     append("Content-Type: $headCt\r\n")
                     appendCorsHeaders()
-                    append("Accept-Ranges: $acceptRanges\r\n")
+                    append("Accept-Ranges: $effectiveAcceptRanges\r\n")
                     if (isErrorStatus) {
                         append("Content-Length: 0\r\n")
                     } else if (contentLength >= 0L) {
@@ -1157,7 +1159,7 @@ class ZeroCopyCastServer(private val context: Context) {
                     if (!isErrorStatus && !contentRange.isNullOrBlank()) {
                         append("Content-Range: $contentRange\r\n")
                     }
-                    if (!isErrorStatus) {
+                    if (!isErrorStatus && !isHeadManifest) {
                         val opFlag = if (acceptRanges.equals("bytes", ignoreCase = true)) "01" else "00"
                         append("transferMode.dlna.org: Streaming\r\n")
                         append("contentFeatures.dlna.org: DLNA.ORG_OP=$opFlag;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
@@ -1165,7 +1167,7 @@ class ZeroCopyCastServer(private val context: Context) {
                     append("Connection: ").append(if (useKeepAlive) "keep-alive" else "close").append("\r\n\r\n")
                 }
                 writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
-                CastDiagLogger.log("PROXY", "RES ${req.method} ${req.path} ext=${guessExtForLog(finalUrl)} status=$status ct=$headCt len=$contentLength")
+                CastDiagLogger.log("PROXY", "RES ${req.method} ${req.path} ext=${guessExtForLog(finalUrl)} status=$status ct=$headCt len=$contentLength tag=${safeUrlTag(finalUrl)}")
                 return useKeepAlive
             }
 
@@ -1194,7 +1196,11 @@ class ZeroCopyCastServer(private val context: Context) {
             if (isManifest) {
                 val manifestBytes = readUpTo(pushback, MAX_HLS_MANIFEST_BYTES)
                 val manifestText = String(manifestBytes, StandardCharsets.UTF_8)
-                if (manifestText.contains("#EXT-X-MAP:", ignoreCase = true) ||
+                val hasMap = manifestText.contains("#EXT-X-MAP:", ignoreCase = true)
+                val hasTs = manifestText.contains(".ts", ignoreCase = true)
+                val hasMp4 = manifestText.contains(".m4s", ignoreCase = true) || manifestText.contains(".mp4", ignoreCase = true)
+                val isMaster = manifestText.contains("#EXT-X-STREAM-INF:", ignoreCase = true)
+                if (hasMap ||
                     manifestText.contains(".m4s", ignoreCase = true) ||
                     manifestText.contains("format=fmp4", ignoreCase = true)
                 ) {
@@ -1202,7 +1208,11 @@ class ZeroCopyCastServer(private val context: Context) {
                 }
                 val rewritten = rewriteHlsManifest(manifestText, finalUrl)
                 val outBytes = rewritten.toByteArray(StandardCharsets.UTF_8)
-                CastDiagLogger.log("PROXY", "RES GET ${req.path} ext=.m3u8 status=200 ct=application/vnd.apple.mpegurl fmp4=$lastHlsIsFmp4 bytes=${outBytes.size}")
+                val lineCount = manifestText.count { it == '\n' } + 1
+                CastDiagLogger.log(
+                    "PROXY",
+                    "RES GET ${req.path} ext=.m3u8 status=200 ct=application/vnd.apple.mpegurl master=$isMaster fmp4=$lastHlsIsFmp4 map=$hasMap ts=$hasTs mp4=$hasMp4 lines=$lineCount bytes=${outBytes.size} tag=${safeUrlTag(finalUrl)}"
+                )
                 val headerStr = buildString {
                     append("HTTP/1.1 200 OK\r\n")
                     append("Content-Type: application/vnd.apple.mpegurl\r\n")
@@ -1537,9 +1547,33 @@ class ZeroCopyCastServer(private val context: Context) {
         }
     }
 
+    private fun safeUrlTag(url: String): String {
+        val noQuery = url.substringBefore('?').substringBefore('#')
+        val host = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("")
+        val itag = Regex("""/itag/(\d+)""").find(noQuery)?.groupValues?.getOrNull(1)
+        val tail = noQuery.substringAfterLast('/').take(24).ifBlank { "-" }
+        return buildString {
+            append(host.take(28).ifBlank { "-" })
+            if (itag != null) append("/itag=").append(itag)
+            append('/').append(tail)
+        }
+    }
+
     private fun isHlsUrl(url: String): Boolean {
         val lower = url.lowercase(Locale.US)
         val pathOnly = lower.substringBefore('?').substringBefore('#')
+        if (pathOnly.endsWith(".ts") ||
+            pathOnly.endsWith(".m4s") ||
+            pathOnly.endsWith(".mp4") ||
+            pathOnly.endsWith(".m4a") ||
+            pathOnly.endsWith(".m4v") ||
+            pathOnly.endsWith(".aac") ||
+            pathOnly.endsWith(".webm") ||
+            pathOnly.endsWith(".mkv") ||
+            pathOnly.endsWith(".key")
+        ) {
+            return false
+        }
         return pathOnly.contains(".m3u8") ||
             lower.contains("/hls/") ||
             lower.contains("master.txt") ||
