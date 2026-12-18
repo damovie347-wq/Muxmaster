@@ -23,7 +23,7 @@ import java.net.URL
 internal object YouTubeCastProbe {
     private const val CONNECT_TIMEOUT_MS = 4_000
     private const val READ_TIMEOUT_MS = 4_000
-    private const val TOTAL_BUDGET_MS = 15_000L
+    private const val TOTAL_BUDGET_MS = 18_000L
     private const val PROBE_BYTES = 512L
     private const val DEEP_OFFSET = 3L * 1024L * 1024L
     private const val LOG_TAG = "PROBE"
@@ -34,54 +34,102 @@ internal object YouTubeCastProbe {
      * Ağ I/O yapar; arka plan iş parçacığında çağrılmalıdır.
      */
     fun chooseWorkingStream(request: CastMediaRequest): CastMediaRequest {
-        val base = request.copy(alternateStreams = emptyList())
+        val base = request.copy(alternateStreams = emptyList(), alternateAudioUrls = emptyList())
         val candidates = ArrayList<Pair<String, String?>>()
         candidates.add(request.mediaUri.toString() to request.audioUrl?.takeIf { it.isNotBlank() })
         for (alt in request.alternateStreams) {
             if (alt.first.isNotBlank() && alt !in candidates) candidates.add(alt)
         }
 
+        // Tüm alternatif ses havuzu (çapraz istemci M4A / Opus karıştırma için)
+        val audioPool = ArrayList<String>()
+        fun addAudio(u: String?) {
+            if (!u.isNullOrBlank() && u !in audioPool) audioPool.add(u)
+        }
+        for (u in request.alternateAudioUrls) addAudio(u)
+        for (cand in candidates) addAudio(cand.second)
+
+        val probeCache = HashMap<String, Boolean>()
+        fun checkCached(url: String, role: String): Boolean {
+            probeCache[url]?.let { return it }
+            val ok = isUsable(url, role)
+            probeCache[url] = ok
+            return ok
+        }
+
         val deadline = System.currentTimeMillis() + TOTAL_BUDGET_MS
+        var chosenVideo: String? = null
+        var chosenAudio: String? = null
         var chosenIndex = -1
+        var firstWorkingVideo: String? = null
+        var firstWorkingVideoIdx = -1
+
         for (index in candidates.indices) {
             if (System.currentTimeMillis() > deadline) {
                 CastDiagLogger.log(LOG_TAG, "Süre bütçesi doldu (aday=$index/${candidates.size})")
                 break
             }
             val cand = candidates[index]
-            if (!isUsable(cand.first, "video#$index")) continue
+            if (!checkCached(cand.first, "video#$index")) continue
             val audio = cand.second
-            if (audio != null && !isUsable(audio, "audio#$index")) continue
-            chosenIndex = index
-            break
+            if (audio == null) {
+                chosenVideo = cand.first
+                chosenAudio = null
+                chosenIndex = index
+                break
+            }
+            if (firstWorkingVideo == null) {
+                firstWorkingVideo = cand.first
+                firstWorkingVideoIdx = index
+            }
+            if (checkCached(audio, "audio#$index")) {
+                chosenVideo = cand.first
+                chosenAudio = audio
+                chosenIndex = index
+                break
+            }
         }
 
-        if (chosenIndex < 0) {
+        // Video çalışıyor ama eşleştirilen ses 403 verdiyse: çalışan videoyu diğer seslerle (Opus / M4A / diğer istemci) dene
+        if (chosenVideo == null && firstWorkingVideo != null && audioPool.isNotEmpty()) {
+            for ((ai, altAudio) in audioPool.withIndex()) {
+                if (System.currentTimeMillis() > deadline) break
+                if (probeCache[altAudio] == false) continue
+                if (checkCached(altAudio, "mixAudio#$ai")) {
+                    chosenVideo = firstWorkingVideo
+                    chosenAudio = altAudio
+                    chosenIndex = firstWorkingVideoIdx
+                    CastDiagLogger.log(LOG_TAG, "Çapraz eşleştirme OK: v#${firstWorkingVideoIdx} + a#${ai} ${describe(altAudio)}")
+                    break
+                }
+            }
+        }
+
+        if (chosenVideo == null) {
             CastDiagLogger.log(LOG_TAG, "Doğrulanan akış yok -> özgün istekle devam")
             return base
         }
-        if (chosenIndex == 0) {
+        val origVideo = request.mediaUri.toString()
+        val origAudio = request.audioUrl?.takeIf { it.isNotBlank() }
+        if (chosenVideo == origVideo && chosenAudio == origAudio) {
             CastDiagLogger.log(LOG_TAG, "Birincil akış doğrulandı")
             return base
         }
 
-        val picked = candidates[chosenIndex]
-        val pickedVideo = picked.first
-        val pickedAudio = picked.second
-        CastDiagLogger.log(LOG_TAG, "Yedek akış seçildi #$chosenIndex muxed=${pickedAudio == null} ${describe(pickedVideo)}")
-        return if (pickedAudio == null) {
-            val mime = if (YouTubeResolver.containerExtensionForUrl(pickedVideo) == "webm") "video/webm" else "video/mp4"
+        CastDiagLogger.log(LOG_TAG, "Yedek akış seçildi #$chosenIndex muxed=${chosenAudio == null} v=[${describe(chosenVideo)}] a=[${chosenAudio?.let(::describe) ?: "-"}]")
+        return if (chosenAudio == null) {
+            val mime = if (YouTubeResolver.containerExtensionForUrl(chosenVideo) == "webm") "video/webm" else "video/mp4"
             base.copy(
-                mediaUri = Uri.parse(pickedVideo),
+                mediaUri = Uri.parse(chosenVideo),
                 audioUrl = null,
-                headers = YouTubeResolver.buildStreamHeaders(pickedVideo, base.headers),
+                headers = YouTubeResolver.buildStreamHeaders(chosenVideo, base.headers),
                 mimeType = mime
             )
         } else {
             base.copy(
-                mediaUri = Uri.parse(pickedVideo),
-                audioUrl = pickedAudio,
-                headers = YouTubeResolver.buildStreamHeaders(pickedVideo, base.headers)
+                mediaUri = Uri.parse(chosenVideo),
+                audioUrl = chosenAudio,
+                headers = YouTubeResolver.buildStreamHeaders(chosenVideo, base.headers)
             )
         }
     }

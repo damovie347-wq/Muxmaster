@@ -261,11 +261,27 @@ class UnifiedCastManager(context: Context) {
         remuxBasePositionMs = 0L
         preservedTotalDurationMs = effectiveRequest.durationMs.coerceAtLeast(0L)
 
+        val rawMediaStr = effectiveRequest.mediaUri.toString()
+        val isRawYouTubePage = YouTubeResolver.isYouTubeUrl(rawMediaStr) &&
+            !rawMediaStr.contains("googlevideo.com", ignoreCase = true)
+        if (isRawYouTubePage) {
+            val msg = "YouTube bağlantısı henüz çözümlenmedi. Lütfen videonun yüklenmesini bekleyip tekrar deneyin."
+            CastDiagLogger.log("CAST", "REJECT raw YouTube page url=${CastDiagLogger.maskUrl(rawMediaStr)}")
+            _playbackState.update {
+                it.copy(
+                    connectionState = CastConnectionState.ERROR,
+                    isBuffering = false,
+                    errorMessage = msg
+                )
+            }
+            return Result.failure(IllegalStateException(msg))
+        }
+
         val scheme = effectiveRequest.mediaUri.scheme?.lowercase(Locale.US)
         val isHttp = scheme == "http" || scheme == "https"
         val hasSeparateAudio = !effectiveRequest.audioUrl.isNullOrBlank() && isHttp
         val fallbackMuxed = effectiveRequest.fallbackMuxedUrl?.takeIf { it.isNotBlank() }
-        val isYouTubeStream = YouTubeResolver.isYouTubeStreamUrl(effectiveRequest.mediaUri.toString())
+        val isYouTubeStream = YouTubeResolver.isYouTubeStreamUrl(rawMediaStr)
 
         // Desteklenmeyen codec kombinasyonlarında (ör. AV1 veya VP9+AAC/AirPlay) doğrudan muxed MP4 yedeğe geç
         if (hasSeparateAudio && fallbackMuxed != null &&
@@ -367,11 +383,16 @@ class UnifiedCastManager(context: Context) {
             withContext(Dispatchers.IO) {
                 if (isDirectUrl) {
                     server.clearMedia()
-                    val subUrl = if (effectiveRequest.subtitleUri != null) {
-                        server.start()
-                        server.updateSubtitle(effectiveRequest.subtitleUri)
-                    } else {
-                        null
+                    val subUrl = when {
+                        effectiveRequest.subtitleUri != null -> {
+                            server.start()
+                            server.updateSubtitle(effectiveRequest.subtitleUri)
+                        }
+                        !effectiveRequest.subtitleSourceUrl.isNullOrBlank() -> {
+                            server.start()
+                            server.updateSubtitleFromUrl(effectiveRequest.subtitleSourceUrl)
+                        }
+                        else -> null
                     }
                     effectiveRequest.mediaUri.toString() to subUrl
                 } else {
@@ -655,11 +676,7 @@ class UnifiedCastManager(context: Context) {
             )
         }
 
-        val isMkvOrWebm = lastMimeType.contains("matroska", ignoreCase = true) ||
-            lastMimeType.contains("webm", ignoreCase = true) ||
-            lastRequest?.mediaUri?.toString()?.contains(".mkv", ignoreCase = true) == true
         if (device.protocol == CastProtocol.GOOGLE_CAST &&
-            !isMkvOrWebm &&
             activeAudioRemuxIndex == null &&
             googleCastBridge.hasMediaTrack(trackId)
         ) {
@@ -802,6 +819,57 @@ class UnifiedCastManager(context: Context) {
         val req = lastRequest ?: return
         val subIndex = state.subtitleTracks.indexOfFirst { it.id == trackId }
             .let { if (it >= 0) it else trackId.toInt().coerceAtLeast(0) }
+
+        val remoteSubUrl = track?.url?.takeIf { it.startsWith("http", ignoreCase = true) }
+        if (remoteSubUrl != null) {
+            scope.launch {
+                val newSubUrl = withContext(Dispatchers.IO) {
+                    server.start()
+                    server.updateSubtitleFromUrl(remoteSubUrl)
+                } ?: return@launch
+                val finalLabel = track.name.ifBlank { "Altyazı" }
+                val lang = track.language ?: req.subtitleLanguage
+                val streamUrl = _playbackState.value.streamUrl ?: return@launch
+                _playbackState.update {
+                    it.copy(
+                        subtitleUrl = newSubUrl,
+                        hasSubtitle = true,
+                        subtitleLabel = finalLabel
+                    )
+                }
+                when (device.protocol) {
+                    CastProtocol.GOOGLE_CAST -> {
+                        googleCastBridge.reloadMediaWithSubtitle(
+                            streamUrl = streamUrl,
+                            title = _playbackState.value.mediaTitle,
+                            mimeType = lastMimeType,
+                            subtitleUrl = newSubUrl,
+                            subtitleLanguage = lang,
+                            subtitleLabel = finalLabel,
+                            currentPosMs = _playbackState.value.positionMs
+                        )
+                    }
+                    CastProtocol.DLNA -> {
+                        val setOk = dlnaController.setAVTransportURI(
+                            device = device,
+                            mediaUrl = streamUrl,
+                            title = _playbackState.value.mediaTitle,
+                            mimeType = lastMimeType,
+                            subtitleUrl = newSubUrl
+                        )
+                        if (setOk) {
+                            delay(200L)
+                            if (dlnaController.play(device) && _playbackState.value.positionMs > 1000L) {
+                                delay(450L)
+                                dlnaController.seek(device, _playbackState.value.positionMs)
+                            }
+                        }
+                    }
+                    CastProtocol.AIRPLAY -> Unit
+                }
+            }
+            return
+        }
 
         scope.launch {
             val vttFile = withContext(Dispatchers.IO) {

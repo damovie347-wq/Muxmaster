@@ -23,7 +23,8 @@ data class CastTrackInfo(
     val id: Long,
     val name: String,
     val language: String?,
-    val isSelected: Boolean
+    val isSelected: Boolean,
+    val url: String? = null
 )
 
 data class CastDevice(
@@ -68,7 +69,9 @@ data class CastMediaRequest(
     val fallbackMuxedUrl: String? = null,
     val initialAudioTracks: List<CastTrackInfo> = emptyList(),
     val initialSubtitleTracks: List<CastTrackInfo> = emptyList(),
-    val alternateStreams: List<Pair<String, String?>> = emptyList()
+    val alternateStreams: List<Pair<String, String?>> = emptyList(),
+    val alternateAudioUrls: List<String> = emptyList(),
+    val subtitleSourceUrl: String? = null
 )
 
 /**

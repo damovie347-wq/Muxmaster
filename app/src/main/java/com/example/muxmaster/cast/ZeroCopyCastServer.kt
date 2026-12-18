@@ -272,6 +272,8 @@ class ZeroCopyCastServer(private val context: Context) {
 
         currentSubtitleVtt = request.subtitleUri?.let { subUri ->
             runCatching { SrtToVttConverter.convertFromUri(context, subUri) }.getOrNull()
+        } ?: request.subtitleSourceUrl?.takeIf { it.isNotBlank() }?.let { remoteUrl ->
+            fetchRemoteSubtitleVtt(remoteUrl)
         }
 
         val mediaUrl = "http://$ip:$port$mediaPath"
@@ -380,6 +382,38 @@ class ZeroCopyCastServer(private val context: Context) {
         val ip = getLocalIpv4Address() ?: "127.0.0.1"
         return "http://$ip:$port$SUBTITLE_PATH"
     }
+
+    fun updateSubtitleFromUrl(subtitleUrl: String?): String? {
+        if (subtitleUrl.isNullOrBlank()) {
+            clearSubtitle()
+            return null
+        }
+        val vtt = fetchRemoteSubtitleVtt(subtitleUrl) ?: return null
+        currentSubtitleVtt = vtt
+        val port = if (running.get() && boundPort > 0) boundPort else start()
+        val ip = getLocalIpv4Address() ?: "127.0.0.1"
+        return "http://$ip:$port$SUBTITLE_PATH"
+    }
+
+    private fun fetchRemoteSubtitleVtt(subtitleUrl: String): ByteArray? = runCatching {
+        val conn = (URL(subtitleUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = true
+            connectTimeout = 7_000
+            readTimeout = 10_000
+            useCaches = false
+            for ((k, v) in YouTubeResolver.buildStreamHeaders(subtitleUrl)) {
+                setRequestProperty(k, v)
+            }
+            setRequestProperty("Accept-Encoding", "identity")
+        }
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching null
+            conn.inputStream.use { SrtToVttConverter.convertFromStream(it) }
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }.getOrNull()
 
     /**
      * Bellekteki aktif WebVTT altyazısını temizler.
@@ -680,8 +714,13 @@ class ZeroCopyCastServer(private val context: Context) {
             add("-loglevel"); add("warning")
             add("-nostdin")
             add("-threads"); add("2")
-            add("-analyzeduration"); add("1500000")
-            add("-probesize"); add("1500000")
+            if (isRemoteInput) {
+                add("-analyzeduration"); add("1000000")
+                add("-probesize"); add("1000000")
+            } else {
+                add("-analyzeduration"); add("400000")
+                add("-probesize"); add("400000")
+            }
             add("-reconnect"); add("1")
             add("-reconnect_streamed"); add("1")
             add("-reconnect_delay_max"); add("2")
@@ -867,6 +906,7 @@ class ZeroCopyCastServer(private val context: Context) {
                 add("-f"); add("mp4")
                 add("-movflags"); add("frag_keyframe+empty_moov+default_base_moof")
             }
+            add("-flush_packets"); add("1")
             add("-y")
             add(pipePath)
         }.toTypedArray()
@@ -883,7 +923,7 @@ class ZeroCopyCastServer(private val context: Context) {
             sessionId = session.sessionId
             activeRemuxSessions[sessionId] = session
 
-            val firstBuf = ByteArray(64 * 1024)
+            val firstBuf = ByteArray(16 * 1024)
             val firstRead = readFirstRemuxBytesWithTimeout(pipePath, pipeOpened, firstBuf) { openedStream ->
                 pipeIn = openedStream
             }

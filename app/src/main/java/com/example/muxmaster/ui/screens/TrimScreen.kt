@@ -187,6 +187,7 @@ import com.example.muxmaster.data.ScrubSeeker
 import com.example.muxmaster.data.YouTubeAudioPreference
 import com.example.muxmaster.data.YouTubeHdrPreference
 import com.example.muxmaster.data.YouTubeAudioTrack
+import com.example.muxmaster.data.YouTubeSubtitleTrack
 import com.example.muxmaster.data.YouTubeQuality
 import com.example.muxmaster.data.YouTubeChunkedDataSource
 import androidx.compose.material.icons.filled.Cast
@@ -6495,6 +6496,7 @@ internal class SlotPlayerHolder(
     var youtubeTitle: String? by mutableStateOf(null)
     var youtubeQualities: List<YouTubeQuality> by mutableStateOf(emptyList())
     var youtubeAudioTracks: List<YouTubeAudioTrack> by mutableStateOf(emptyList())
+    var youtubeSubtitles: List<YouTubeSubtitleTrack> by mutableStateOf(emptyList())
     var selectedYoutubeAudioTrackId: String? by mutableStateOf(null)
     var selectedQualityLabel: String? by mutableStateOf(null)
     var selectedQualityShort: String? by mutableStateOf(null)
@@ -7009,6 +7011,7 @@ internal class SlotPlayerHolder(
         youtubeTitle = null
         youtubeQualities = emptyList()
         youtubeAudioTracks = emptyList()
+        youtubeSubtitles = emptyList()
         selectedYoutubeAudioTrackId = null
         selectedQualityLabel = null
         selectedQualityShort = null
@@ -7042,6 +7045,7 @@ internal class SlotPlayerHolder(
                 youtubeTitle = resolved.title
                 youtubeQualities = resolved.qualities
                 youtubeAudioTracks = resolved.audioTracks
+                youtubeSubtitles = resolved.subtitles
                 selectedYoutubeAudioTrackId = resolved.audioTracks.firstOrNull { it.isOriginal }?.id
                     ?: resolved.audioTracks.firstOrNull()?.id
                 val initial = YouTubeResolver.pickDefaultQuality(resolved.qualities, youtubeHdrPrefState.value)
@@ -7251,7 +7255,19 @@ internal class SlotPlayerHolder(
             }
         val videoFactory = DefaultMediaSourceFactory(videoDataSourceFactory, extractors)
             .setLoadErrorHandlingPolicy(loadErrorPolicy)
-        val videoSource = videoFactory.createMediaSource(MediaItem.fromUri(activeVideoUrl))
+        val ytSubConfigs = youtubeSubtitles.map { sub ->
+            MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
+                .setId("yt_sub_${sub.id}")
+                .setMimeType(MimeTypes.TEXT_VTT)
+                .setLanguage(sub.languageCode)
+                .setLabel(sub.displayName)
+                .build()
+        }
+        val videoMediaItem = MediaItem.Builder()
+            .setUri(activeVideoUrl)
+            .setSubtitleConfigurations(ytSubConfigs)
+            .build()
+        val videoSource = videoFactory.createMediaSource(videoMediaItem)
         val selectedTrackAudioUrl = if (pairOverride == null && !activeIsMuxed) {
             youtubeAudioTracks.firstOrNull { it.id == selectedYoutubeAudioTrackId }
                 ?.resolveUrl(youtubeAudioPrefState.value, YouTubeResolver.isOpusSupported())
@@ -9345,6 +9361,18 @@ private fun SingleOrFocusedPlayerContent(
                     } else {
                         emptyList()
                     }
+                    val ytAlternateAudioUrls = if (
+                        holder.isYouTube && selectedQ != null && !useYtHlsManifest && !selectedQ.isHls
+                    ) {
+                        val extraTrackUrls = holder.youtubeAudioTracks.flatMap { tr ->
+                            listOfNotNull(tr.m4aUrl, tr.fallbackUrl, tr.opusUrl)
+                        }
+                        (selectedQ.castAlternateAudioUrls(audioUrl) + extraTrackUrls)
+                            .filter { it.isNotBlank() && it != audioUrl }
+                            .distinct()
+                    } else {
+                        emptyList()
+                    }
                     val initialAudioTracks = buildList<CastTrackInfo> {
                         var idx = 0
                         holder.tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.forEach { group ->
@@ -9377,15 +9405,37 @@ private fun SingleOrFocusedPlayerContent(
                                         Locale.forLanguageTag(it).displayLanguage.takeIf { d -> d.isNotBlank() }
                                     }
                                     ?: "Altyazı ${idx + 1}"
+                                val ytSubUrl = if (holder.isYouTube) {
+                                    holder.youtubeSubtitles.firstOrNull { sub ->
+                                        fmt.id == "yt_sub_${sub.id}" || sub.displayName == label
+                                    }?.url
+                                } else null
                                 add(
                                     CastTrackInfo(
                                         id = idx.toLong(),
                                         name = label,
                                         language = fmt.language,
-                                        isSelected = group.isTrackSelected(i)
+                                        isSelected = group.isTrackSelected(i),
+                                        url = ytSubUrl
                                     )
                                 )
                                 idx++
+                            }
+                        }
+                        if (holder.isYouTube) {
+                            holder.youtubeSubtitles.forEach { sub ->
+                                if (this.none { track: CastTrackInfo -> track.url == sub.url || track.name == sub.displayName }) {
+                                    add(
+                                        CastTrackInfo(
+                                            id = idx.toLong(),
+                                            name = sub.displayName,
+                                            language = sub.languageCode,
+                                            isSelected = false,
+                                            url = sub.url
+                                        )
+                                    )
+                                    idx++
+                                }
                             }
                         }
                         if (extSub != null && this.none { track: CastTrackInfo -> track.name == extSub.label }) {
@@ -9399,6 +9449,9 @@ private fun SingleOrFocusedPlayerContent(
                             )
                         }
                     }
+                    val activeYtSubTrack = if (holder.isYouTube && extSub == null) {
+                        initialSubtitleTracks.firstOrNull { it.isSelected && !it.url.isNullOrBlank() }
+                    } else null
                     val startPosMs = holder.currentAccuratePosition().coerceAtLeast(0L)
                     val totalDurMs = holder.durationMs.coerceAtLeast(0L)
                     val mediaTitle = holder.youtubeTitle ?: targetUri.lastPathSegment?.substringAfterLast('/') ?: "MuxMaster"
@@ -9424,7 +9477,8 @@ private fun SingleOrFocusedPlayerContent(
                                 title = mediaTitle,
                                 mimeType = mimeType,
                                 subtitleUri = extSub?.uri,
-                                subtitleLabel = extSub?.label ?: "Altyazı",
+                                subtitleLanguage = activeYtSubTrack?.language ?: "tr",
+                                subtitleLabel = extSub?.label ?: activeYtSubTrack?.name ?: "Altyazı",
                                 startPositionMs = startPosMs,
                                 durationMs = totalDurMs,
                                 headers = reqHeaders,
@@ -9433,7 +9487,9 @@ private fun SingleOrFocusedPlayerContent(
                                 fallbackMuxedUrl = fallbackMuxedUrl,
                                 initialAudioTracks = initialAudioTracks,
                                 initialSubtitleTracks = initialSubtitleTracks,
-                                alternateStreams = ytAlternateStreams
+                                alternateStreams = ytAlternateStreams,
+                                alternateAudioUrls = ytAlternateAudioUrls,
+                                subtitleSourceUrl = activeYtSubTrack?.url
                             )
                         )
                     }
