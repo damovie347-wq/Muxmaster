@@ -630,7 +630,7 @@ private val SEEK_EXACT = SeekParameters.EXACT
  * kalıyor") ya da 15-20 sn'lik adımlarla atlıyordu. Artık sürükleme boyunca da hedefin
  * GERÇEK karesi çözülür.
  */
-private val SEEK_SCRUB = SeekParameters.EXACT
+private val SEEK_SCRUB = SeekParameters.CLOSEST_SYNC
 /**
  * AĞ (bulut/http) kaynağı için sarma parametresi: ±1 saniye tolerans.
  *
@@ -657,8 +657,7 @@ private const val SCRUB_SAMPLE_MS = FrameClock.SCRUB_SAMPLE_MS
  * dekoderli kodeklerde davranış değişmez: sürükleme boyunca da EXACT (kare hassas).
  */
 internal fun scrubSeekParametersFor(sampleMimeType: String?): SeekParameters =
-    if (sampleMimeType == androidx.media3.common.MimeTypes.VIDEO_AV1) SeekParameters.CLOSEST_SYNC
-    else SeekParameters.EXACT
+    SeekParameters.CLOSEST_SYNC
 
 /**
  * Zoom sonrası görünür pencerenin başlangıcı: verilen an (ör. seçimin başı) pencerenin
@@ -9453,7 +9452,10 @@ private fun SingleOrFocusedPlayerContent(
                         initialSubtitleTracks.firstOrNull { it.isSelected && !it.url.isNullOrBlank() }
                     } else null
                     val startPosMs = holder.currentAccuratePosition().coerceAtLeast(0L)
-                    val totalDurMs = holder.durationMs.coerceAtLeast(0L)
+                    val totalDurMs = holder.durationMs
+                        .takeIf { it > 0L }
+                        ?: holder.player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+                        ?: 0L
                     val mediaTitle = holder.youtubeTitle ?: targetUri.lastPathSegment?.substringAfterLast('/') ?: "MuxMaster"
                     val isRemoteHttp = targetUri.scheme.equals("http", ignoreCase = true) ||
                         targetUri.scheme.equals("https", ignoreCase = true)
