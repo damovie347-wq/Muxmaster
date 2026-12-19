@@ -23,7 +23,8 @@ data class CastTrackInfo(
     val id: Long,
     val name: String,
     val language: String?,
-    val isSelected: Boolean
+    val isSelected: Boolean,
+    val url: String? = null
 )
 
 data class CastDevice(
@@ -52,9 +53,6 @@ data class CastDevice(
  * @property alternateStreams YouTube için, [mediaUri]/[audioUrl] çiftinin yedekleri `(videoUrl, audioUrl?)`
  *   (`audioUrl == null` -> muxed). Cast başlamadan önce [YouTubeCastProbe] ile doğrulanır; ilk çalışan
  *   çift kullanılır. Boşsa hiçbir ön doğrulama yapılmaz (eski davranış).
- * @property refreshStreams YouTube için: hiçbir aday doğrulanamazsa (ör. çözülen URL setinin ses akışı
- *   403 veriyorsa) YouTube bağlantısını yeniden çözüp taze bir [CastMediaRequest] üretir; `null` dönerse
- *   yenileme başarısızdır. Ağ I/O yapar, yalnızca arka plan iş parçacığında çağrılır. Bkz. [YouTubeCastProbe].
  */
 data class CastMediaRequest(
     val mediaUri: Uri,
@@ -72,7 +70,8 @@ data class CastMediaRequest(
     val initialAudioTracks: List<CastTrackInfo> = emptyList(),
     val initialSubtitleTracks: List<CastTrackInfo> = emptyList(),
     val alternateStreams: List<Pair<String, String?>> = emptyList(),
-    val refreshStreams: (() -> CastMediaRequest?)? = null
+    val alternateAudioUrls: List<String> = emptyList(),
+    val subtitleSourceUrl: String? = null
 )
 
 /**

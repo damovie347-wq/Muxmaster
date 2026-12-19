@@ -131,7 +131,8 @@ class ZeroCopyCastServer(private val context: Context) {
             val videoUrl: String,
             val audioUrl: String,
             val headers: Map<String, String>,
-            val mimeType: String
+            val mimeType: String,
+            val startPositionMs: Long = 0L
         ) : MediaSource()
         data class SingleSourceAudioRemux(
             val path: String,
@@ -283,6 +284,39 @@ class ZeroCopyCastServer(private val context: Context) {
      * Aktif yayın sırasında veya Direct URL modunda yalnızca altyazı dosyasını
      * günceller ve `/subtitle.vtt` adresini döner. [subtitleUri] `null` ise altyazıyı temizler.
      */
+    fun registerRemoteRemuxSeek(
+        request: CastMediaRequest,
+        startPositionMs: Long
+    ): Pair<String, String?> {
+        val port = if (running.get() && boundPort > 0) boundPort else start()
+        val ip = getLocalIpv4Address() ?: "127.0.0.1"
+        cancelAllRemuxSessions()
+        lastRemuxFailed.set(false)
+
+        val videoUrl = request.mediaUri.toString()
+        val audioUrl = request.audioUrl?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("RemoteRemux seek için ses URL'si yok")
+        val mime = remuxMimeType(videoUrl, audioUrl)
+        val ext = when (mime) {
+            "video/x-matroska" -> "mkv"
+            "video/webm" -> "webm"
+            else -> "mp4"
+        }
+        val remuxId = remuxIdCounter.incrementAndGet()
+        val mediaPath = "$REMUX_PATH_PREFIX$remuxId.$ext"
+        currentMedia = MediaSource.RemoteRemux(
+            path = mediaPath,
+            videoUrl = videoUrl,
+            audioUrl = audioUrl,
+            headers = request.headers,
+            mimeType = mime,
+            startPositionMs = startPositionMs.coerceAtLeast(0L)
+        )
+        val mediaUrl = "http://$ip:$port$mediaPath"
+        val subtitleUrl = if (currentSubtitleVtt != null) "http://$ip:$port$SUBTITLE_PATH" else null
+        return mediaUrl to subtitleUrl
+    }
+
     fun registerAudioTrackRemux(
         request: CastMediaRequest,
         audioStreamIndex: Int,
@@ -381,6 +415,38 @@ class ZeroCopyCastServer(private val context: Context) {
         return "http://$ip:$port$SUBTITLE_PATH"
     }
 
+    fun updateSubtitleFromUrl(subtitleUrl: String?): String? {
+        if (subtitleUrl.isNullOrBlank()) {
+            clearSubtitle()
+            return null
+        }
+        val vtt = fetchRemoteSubtitleVtt(subtitleUrl) ?: return null
+        currentSubtitleVtt = vtt
+        val port = if (running.get() && boundPort > 0) boundPort else start()
+        val ip = getLocalIpv4Address() ?: "127.0.0.1"
+        return "http://$ip:$port$SUBTITLE_PATH"
+    }
+
+    private fun fetchRemoteSubtitleVtt(subtitleUrl: String): ByteArray? = runCatching {
+        val conn = (URL(subtitleUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = true
+            connectTimeout = 2_500
+            readTimeout = 4_000
+            useCaches = false
+            for ((k, v) in YouTubeResolver.buildStreamHeaders(subtitleUrl)) {
+                setRequestProperty(k, v)
+            }
+            setRequestProperty("Accept-Encoding", "identity")
+        }
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching null
+            conn.inputStream.use { SrtToVttConverter.convertFromStream(it) }
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }.getOrNull()
+
     /**
      * Bellekteki aktif WebVTT altyazısını temizler.
      */
@@ -389,6 +455,17 @@ class ZeroCopyCastServer(private val context: Context) {
             is MediaSource.LocalFile -> if (m.file.exists()) m.file.length() else -1L
             is MediaSource.ContentUri -> if (m.sizeBytes > 0L) m.sizeBytes else queryContentLength(m.uri)
             else -> -1L
+        }
+    }
+
+    fun getRegisteredMimeType(): String? {
+        return when (val m = currentMedia) {
+            is MediaSource.LocalFile -> m.mimeType
+            is MediaSource.ContentUri -> m.mimeType
+            is MediaSource.RemoteProxy -> m.mimeType
+            is MediaSource.RemoteRemux -> m.mimeType
+            is MediaSource.SingleSourceAudioRemux -> m.mimeType
+            null -> null
         }
     }
 
@@ -682,11 +759,20 @@ class ZeroCopyCastServer(private val context: Context) {
             add("-threads"); add("2")
             add("-analyzeduration"); add("1500000")
             add("-probesize"); add("1500000")
+            val seekSec = if (media.startPositionMs > 500L) {
+                String.format(Locale.US, "%.3f", media.startPositionMs / 1000.0)
+            } else null
+            if (seekSec != null) {
+                add("-ss"); add(seekSec)
+            }
             add("-reconnect"); add("1")
             add("-reconnect_streamed"); add("1")
             add("-reconnect_delay_max"); add("2")
             add("-rw_timeout"); add("15000000")
             add("-i"); add(localVideoUrl)
+            if (seekSec != null) {
+                add("-ss"); add(seekSec)
+            }
             add("-reconnect"); add("1")
             add("-reconnect_streamed"); add("1")
             add("-reconnect_delay_max"); add("2")
@@ -842,8 +928,13 @@ class ZeroCopyCastServer(private val context: Context) {
                 add("-threads"); add("2")
             }
             add("-fflags"); add("+fastseek+genpts")
-            add("-analyzeduration"); add("1500000")
-            add("-probesize"); add("1500000")
+            if (isRemoteInput) {
+                add("-analyzeduration"); add("1000000")
+                add("-probesize"); add("1000000")
+            } else {
+                add("-analyzeduration"); add("400000")
+                add("-probesize"); add("400000")
+            }
             if (media.startPositionMs > 500L) {
                 add("-ss"); add(String.format(Locale.US, "%.3f", media.startPositionMs / 1000.0))
             }
@@ -859,11 +950,6 @@ class ZeroCopyCastServer(private val context: Context) {
             add("-c:v"); add("copy")
             if (media.mimeType == "video/x-matroska") {
                 add("-c:a"); add("copy")
-                // Ses izi değişiminde ilk baytların alıcıya daha erken ulaşması için küçük Matroska kümeleri:
-                // seekable olmayan çıkışta muxer bir kümeyi (varsayılan ~5 MB / 5 sn) tamamen biriktirip öyle yazar.
-                add("-cluster_size_limit"); add("1048576")
-                add("-cluster_time_limit"); add("2000")
-                add("-flush_packets"); add("1")
                 add("-f"); add("matroska")
             } else {
                 add("-c:a"); add("aac")
@@ -872,13 +958,13 @@ class ZeroCopyCastServer(private val context: Context) {
                 add("-f"); add("mp4")
                 add("-movflags"); add("frag_keyframe+empty_moov+default_base_moof")
             }
+            add("-flush_packets"); add("1")
             add("-y")
             add(pipePath)
         }.toTypedArray()
 
         var sessionId = -1L
         var pipeIn: FileInputStream? = null
-        val remuxStartedAtMs = System.currentTimeMillis()
 
         try {
             val session = FFmpegKit.executeWithArgumentsAsync(args) {
@@ -889,14 +975,10 @@ class ZeroCopyCastServer(private val context: Context) {
             sessionId = session.sessionId
             activeRemuxSessions[sessionId] = session
 
-            val firstBuf = ByteArray(64 * 1024)
+            val firstBuf = ByteArray(16 * 1024)
             val firstRead = readFirstRemuxBytesWithTimeout(pipePath, pipeOpened, firstBuf) { openedStream ->
                 pipeIn = openedStream
             }
-            CastDiagLogger.log(
-                "AUDIOSW",
-                "ffmpeg ilk bayt ${System.currentTimeMillis() - remuxStartedAtMs} ms (okunan=$firstRead, ses#${media.audioStreamIndex}, -ss=${media.startPositionMs} ms, uzak=$isRemoteInput)"
-            )
             if (firstRead <= 0) {
                 Log.w(
                     TAG,
@@ -1037,8 +1119,11 @@ class ZeroCopyCastServer(private val context: Context) {
             pfd.use { descriptor ->
                 FileInputStream(descriptor.fileDescriptor).use { fis ->
                     val fc = fis.channel
-                    val detectedSize = runCatching { fc.size() }.getOrElse { -1L }
-                    val total = if (detectedSize > 0L) detectedSize else media.sizeBytes
+                    val total = if (media.sizeBytes > 0L) {
+                        media.sizeBytes
+                    } else {
+                        runCatching { fc.size() }.getOrElse { -1L }
+                    }
 
                     if (total > 0L) {
                         val range = parseRangeHeader(req.rangeHeader, total)
@@ -1725,17 +1810,21 @@ class ZeroCopyCastServer(private val context: Context) {
     ) {
         var pos = startOffset
         var remaining = bytesToSend
+        var zeroCount = 0
+        val fcSize = runCatching { fc.size() }.getOrDefault(Long.MAX_VALUE)
         while (remaining > 0L && running.get() && dest.isOpen) {
             val chunk = minOf(remaining, TRANSFER_CHUNK_SIZE)
             val transferred = fc.transferTo(pos, chunk, dest)
             if (transferred > 0L) {
                 pos += transferred
                 remaining -= transferred
+                zeroCount = 0
                 totalBytesTransferred.addAndGet(transferred)
             } else {
-                // Geçici backpressure durumunda kısa bekleme
-                Thread.yield()
-                if (pos >= fc.size()) break
+                if (pos >= fcSize) break
+                zeroCount++
+                // Isınmayı önlemek için tekrar eden backpressure durumunda mikro uyku
+                if (zeroCount <= 4) Thread.yield() else Thread.sleep(2L)
             }
         }
     }
