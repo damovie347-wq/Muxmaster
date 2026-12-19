@@ -458,6 +458,17 @@ class ZeroCopyCastServer(private val context: Context) {
         }
     }
 
+    fun getRegisteredMimeType(): String? {
+        return when (val m = currentMedia) {
+            is MediaSource.LocalFile -> m.mimeType
+            is MediaSource.ContentUri -> m.mimeType
+            is MediaSource.RemoteProxy -> m.mimeType
+            is MediaSource.RemoteRemux -> m.mimeType
+            is MediaSource.SingleSourceAudioRemux -> m.mimeType
+            null -> null
+        }
+    }
+
     fun clearSubtitle() {
         currentSubtitleVtt = null
     }
@@ -1108,8 +1119,11 @@ class ZeroCopyCastServer(private val context: Context) {
             pfd.use { descriptor ->
                 FileInputStream(descriptor.fileDescriptor).use { fis ->
                     val fc = fis.channel
-                    val detectedSize = runCatching { fc.size() }.getOrElse { -1L }
-                    val total = if (detectedSize > 0L) detectedSize else media.sizeBytes
+                    val total = if (media.sizeBytes > 0L) {
+                        media.sizeBytes
+                    } else {
+                        runCatching { fc.size() }.getOrElse { -1L }
+                    }
 
                     if (total > 0L) {
                         val range = parseRangeHeader(req.rangeHeader, total)
@@ -1796,17 +1810,21 @@ class ZeroCopyCastServer(private val context: Context) {
     ) {
         var pos = startOffset
         var remaining = bytesToSend
+        var zeroCount = 0
+        val fcSize = runCatching { fc.size() }.getOrDefault(Long.MAX_VALUE)
         while (remaining > 0L && running.get() && dest.isOpen) {
             val chunk = minOf(remaining, TRANSFER_CHUNK_SIZE)
             val transferred = fc.transferTo(pos, chunk, dest)
             if (transferred > 0L) {
                 pos += transferred
                 remaining -= transferred
+                zeroCount = 0
                 totalBytesTransferred.addAndGet(transferred)
             } else {
-                // Geçici backpressure durumunda kısa bekleme
-                Thread.yield()
-                if (pos >= fc.size()) break
+                if (pos >= fcSize) break
+                zeroCount++
+                // Isınmayı önlemek için tekrar eden backpressure durumunda mikro uyku
+                if (zeroCount <= 4) Thread.yield() else Thread.sleep(2L)
             }
         }
     }

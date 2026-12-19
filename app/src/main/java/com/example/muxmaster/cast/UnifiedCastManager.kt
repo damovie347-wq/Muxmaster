@@ -428,6 +428,8 @@ class UnifiedCastManager(context: Context) {
                 effectiveRequest.audioUrl
             )
             !effectiveRequest.mimeType.isNullOrBlank() -> effectiveRequest.mimeType
+            !isDirectUrl -> server.getRegisteredMimeType()?.takeIf { it.isNotBlank() }
+                ?: guessMimeType(effectiveRequest.mediaUri)
             else -> guessMimeType(effectiveRequest.mediaUri)
         }
         lastMimeType = mimeType
@@ -448,7 +450,8 @@ class UnifiedCastManager(context: Context) {
                     subtitleLanguage = effectiveRequest.subtitleLanguage,
                     subtitleLabel = effectiveRequest.subtitleLabel,
                     startPositionMs = effectiveRequest.startPositionMs,
-                    hlsIsFmp4 = server.lastHlsIsFmp4
+                    hlsIsFmp4 = server.lastHlsIsFmp4,
+                    durationMs = preservedTotalDurationMs
                 )
             }
 
@@ -747,7 +750,12 @@ class UnifiedCastManager(context: Context) {
                         subtitleUrl = subUrl ?: state.subtitleUrl,
                         subtitleLanguage = req.subtitleLanguage,
                         subtitleLabel = state.subtitleLabel ?: req.subtitleLabel,
-                        startPositionMs = 0L
+                        startPositionMs = 0L,
+                        durationMs = if (preservedTotalDurationMs > remuxBasePositionMs) {
+                            preservedTotalDurationMs - remuxBasePositionMs
+                        } else {
+                            preservedTotalDurationMs
+                        }
                     )
                 }
                 CastProtocol.DLNA -> {
@@ -830,7 +838,12 @@ class UnifiedCastManager(context: Context) {
                         subtitleUrl = subUrl ?: state.subtitleUrl,
                         subtitleLanguage = req.subtitleLanguage,
                         subtitleLabel = state.subtitleLabel ?: req.subtitleLabel,
-                        startPositionMs = 0L
+                        startPositionMs = 0L,
+                        durationMs = if (preservedTotalDurationMs > remuxBasePositionMs) {
+                            preservedTotalDurationMs - remuxBasePositionMs
+                        } else {
+                            preservedTotalDurationMs
+                        }
                     )
                 }
                 CastProtocol.DLNA -> {
