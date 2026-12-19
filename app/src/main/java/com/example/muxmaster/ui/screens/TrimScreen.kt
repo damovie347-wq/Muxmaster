@@ -6475,12 +6475,16 @@ internal class SlotPlayerHolder(
      *   çözdüğü için görüntü saniyelerce donuyordu. H.264/HEVC/VP9'da `EXACT` korunur.
      */
     private fun applySeekParams(live: Boolean) {
-        val params = if (isCloudStream) {
+        val scheme = loadedUri?.scheme?.lowercase(Locale.US)
+        val isRemoteStream = isCloudStream || isYouTube || scheme == "http" || scheme == "https"
+        val params = if (isRemoteStream) {
+            // Ağ akışlarında (YouTube, HTTP/HTTPS, Drive) slider bırakıldığında da en yakın
+            // anahtar kareye atla; 5-20 sn'lik GOP indirme/çözme beklemesini tamamen kaldırır.
             SEEK_STREAM
         } else if (live) {
             scrubSeekParametersFor(player.videoFormat?.sampleMimeType)
         } else {
-            // Bırakma / ileri-geri atlama anında tam hedef zamana otur (eski anahtar kareye geri zıplamasın).
+            // Yerel dosyalarda kesim/kırpma hassasiyeti için EXACT korunur.
             SeekParameters.EXACT
         }
         if (appliedSeekParams != params) {

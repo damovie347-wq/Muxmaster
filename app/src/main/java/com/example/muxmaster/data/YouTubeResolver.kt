@@ -1405,6 +1405,7 @@ class YouTubeChunkedDataSource private constructor(
 
     companion object {
         const val DEFAULT_VIDEO_CHUNK_SIZE = 4L * 1024L * 1024L // 4 MB paralel parça (maks 24 MB ön-getirme)
+        private const val INITIAL_FAST_CHUNK_SIZE = 512L * 1024L // İlk açılış/seek için 512 KB (anında kare)
         const val DEFAULT_AUDIO_CHUNK_SIZE = 512L * 1024L       // 512 KB
         private const val MAX_PARALLEL_PREFETCH = 3             // 3 eşzamanlı bağlantı -> 500 Mbps doygunluk + düşük ısınma
         private val CONTENT_RANGE_TOTAL = Regex("""/(\d+)$""")
@@ -1517,10 +1518,15 @@ class YouTubeChunkedDataSource private constructor(
     @Throws(IOException::class)
     private fun openNextChunk(isInitial: Boolean): Long {
         val spec = baseSpec ?: throw IOException("DataSpec missing")
-        val reqLen = if (totalRemaining != C.LENGTH_UNSET.toLong()) {
-            minOf(chunkSizeBytes, totalRemaining)
+        val targetSize = if (isInitial && chunkSizeBytes >= 1024L * 1024L) {
+            minOf(INITIAL_FAST_CHUNK_SIZE, chunkSizeBytes)
         } else {
             chunkSizeBytes
+        }
+        val reqLen = if (totalRemaining != C.LENGTH_UNSET.toLong()) {
+            minOf(targetSize, totalRemaining)
+        } else {
+            targetSize
         }
         if (reqLen <= 0L) return 0L
 
