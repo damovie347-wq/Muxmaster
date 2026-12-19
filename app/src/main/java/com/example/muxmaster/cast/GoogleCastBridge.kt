@@ -243,6 +243,31 @@ class GoogleCastBridge(private val context: Context) {
         }
     }
 
+    /**
+     * Cihaz seçildiği anda YouTube akış doğrulama ve sunucu hazırlığı sürerken
+     * Chromecast oturumunu paralel başlatır; böylece load komutu 5-8 sn beklemez.
+     */
+    fun preConnect(device: CastDevice) {
+        if (device.protocol != CastProtocol.GOOGLE_CAST) return
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching {
+                ensureInitialized()
+                val ctx = castContext ?: return@runCatching
+                val router = mediaRouter ?: return@runCatching
+                val route = router.routes.firstOrNull { it.id == device.castRouteId || it.id == device.id }
+                    ?: return@runCatching
+                if (route.isSelected && ctx.sessionManager.currentCastSession?.isConnected == true) {
+                    return@runCatching
+                }
+                if (pendingSessionDeferred == null || pendingSessionDeferred?.isCompleted == true) {
+                    val deferred = CompletableDeferred<CastSession?>()
+                    pendingSessionDeferred = deferred
+                    router.selectRoute(route)
+                }
+            }
+        }
+    }
+
     suspend fun castMedia(
         device: CastDevice,
         streamUrl: String,
@@ -267,11 +292,16 @@ class GoogleCastBridge(private val context: Context) {
         val session: CastSession? = if (route.isSelected && ctx.sessionManager.currentCastSession?.isConnected == true) {
             ctx.sessionManager.currentCastSession
         } else {
-            pendingSessionDeferred?.cancel()
-            val deferred = CompletableDeferred<CastSession?>()
-            pendingSessionDeferred = deferred
-            router.selectRoute(route)
-            withTimeoutOrNull(15_000L) { deferred.await() }
+            val activeDeferred = pendingSessionDeferred
+            if (activeDeferred != null && route.isSelected && !activeDeferred.isCompleted) {
+                withTimeoutOrNull(12_000L) { activeDeferred.await() }
+            } else {
+                pendingSessionDeferred?.cancel()
+                val deferred = CompletableDeferred<CastSession?>()
+                pendingSessionDeferred = deferred
+                router.selectRoute(route)
+                withTimeoutOrNull(12_000L) { deferred.await() }
+            }
         }
 
         if (session == null || !session.isConnected) {

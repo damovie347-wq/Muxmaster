@@ -21,9 +21,9 @@ import java.net.URL
  * daha kötü bir sonuç üretmez.
  */
 internal object YouTubeCastProbe {
-    private const val CONNECT_TIMEOUT_MS = 2_500
-    private const val READ_TIMEOUT_MS = 2_500
-    private const val TOTAL_BUDGET_MS = 10_000L
+    private const val CONNECT_TIMEOUT_MS = 1_800
+    private const val READ_TIMEOUT_MS = 1_800
+    private const val TOTAL_BUDGET_MS = 6_000L
     private const val PROBE_BYTES = 512L
     private const val DEEP_OFFSET = 3L * 1024L * 1024L
     private const val LOG_TAG = "PROBE"

@@ -233,6 +233,10 @@ class UnifiedCastManager(context: Context) {
     ): Result<Unit> {
         val myGen = castGeneration.incrementAndGet()
         pollingJob?.cancel()
+        // Paralel bağlantı: YouTube akış doğrulaması sürerken Chromecast oturumunu önceden aç
+        if (device.protocol == CastProtocol.GOOGLE_CAST) {
+            googleCastBridge.preConnect(device)
+        }
         // YouTube: URL'ler istemciye bağlıdır ve YouTube bir istemciyi aniden kapatabilir (403).
         // Yayını başlatmadan önce çiftleri vekilin kullanacağı başlıklarla doğrula, ilk çalışanı seç.
         val probedRequest = if (request.alternateStreams.isNotEmpty()) {
@@ -618,13 +622,6 @@ class UnifiedCastManager(context: Context) {
             val req = lastRequest ?: return
             startAudioTrackRemuxStream(device, req, remuxIdx, clamped)
             return
-        }
-        if (isRemoteRemuxActive) {
-            val req = lastRequest
-            if (req != null && !req.audioUrl.isNullOrBlank()) {
-                seekRemoteRemuxStream(device, req, clamped)
-                return
-            }
         }
         _playbackState.update { it.copy(positionMs = clamped) }
         scope.launch {
