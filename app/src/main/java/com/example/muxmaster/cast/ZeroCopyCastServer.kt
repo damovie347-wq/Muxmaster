@@ -10,6 +10,7 @@ import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.FFmpegSession
 import com.arthenica.ffmpegkit.ReturnCode
 import com.example.muxmaster.data.YouTubeResolver
+import com.example.muxmaster.data.YouTubeSubtitleConverter
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -440,8 +441,20 @@ class ZeroCopyCastServer(private val context: Context) {
             setRequestProperty("Accept-Encoding", "identity")
         }
         try {
-            if (conn.responseCode !in 200..299) return@runCatching null
-            conn.inputStream.use { SrtToVttConverter.convertFromStream(it) }
+            val code = conn.responseCode
+            if (code == 429) {
+                CastDiagLogger.log("SUB", "Altyazı rate-limit (429) — spam yapılmadan atlandı")
+                return@runCatching null
+            }
+            if (code !in 200..299) return@runCatching null
+            val rawBytes = conn.inputStream.use { it.readBytes() }
+            if (rawBytes.isEmpty()) return@runCatching null
+            val rawText = rawBytes.toString(Charsets.UTF_8)
+            val isAuto = subtitleUrl.contains("tlang=", ignoreCase = true) ||
+                subtitleUrl.contains("kind=asr", ignoreCase = true)
+            YouTubeSubtitleConverter.toVtt(rawText, trimOverlap = isAuto)
+                ?.toByteArray(Charsets.UTF_8)
+                ?: SrtToVttConverter.convertFromStream(rawBytes.inputStream())
         } finally {
             runCatching { conn.disconnect() }
         }

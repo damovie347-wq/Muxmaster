@@ -146,7 +146,15 @@ data class YouTubeQuality(
         val healthyFirst = sameQuality.filter { !isBrokenProne(it.first) } +
             sameQuality.filter { isBrokenProne(it.first) }
         val primary = primaryVideoUrl to primaryAudioUrl
-        return (healthyFirst + muxedUrls.filter { it.isNotBlank() }.map { it to null })
+        val ownAudioVariants: List<Pair<String, String?>> = if (isMuxed || primaryAudioUrl == null) {
+            emptyList()
+        } else {
+            listOfNotNull(m4aAudioUrl, audioUrl, opusAudioUrl)
+                .filter { it.isNotBlank() && it != primaryAudioUrl }
+                .distinct()
+                .map { audio -> Pair<String, String?>(primaryVideoUrl, audio) }
+        }
+        return (healthyFirst + ownAudioVariants + muxedUrls.filter { it.isNotBlank() }.map { it to null })
             .filter { it != primary && it.first.isNotBlank() }
             .distinct()
     }
@@ -492,6 +500,8 @@ object YouTubeResolver {
 
         fun isOriginalVrAudio(f: VrRawFormat): Boolean =
             f.audioIsDefault ||
+                f.url.contains("acont%3Doriginal", ignoreCase = true) ||
+                f.url.contains("acont=original", ignoreCase = true) ||
                 f.audioTrackName.orEmpty().contains("original", ignoreCase = true) ||
                 f.audioTrackName.orEmpty().contains("orijinal", ignoreCase = true)
 
@@ -838,7 +848,13 @@ object YouTubeResolver {
 
         val resolvedAudioTracks = audioTrackMap.values.sortedWith(
             compareByDescending<YouTubeAudioTrack> { it.isOriginal }
-                .thenBy { if (it.locale?.startsWith("tr", ignoreCase = true) == true) 0 else 1 }
+                .thenBy {
+                    when {
+                        it.locale?.startsWith("tr", ignoreCase = true) == true -> 0
+                        it.locale?.startsWith("en", ignoreCase = true) == true -> 1
+                        else -> 2
+                    }
+                }
                 .thenBy { it.displayName.lowercase(Locale("tr")) }
         )
 
