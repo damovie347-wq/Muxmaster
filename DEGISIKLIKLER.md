@@ -1,3 +1,42 @@
+# MuxMaster — Güncelleme 15 / YouTube Cast Rastgele Açılmama Düzeltmesi + YouTube Altyazıları + Ses Değişimi
+
+Değişen/eklenen dosyalar (hepsi `app/src/main/java/com/example/muxmaster/` altında):
+`cast/CastModels.kt`, `cast/YouTubeCastProbe.kt`, `cast/YouTubeCastRefresh.kt` (yeni),
+`cast/UnifiedCastManager.kt`, `cast/ZeroCopyCastServer.kt`, `data/YouTubeResolver.kt`,
+`data/YouTubeSubtitles.kt` (yeni), `data/YouTubeSubtitleConverter.kt` (yeni),
+`ui/screens/TrimScreen.kt`, `DEGISIKLIKLER.md`.
+Yeni bağımlılık YOK, yeni izin YOK. Derleme ayarları değişmedi.
+
+## 1) YouTube Cast "bazen açılıyor, bazen açılmıyor" (kök neden)
+Günlükte (logclaude.txt) görülen: video akışı sağlam, **ses akışı (itag 140) bazı çözümlemelerde
+~3 MB'tan sonra 403 veriyor**. Bu, videonun kendisine değil o anki **çözülmüş URL setine** bağlı:
+aynı URL'ler her tıklamada hep bozuk kalıyor, birkaç saniye sonraki yeni çözümleme çalışabiliyor
+(günlükte "Birincil akış doğrulandı" ⇒ Cast açılıyor, "Doğrulanan akış yok" ⇒ açılmıyor, birebir).
+Telefon oynatıcısı bunu hata zinciriyle (yeniden çözme) kendi kendine düzeltiyordu, Cast'te yoktu.
+- `YouTubeCastProbe`: hiçbir aday doğrulanamazsa artık YouTube bağlantısı **otomatik yeniden çözülüp**
+  taze URL seti tekrar doğrulanıyor (en fazla 5 tur / ~75 sn). Doğrulanan ilk set kullanılır.
+  Hiçbiri olmazsa eski davranışla devam eder (eskisinden kötü olmaz).
+- `YouTubeCastRefresh` (yeni): aynı kalite/kodek/ses izi için taze (video, ses) çiftini üretir.
+- `castAlternateStreams`: aynı video + kalitenin DİĞER ses biçimleri (Opus/alternatif) de yedek aday.
+- `TrimScreen`: YouTube akışları henüz çözülmemişken Cast'e basılırsa ham `watch` bağlantısı TV'ye
+  gönderilmez; "YouTube akışı hazırlanıyor" uyarısı çıkar (günlükteki 16:17:12 tek seferlik hata).
+
+## 2) YouTube altyazıları (telefon oynatıcı + Cast)
+- Altyazı menüsünde yeni bölüm: **"YouTube altyazıları"** (yükleyenin eklediği + otomatik üretilen).
+- Videoda Türkçe yoksa **"Türkçe (otomatik çeviri)"** (YouTube `tlang=tr`) her videoya eklenir.
+- Seçilen altyazı `.vtt` olarak indirilip temizlenir (TTML / srv3 / srv1 / VTT desteklenir) ve
+  oynatıcıya "harici altyazı" olarak eklenir. **Cast başlatırken seçili altyazı TV'ye de gider.**
+- Not: altyazıyı Cast'ten ÖNCE seçin; YouTube yayını sürerken altyazı değiştirmek akışı baştan
+  yükleyeceği için bilerek eklenmedi.
+- Hata ayıklama: Cast tanılama günlüğünde `[SUB]` satırları.
+
+## 3) Çok sesli filmde ses değişimi (Cast)
+- Ses değişiminde ffmpeg çıktısı küçük Matroska kümeleriyle (`cluster_size_limit/cluster_time_limit`,
+  `flush_packets`) yazılır; ilk baytlar alıcıya daha erken ulaşır.
+- Cast tanılama günlüğüne `[AUDIOSW]` satırları eklendi (değişimin hangi aşamada ne kadar sürdüğü).
+- Not: Chromecast, ilerleyen (progressive) MKV'de canlı ses izi değiştirmeyi desteklemez; bu yüzden
+  değişim akışı yeniden yükler (kısa bir yükleme ekranı olur). Süre artık günlükle ölçülebilir.
+
 # MuxMaster — Güncelleme 14 / Boyuta Göre Bölme + Ölçülen Hız Artışı
 
 Değişen/eklenen dosyalar: `data/FastCopy.kt` (yeni), `data/PerfLab.kt` (yeni),

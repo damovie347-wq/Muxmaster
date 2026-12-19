@@ -252,8 +252,7 @@ class GoogleCastBridge(private val context: Context) {
         subtitleLanguage: String,
         subtitleLabel: String,
         startPositionMs: Long,
-        hlsIsFmp4: Boolean = false,
-        durationMs: Long = 0L
+        hlsIsFmp4: Boolean = false
     ): Result<Unit> = withContext(Dispatchers.Main.immediate) {
         ensureInitialized()
         val ctx = castContext
@@ -292,8 +291,7 @@ class GoogleCastBridge(private val context: Context) {
             subtitleLanguage = subtitleLanguage,
             subtitleLabel = subtitleLabel,
             startPositionMs = startPositionMs,
-            hlsIsFmp4 = hlsIsFmp4,
-            durationMs = durationMs
+            hlsIsFmp4 = hlsIsFmp4
         )
 
         val isLocalProxy = streamUrl.contains("/media") || streamUrl.contains("/remux/") || streamUrl.contains("/hls-proxy")
@@ -408,18 +406,6 @@ class GoogleCastBridge(private val context: Context) {
         return tracks.any { it.id == trackId }
     }
 
-    fun findAudioTrackId(requestedId: Long, fallbackIndex: Int, language: String?): Long? {
-        val audioTracks = currentRemoteMediaClient()?.mediaInfo?.mediaTracks
-            ?.filter { it.type == MediaTrack.TYPE_AUDIO }
-            ?: return null
-        if (audioTracks.isEmpty()) return null
-        audioTracks.firstOrNull { it.id == requestedId }?.let { return it.id }
-        if (!language.isNullOrBlank()) {
-            audioTracks.firstOrNull { it.language.equals(language, ignoreCase = true) }?.let { return it.id }
-        }
-        return audioTracks.getOrNull(fallbackIndex)?.id
-    }
-
     fun setActiveSubtitleTrack(trackId: Long?) {
         if (trackId == null) {
             setSubtitleEnabled(false)
@@ -490,8 +476,7 @@ class GoogleCastBridge(private val context: Context) {
         subtitleLanguage: String,
         subtitleLabel: String,
         startPositionMs: Long,
-        hlsIsFmp4: Boolean = false,
-        durationMs: Long = 0L
+        hlsIsFmp4: Boolean = false
     ): MediaLoadRequestData {
         val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
             putString(MediaMetadata.KEY_TITLE, title)
@@ -514,10 +499,6 @@ class GoogleCastBridge(private val context: Context) {
             .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
             .setContentType(mimeType)
             .setMetadata(metadata)
-
-        if (durationMs > 0L) {
-            mediaInfoBuilder.setStreamDuration(durationMs)
-        }
 
         if (mimeType.equals("application/x-mpegURL", ignoreCase = true) ||
             mimeType.contains("mpegurl", ignoreCase = true)

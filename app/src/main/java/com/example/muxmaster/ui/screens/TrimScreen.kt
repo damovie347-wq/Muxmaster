@@ -187,9 +187,10 @@ import com.example.muxmaster.data.ScrubSeeker
 import com.example.muxmaster.data.YouTubeAudioPreference
 import com.example.muxmaster.data.YouTubeHdrPreference
 import com.example.muxmaster.data.YouTubeAudioTrack
-import com.example.muxmaster.data.YouTubeSubtitleTrack
 import com.example.muxmaster.data.YouTubeQuality
 import com.example.muxmaster.data.YouTubeChunkedDataSource
+import com.example.muxmaster.data.YouTubeSubtitleTrack
+import com.example.muxmaster.data.YouTubeSubtitles
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
 import com.example.muxmaster.cast.ActiveCastControlBar
@@ -2838,6 +2839,8 @@ internal fun TrackMenuButtons(
     youtubeAudioTracks: List<YouTubeAudioTrack> = emptyList(),
     selectedYoutubeAudioTrackId: String? = null,
     onSelectYoutubeAudioTrack: ((YouTubeAudioTrack) -> Unit)? = null,
+    youtubeSubtitles: List<YouTubeSubtitleTrack> = emptyList(),
+    youtubeVideoKey: String? = null,
     onMenuState: (Boolean) -> Unit = {}
 ) {
     val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
@@ -2909,6 +2912,65 @@ internal fun TrackMenuButtons(
             player.addListener(oneShotSelector)
             applyMergedMediaSource(ctx, player, pos, wasPlaying)
             Toast.makeText(ctx, "Harici altyazı eklendi: $label", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // YouTube altyazıları (yükleyenin eklediği + otomatik + Türkçe otomatik çeviri): seçilince .vtt'ye indirilip
+    // "harici altyazı" olarak eklenir; böylece oynatıcıda görünür ve Cast başlarken TV'ye de gönderilir.
+    val ytScope = rememberCoroutineScope()
+    var ytSubLoadingId by remember { mutableStateOf<String?>(null) }
+    val selectYoutubeSubtitle: (YouTubeSubtitleTrack) -> Unit = selectYt@{ yt ->
+        val key = youtubeVideoKey
+        if (key == null || ytSubLoadingId != null) return@selectYt
+        ytSubLoadingId = yt.id
+        ytScope.launch {
+            val file = withContext(Dispatchers.IO) {
+                runCatching {
+                    YouTubeSubtitles.fetchToVttFile(ctx.cacheDir, yt, key) { u ->
+                        listOf(
+                            YouTubeResolver.userAgentForStreamUrl(u),
+                            YouTubeResolver.userAgentForStreamUrl(null)
+                        )
+                    }
+                }.getOrNull()
+            }
+            ytSubLoadingId = null
+            if (file == null) {
+                Toast.makeText(ctx, "Bu altyazı şu anda indirilemedi, biraz sonra tekrar deneyin", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            syncState.externalSubtitles.removeAll { it.uri.path?.contains("/yt_subs/") == true }
+            syncState.externalSubtitles.add(
+                ExternalTrackItem(
+                    uri = Uri.fromFile(file),
+                    label = yt.displayName,
+                    mimeType = MimeTypes.TEXT_VTT
+                )
+            )
+            val targetId = "ext_sub_${syncState.externalSubtitles.lastIndex}"
+            val pos = player.currentPosition.coerceAtLeast(0L)
+            val wasPlaying = player.playWhenReady
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .build()
+            val oneShotSelector = object : Player.Listener {
+                override fun onTracksChanged(tracks: Tracks) {
+                    val extGroup = tracks.groups.firstOrNull { g ->
+                        g.type == C.TRACK_TYPE_TEXT &&
+                            (0 until g.length).any { i -> g.getTrackFormat(i).id == targetId }
+                    } ?: return
+                    val idx = (0 until extGroup.length).first { extGroup.getTrackFormat(it).id == targetId }
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .setOverrideForType(TrackSelectionOverride(extGroup.mediaTrackGroup, idx))
+                        .build()
+                    player.removeListener(this)
+                }
+            }
+            player.addListener(oneShotSelector)
+            applyMergedMediaSource(ctx, player, pos, wasPlaying)
+            Toast.makeText(ctx, "Altyazı: ${yt.displayName}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -3314,6 +3376,42 @@ internal fun TrackMenuButtons(
                 leadingIcon = { TickIcon(textAuto) },
                 onClick = { auto(C.TRACK_TYPE_TEXT); textMenu = false }
             )
+            if (youtubeSubtitles.isNotEmpty() && youtubeVideoKey != null) {
+                HorizontalDivider()
+                Text(
+                    "YouTube altyazıları",
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 2.dp)
+                )
+                youtubeSubtitles.forEach { yt ->
+                    val ytFile = YouTubeSubtitles.cacheFile(ctx.cacheDir, youtubeVideoKey, yt.id)
+                    val ytExtIdx = syncState.externalSubtitles.indexOfFirst { it.uri.path == ytFile.absolutePath }
+                    val ytSelected = ytExtIdx >= 0 && !textOff && textGroups.any { g ->
+                        (0 until g.length).any { i ->
+                            g.isTrackSelected(i) && g.getTrackFormat(i).id == "ext_sub_$ytExtIdx"
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                textMenu = false
+                                selectYoutubeSubtitle(yt)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        TickIcon(ytSelected)
+                        Spacer(Modifier.width(12.dp))
+                        Text(yt.displayName, modifier = Modifier.weight(1f), fontSize = 14.sp)
+                        if (ytSubLoadingId == yt.id) {
+                            Spacer(Modifier.width(10.dp))
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        }
+                    }
+                }
+                HorizontalDivider()
+            }
             var n = 0
             textGroups.forEach { g ->
                 for (i in 0 until g.length) {
@@ -7012,6 +7110,11 @@ internal class SlotPlayerHolder(
         youtubeQualities = emptyList()
         youtubeAudioTracks = emptyList()
         youtubeSubtitles = emptyList()
+        // Önceki YouTube videosundan kalan altyazı dosyası yeni videoya taşınmasın
+        runCatching {
+            PlayerSyncRegistry.get(player, appContext).externalSubtitles
+                .removeAll { it.uri.path?.contains("/yt_subs/") == true }
+        }
         selectedYoutubeAudioTrackId = null
         selectedQualityLabel = null
         selectedQualityShort = null
@@ -7255,19 +7358,7 @@ internal class SlotPlayerHolder(
             }
         val videoFactory = DefaultMediaSourceFactory(videoDataSourceFactory, extractors)
             .setLoadErrorHandlingPolicy(loadErrorPolicy)
-        val ytSubConfigs = youtubeSubtitles.map { sub ->
-            MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
-                .setId("yt_sub_${sub.id}")
-                .setMimeType(MimeTypes.TEXT_VTT)
-                .setLanguage(sub.languageCode)
-                .setLabel(sub.displayName)
-                .build()
-        }
-        val videoMediaItem = MediaItem.Builder()
-            .setUri(activeVideoUrl)
-            .setSubtitleConfigurations(ytSubConfigs)
-            .build()
-        val videoSource = videoFactory.createMediaSource(videoMediaItem)
+        val videoSource = videoFactory.createMediaSource(MediaItem.fromUri(activeVideoUrl))
         val selectedTrackAudioUrl = if (pairOverride == null && !activeIsMuxed) {
             youtubeAudioTracks.firstOrNull { it.id == selectedYoutubeAudioTrackId }
                 ?.resolveUrl(youtubeAudioPrefState.value, YouTubeResolver.isOpusSupported())
@@ -7330,6 +7421,10 @@ internal class SlotPlayerHolder(
         player.prepare()
         player.playWhenReady = resumePlay
     }
+
+    /** YouTube altyazı önbellek dosyaları için video başına kararlı anahtar. */
+    fun youtubeSubtitleKey(): String? =
+        loadedUri?.toString()?.let { "yt" + Integer.toHexString(it.hashCode()) }
 
     fun selectYouTubeAudioTrack(track: YouTubeAudioTrack) {
         if (released || !isYouTube || selectedYoutubeAudioTrackId == track.id) return
@@ -9055,7 +9150,9 @@ private fun SingleOrFocusedPlayerContent(
                             youtubeM4aUrl = ytM4a,
                             youtubeAudioTracks = if (holder.isYouTube) holder.youtubeAudioTracks else emptyList(),
                             selectedYoutubeAudioTrackId = holder.selectedYoutubeAudioTrackId,
-                            onSelectYoutubeAudioTrack = { track -> holder.selectYouTubeAudioTrack(track) }
+                            onSelectYoutubeAudioTrack = { track -> holder.selectYouTubeAudioTrack(track) },
+                            youtubeSubtitles = if (holder.isYouTube) holder.youtubeSubtitles else emptyList(),
+                            youtubeVideoKey = if (holder.isYouTube) holder.youtubeSubtitleKey() else null
                         ) { onMenuOpen(it) }
                         IconButton(
                             onClick = {
@@ -9278,7 +9375,7 @@ private fun SingleOrFocusedPlayerContent(
             isLocalOrDriveMedia = isLocalOrDriveMedia,
             errorMessage = castPlayback.errorMessage,
             onRefresh = { castManager.discoverDevices() },
-            onDeviceSelected = { device ->
+            onDeviceSelected = onDeviceSelected@{ device ->
                 castPickerOpen = false
                 val rawSelectedQ = if (holder.isYouTube) {
                     holder.youtubeQualities.firstOrNull { it.label == holder.selectedQualityLabel }
@@ -9302,6 +9399,11 @@ private fun SingleOrFocusedPlayerContent(
                         ?: holder.youtubeAudioTracks.firstOrNull { it.isOriginal }
                         ?: holder.youtubeAudioTracks.firstOrNull()
                 } else null
+                if (holder.isYouTube && rawSelectedQ == null) {
+                    // YouTube akışları henüz çözülmedi: ham izleme (watch) bağlantısı TV'ye gönderilemez.
+                    Toast.makeText(context, "YouTube akışı hazırlanıyor, birazdan tekrar deneyin", Toast.LENGTH_SHORT).show()
+                    return@onDeviceSelected
+                }
                 val castPair = selectedQ?.resolveCastStream(selectedTrack = selectedYtAudioTrack)
                 val audioUrl = castPair?.second
                 val availableHlsManifestUrl = selectedQ?.hlsManifestUrl
@@ -9361,18 +9463,6 @@ private fun SingleOrFocusedPlayerContent(
                     } else {
                         emptyList()
                     }
-                    val ytAlternateAudioUrls = if (
-                        holder.isYouTube && selectedQ != null && !useYtHlsManifest && !selectedQ.isHls
-                    ) {
-                        val extraTrackUrls = holder.youtubeAudioTracks.flatMap { tr ->
-                            listOfNotNull(tr.m4aUrl, tr.fallbackUrl, tr.opusUrl)
-                        }
-                        (selectedQ.castAlternateAudioUrls(audioUrl) + extraTrackUrls)
-                            .filter { it.isNotBlank() && it != audioUrl }
-                            .distinct()
-                    } else {
-                        emptyList()
-                    }
                     val initialAudioTracks = buildList<CastTrackInfo> {
                         var idx = 0
                         holder.tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.forEach { group ->
@@ -9405,37 +9495,15 @@ private fun SingleOrFocusedPlayerContent(
                                         Locale.forLanguageTag(it).displayLanguage.takeIf { d -> d.isNotBlank() }
                                     }
                                     ?: "Altyazı ${idx + 1}"
-                                val ytSubUrl = if (holder.isYouTube) {
-                                    holder.youtubeSubtitles.firstOrNull { sub ->
-                                        fmt.id == "yt_sub_${sub.id}" || sub.displayName == label
-                                    }?.url
-                                } else null
                                 add(
                                     CastTrackInfo(
                                         id = idx.toLong(),
                                         name = label,
                                         language = fmt.language,
-                                        isSelected = group.isTrackSelected(i),
-                                        url = ytSubUrl
+                                        isSelected = group.isTrackSelected(i)
                                     )
                                 )
                                 idx++
-                            }
-                        }
-                        if (holder.isYouTube) {
-                            holder.youtubeSubtitles.forEach { sub ->
-                                if (this.none { track: CastTrackInfo -> track.url == sub.url || track.name == sub.displayName }) {
-                                    add(
-                                        CastTrackInfo(
-                                            id = idx.toLong(),
-                                            name = sub.displayName,
-                                            language = sub.languageCode,
-                                            isSelected = false,
-                                            url = sub.url
-                                        )
-                                    )
-                                    idx++
-                                }
                             }
                         }
                         if (extSub != null && this.none { track: CastTrackInfo -> track.name == extSub.label }) {
@@ -9449,9 +9517,6 @@ private fun SingleOrFocusedPlayerContent(
                             )
                         }
                     }
-                    val activeYtSubTrack = if (holder.isYouTube && extSub == null) {
-                        initialSubtitleTracks.firstOrNull { it.isSelected && !it.url.isNullOrBlank() }
-                    } else null
                     val startPosMs = holder.currentAccuratePosition().coerceAtLeast(0L)
                     val totalDurMs = holder.durationMs.coerceAtLeast(0L)
                     val mediaTitle = holder.youtubeTitle ?: targetUri.lastPathSegment?.substringAfterLast('/') ?: "MuxMaster"
@@ -9470,27 +9535,51 @@ private fun SingleOrFocusedPlayerContent(
                                 holder.player.stop()
                             }
                         }
+                        val castRequest = CastMediaRequest(
+                            mediaUri = targetUri,
+                            title = mediaTitle,
+                            mimeType = mimeType,
+                            subtitleUri = extSub?.uri,
+                            subtitleLabel = extSub?.label ?: "Altyazı",
+                            startPositionMs = startPosMs,
+                            durationMs = totalDurMs,
+                            headers = reqHeaders,
+                            routeThroughPhone = routeThroughPhone,
+                            audioUrl = if (useYtHlsManifest) null else audioUrl,
+                            fallbackMuxedUrl = fallbackMuxedUrl,
+                            initialAudioTracks = initialAudioTracks,
+                            initialSubtitleTracks = initialSubtitleTracks,
+                            alternateStreams = ytAlternateStreams
+                        )
+                        // YouTube: çözülen URL setinin ses akışı bazen 403 verir (çözümleme anına bağlı).
+                        // Hiçbir aday doğrulanamazsa Cast, videoyu yeniden çözüp taze URL setiyle tekrar dener.
+                        val refreshWatchUrl = holder.loadedUri?.toString()
+                        val refreshQ = selectedQ
+                        val refreshAudioTrackId = selectedYtAudioTrack?.id
+                        val canRefreshYt = holder.isYouTube && refreshQ != null && !refreshWatchUrl.isNullOrBlank() &&
+                            !useYtHlsManifest && !refreshQ.isHls
+                        val requestWithRefresh = if (canRefreshYt && refreshQ != null && refreshWatchUrl != null) {
+                            val refreshLabel = refreshQ.label
+                            val refreshHeight = refreshQ.height
+                            val refreshCodec = refreshQ.codec
+                            castRequest.copy(
+                                refreshStreams = {
+                                    com.example.muxmaster.cast.YouTubeCastRefresh.buildFreshRequest(
+                                        watchUrl = refreshWatchUrl,
+                                        template = castRequest,
+                                        qualityLabel = refreshLabel,
+                                        qualityHeight = refreshHeight,
+                                        qualityCodec = refreshCodec,
+                                        audioTrackId = refreshAudioTrackId
+                                    )
+                                }
+                            )
+                        } else {
+                            castRequest
+                        }
                         castManager.castMedia(
                             device = device,
-                            request = CastMediaRequest(
-                                mediaUri = targetUri,
-                                title = mediaTitle,
-                                mimeType = mimeType,
-                                subtitleUri = extSub?.uri,
-                                subtitleLanguage = activeYtSubTrack?.language ?: "tr",
-                                subtitleLabel = extSub?.label ?: activeYtSubTrack?.name ?: "Altyazı",
-                                startPositionMs = startPosMs,
-                                durationMs = totalDurMs,
-                                headers = reqHeaders,
-                                routeThroughPhone = routeThroughPhone,
-                                audioUrl = if (useYtHlsManifest) null else audioUrl,
-                                fallbackMuxedUrl = fallbackMuxedUrl,
-                                initialAudioTracks = initialAudioTracks,
-                                initialSubtitleTracks = initialSubtitleTracks,
-                                alternateStreams = ytAlternateStreams,
-                                alternateAudioUrls = ytAlternateAudioUrls,
-                                subtitleSourceUrl = activeYtSubTrack?.url
-                            )
+                            request = requestWithRefresh
                         )
                     }
 
