@@ -1569,7 +1569,7 @@ class ZeroCopyCastServer(private val context: Context) {
                         }
                     }
                     if (prefetched != null && nextOpenStart != pos) {
-                        runCatching { prefetched.disconnect() }
+                        runCatching { prefetched?.disconnect() }
                         prefetched = null
                     }
                     val c: HttpURLConnection = pending ?: prefetched ?: try {
