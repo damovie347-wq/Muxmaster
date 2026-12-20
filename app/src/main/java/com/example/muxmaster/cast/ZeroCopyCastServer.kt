@@ -1553,16 +1553,51 @@ class ZeroCopyCastServer(private val context: Context) {
             var pos = start
             var pending: HttpURLConnection? = firstConn
             firstConn = null
-            while (pos <= endInclusive && running.get() && client.isOpen) {
-                val chunkEnd = minOf(endInclusive, pos + YT_UPSTREAM_CHUNK_BYTES - 1L)
-                // Sonraki parçalar yönlendirme (302) sonrası nihai adresten istenir (her parçada ek bir atlama olmaz);
-                // o başarısız olursa özgün adrese dönülür.
-                val c: HttpURLConnection = pending ?: try {
-                    openYouTubeChunk(finalUrl, pos, chunkEnd, customHeaders)
-                } catch (_: IOException) {
-                    openYouTubeChunk(targetUrl, pos, chunkEnd, customHeaders)
-                }
-                pending = null
+            var prefetcher: ExecutorService? = null
+            var nextOpen: java.util.concurrent.Future<HttpURLConnection>? = null
+            var nextOpenStart = -1L
+            try {
+                while (pos <= endInclusive && running.get() && client.isOpen) {
+                    val chunkEnd = minOf(endInclusive, pos + YT_UPSTREAM_CHUNK_BYTES - 1L)
+                    var prefetched: HttpURLConnection? = nextOpen?.let { f ->
+                        nextOpen = null
+                        try {
+                            f.get(15, java.util.concurrent.TimeUnit.SECONDS)
+                        } catch (_: Exception) {
+                            f.cancel(true)
+                            null
+                        }
+                    }
+                    if (prefetched != null && nextOpenStart != pos) {
+                        runCatching { prefetched.disconnect() }
+                        prefetched = null
+                    }
+                    val c: HttpURLConnection = pending ?: prefetched ?: try {
+                        openYouTubeChunk(finalUrl, pos, chunkEnd, customHeaders)
+                    } catch (_: IOException) {
+                        openYouTubeChunk(targetUrl, pos, chunkEnd, customHeaders)
+                    }
+                    pending = null
+
+                    val nextStart = chunkEnd + 1L
+                    if (nextStart <= endInclusive && running.get() && client.isOpen) {
+                        val nextEnd = minOf(endInclusive, nextStart + YT_UPSTREAM_CHUNK_BYTES - 1L)
+                        val ex = prefetcher ?: Executors.newSingleThreadExecutor { r ->
+                            Thread(r, "yt-chunk-prefetch").apply { isDaemon = true }
+                        }.also { prefetcher = it }
+                        nextOpenStart = nextStart
+                        nextOpen = try {
+                            ex.submit(java.util.concurrent.Callable<HttpURLConnection> {
+                                try {
+                                    openYouTubeChunk(finalUrl, nextStart, nextEnd, customHeaders)
+                                } catch (_: IOException) {
+                                    openYouTubeChunk(targetUrl, nextStart, nextEnd, customHeaders)
+                                }
+                            })
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
                 val before = pos
                 try {
                     val input = c.inputStream
@@ -1581,6 +1616,14 @@ class ZeroCopyCastServer(private val context: Context) {
                 if (pos == before && running.get() && client.isOpen) {
                     throw IOException("YouTube parça yanıtı boş (pos=$pos)")
                 }
+            }
+            } finally {
+                nextOpen?.let { f ->
+                    runCatching {
+                        if (f.isDone) f.get().disconnect() else f.cancel(true)
+                    }
+                }
+                prefetcher?.shutdownNow()
             }
             return keepAlive
         } finally {

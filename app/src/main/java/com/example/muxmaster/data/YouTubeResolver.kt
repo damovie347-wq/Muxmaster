@@ -498,12 +498,13 @@ object YouTubeResolver {
             ?: parsedId
             ?: normalized.hashCode().toString()
 
-        fun isOriginalVrAudio(f: VrRawFormat): Boolean =
-            f.audioIsDefault ||
-                f.url.contains("acont%3Doriginal", ignoreCase = true) ||
-                f.url.contains("acont=original", ignoreCase = true) ||
+        fun isOriginalVrAudio(f: VrRawFormat): Boolean {
+            val tag = audioContentTag(f.url)
+            if (tag != null) return tag.startsWith("original")
+            return f.audioIsDefault ||
                 f.audioTrackName.orEmpty().contains("original", ignoreCase = true) ||
                 f.audioTrackName.orEmpty().contains("orijinal", ignoreCase = true)
+        }
 
         fun originalPriorityVr(f: VrRawFormat): Int = when {
             isOriginalVrAudio(f) -> 0
@@ -782,6 +783,7 @@ object YouTubeResolver {
         }
 
         val audioTrackMap = LinkedHashMap<String, YouTubeAudioTrack>()
+        val dubbedAudioTrackIds = HashSet<String>()
         fun upsertAudioTrack(
             rawKey: String,
             displayName: String,
@@ -827,6 +829,7 @@ object YouTubeResolver {
             val c = s.codec.orEmpty().lowercase(Locale.US)
             val isM4a = fmt in setOf("M4A", "MP4A") || c.contains("mp4a")
             val isOpus = fmt in setOf("WEBMA_OPUS", "OPUS", "WEBM") || c.contains("opus")
+            if (!isOrig && isDubbedContentTag(audioContentTag(s.content))) dubbedAudioTrackIds.add(key)
             upsertAudioTrack(key, label, loc, isOrig, s.content, isM4a, isOpus)
         }
 
@@ -842,12 +845,14 @@ object YouTubeResolver {
                     ?: if (isOrig) "Orijinal" else "Varsayılan"
                 val isM4a = f.mimeType.contains("mp4", ignoreCase = true) || f.codecString.contains("mp4a", ignoreCase = true)
                 val isOpus = f.mimeType.contains("webm", ignoreCase = true) || f.codecString.contains("opus", ignoreCase = true)
+                if (!isOrig && isDubbedContentTag(audioContentTag(f.url))) dubbedAudioTrackIds.add(key)
                 upsertAudioTrack(key, label, loc, isOrig, f.url, isM4a, isOpus)
             }
         }
 
         val resolvedAudioTracks = audioTrackMap.values.sortedWith(
             compareByDescending<YouTubeAudioTrack> { it.isOriginal }
+                .thenBy { if (it.id in dubbedAudioTrackIds) 1 else 0 }
                 .thenBy {
                     when {
                         it.locale?.startsWith("tr", ignoreCase = true) == true -> 0
@@ -1221,6 +1226,23 @@ object YouTubeResolver {
         return supported
     }
 
+    internal fun audioContentTag(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val q = url.indexOf('?')
+        if (q < 0) return null
+        for (part in url.substring(q + 1).split('&')) {
+            if (!part.startsWith("xtags=")) continue
+            val decoded = runCatching { java.net.URLDecoder.decode(part.substring(6), "UTF-8") }.getOrNull() ?: continue
+            for (kv in decoded.split(':')) {
+                if (kv.startsWith("acont=")) return kv.substring(6).lowercase(Locale.US).ifBlank { null }
+            }
+        }
+        return null
+    }
+
+    private fun isDubbedContentTag(tag: String?): Boolean =
+        tag != null && !tag.startsWith("original")
+
     private fun pickBestAudio(streams: List<AudioStream>): AudioStream? {
         return streams
             .filter { it.content.isNotBlank() && it.content.startsWith("http", ignoreCase = true) }
@@ -1440,6 +1462,7 @@ class YouTubeChunkedDataSource private constructor(
     private var activeBufferOffset: Int = 0
     private var activeBufferLen: Int = 0
     private val prefetchQueue = ArrayDeque<PrefetchSlot>(MAX_PARALLEL_PREFETCH)
+    private val activeGen = java.util.concurrent.atomic.AtomicLong(0L)
 
     override fun addTransferListener(transferListener: TransferListener) {
         upstream.addTransferListener(transferListener)
@@ -1447,6 +1470,7 @@ class YouTubeChunkedDataSource private constructor(
 
     @Throws(IOException::class)
     override fun open(dataSpec: DataSpec): Long {
+        activeGen.incrementAndGet()
         closeUpstreamQuietly()
         cancelAllPrefetches()
         activeBuffer = null
@@ -1480,15 +1504,18 @@ class YouTubeChunkedDataSource private constructor(
                 .setPosition(slotPos)
                 .setLength(reqLen)
                 .build()
+            val myGen = activeGen.get()
             val fut = prefetchPool.submit<PrefetchedChunk?> {
+                if (activeGen.get() != myGen) return@submit null
                 val ds = upstreamFactory.createDataSource()
                 try {
                     val len = ds.open(chunkSpec)
+                    if (activeGen.get() != myGen) return@submit null
                     val expected = if (len != C.LENGTH_UNSET.toLong()) len.toInt().coerceAtMost(reqLen.toInt()) else reqLen.toInt()
                     val out = ByteArray(expected)
                     var off = 0
                     var eof = false
-                    while (off < expected && !Thread.currentThread().isInterrupted) {
+                    while (off < expected && !Thread.currentThread().isInterrupted && activeGen.get() == myGen) {
                         val n = ds.read(out, off, expected - off)
                         if (n == C.RESULT_END_OF_INPUT) {
                             eof = true
