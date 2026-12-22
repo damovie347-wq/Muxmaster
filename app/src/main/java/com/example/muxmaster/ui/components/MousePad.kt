@@ -1,0 +1,183 @@
+package com.example.muxmaster.ui.components
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import com.example.muxmaster.cast.HidMouse
+import kotlin.math.abs
+import kotlin.math.hypot
+
+private val PadColor = Color(0xFF1C1D22)
+private val KeyColor = Color(0xFF2A2B30)
+private val Faint = Color(0xFF6E7079)
+
+@SuppressLint("MissingPermission", "InlinedApi")
+@Composable
+fun MousePanel(mouse: HidMouse) {
+    val context = LocalContext.current
+    val permissions = if (Build.VERSION.SDK_INT >= 31) {
+        arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
+    } else {
+        emptyArray()
+    }
+    var allowed by remember {
+        mutableStateOf(permissions.all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED })
+    }
+    var name by remember { mutableStateOf<String?>(null) }
+    var status by remember { mutableStateOf("Bluetooth izni gerekli") }
+    var menu by remember { mutableStateOf(false) }
+
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        allowed = result.values.all { it }
+    }
+    val discoverable = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {}
+
+    LaunchedEffect(Unit) { if (!allowed) ask.launch(permissions) }
+    DisposableEffect(allowed) {
+        mouse.onState = { device, text ->
+            name = device
+            status = text
+        }
+        if (allowed) mouse.start()
+        onDispose { mouse.onState = null }
+    }
+
+    // Panel yeniden açıldığında zaten bağlıysa izin verilmiş ve hazırdır
+    Column(
+        Modifier.fillMaxSize().padding(top = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), Arrangement.Center, Alignment.CenterVertically) {
+            Box {
+                TextButton(onClick = { if (allowed) { mouse.start(); menu = true } else ask.launch(permissions) }) {
+                    Icon(Icons.Filled.Bluetooth, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(name ?: status)
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    mouse.devices().forEach { device ->
+                        DropdownMenuItem(
+                            text = { Text(device.name ?: device.address) },
+                            onClick = {
+                                menu = false
+                                mouse.connect(device)
+                            }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("Yeni eşleştirme (görünür ol)") },
+                        onClick = {
+                            menu = false
+                            runCatching {
+                                discoverable.launch(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE))
+                            }
+                        }
+                    )
+                }
+            }
+        }
+        Row(Modifier.weight(1f).fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .background(PadColor, RoundedCornerShape(24.dp))
+                    .pointerInput(mouse) { touchpad(mouse, density) },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Filled.Mouse, "Dokunmatik alan", Modifier.size(36.dp), tint = Faint)
+            }
+            Column(
+                Modifier
+                    .width(48.dp)
+                    .fillMaxHeight()
+                    .background(PadColor, RoundedCornerShape(24.dp))
+                    .pointerInput(mouse) {
+                        detectVerticalDragGestures { change, amount ->
+                            change.consume()
+                            mouse.move(0f, 0f, amount / (18f * density))
+                        }
+                    }
+                    .padding(vertical = 14.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(Icons.Filled.KeyboardArrowUp, "Kaydır", tint = Faint)
+                Icon(Icons.Filled.KeyboardArrowDown, "Kaydır", tint = Faint)
+            }
+        }
+        Row(Modifier.fillMaxWidth().height(72.dp), Arrangement.spacedBy(10.dp)) {
+            MouseKey(mouse, 1, "Tıkla", Modifier.weight(1f))
+            MouseKey(mouse, 2, "Geri", Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun MouseKey(mouse: HidMouse, button: Int, label: String, modifier: Modifier) {
+    Box(
+        modifier
+            .fillMaxHeight()
+            .background(KeyColor, RoundedCornerShape(24.dp))
+            .pointerInput(mouse) {
+                detectTapGestures(onPress = {
+                    mouse.button(button, true)
+                    tryAwaitRelease()
+                    mouse.button(button, false)
+                })
+            },
+        contentAlignment = Alignment.Center
+    ) { Text(label) }
+}
+
+/** Tek parmak: imleç. Dokunma: sol tık. İki parmak: kaydırma. İki parmakla dokunma: sağ tık. */
+private suspend fun androidx.compose.ui.input.pointer.PointerInputScope.touchpad(mouse: HidMouse, scale: Float) {
+    awaitEachGesture {
+        val down = awaitFirstDown()
+        var travel = 0f
+        var fingers = 1
+        var end = down.uptimeMillis
+        do {
+            val event = awaitPointerEvent()
+            val pressed = event.changes.filter { it.pressed }
+            fingers = maxOf(fingers, pressed.size)
+            end = event.changes.maxOf { it.uptimeMillis }
+            val delta = event.changes.first().positionChange()
+            travel += abs(delta.x) + abs(delta.y)
+            if (fingers >= 2) {
+                mouse.move(0f, 0f, delta.y / (18f * scale))
+            } else {
+                val x = delta.x / scale
+                val y = delta.y / scale
+                // Hızlı kaydırmada imleç daha uzağa gider
+                val gain = 1.2f + minOf(hypot(x, y) / 10f, 1.8f)
+                mouse.move(x * gain, y * gain)
+            }
+            event.changes.forEach { it.consume() }
+        } while (pressed.isNotEmpty())
+        if (travel < 10f * scale && end - down.uptimeMillis < 250) mouse.click(if (fingers >= 2) 2 else 1)
+    }
+}

@@ -1,5 +1,17 @@
 package com.example.muxmaster.ui.components
 
+import com.example.muxmaster.cast.HidMouse
+import kotlinx.coroutines.delay
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.BasicTextField
 import kotlin.math.abs
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.input.pointer.pointerInput
@@ -119,7 +131,48 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
         }
     }
 
-    var keyboard by remember { mutableStateOf(false) }
+    var typing by remember { mutableStateOf(false) }
+    var mouseMode by remember { mutableStateOf(false) }
+    val mouse = remember { HidMouse(context.applicationContext) }
+    DisposableEffect(mouse) { onDispose { mouse.close() } }
+    var typed by remember { mutableStateOf(TextFieldValue("")) }
+    var hint by remember { mutableStateOf("") }
+    var closedAt by remember { mutableStateOf(0L) }
+
+    fun openKeyboard(value: String, label: String) {
+        typed = TextFieldValue(value, TextRange(value.length))
+        hint = label
+        typing = true
+    }
+
+    fun closeKeyboard() {
+        typing = false
+        closedAt = System.currentTimeMillis()
+    }
+
+    /** Yalnızca değişen kısmı TV'ye gönderir: silinenler için DEL, eklenenler için metin. */
+    fun type(next: TextFieldValue) {
+        val old = typed.text
+        val new = next.text
+        typed = next
+        if (old == new) return
+        var same = old.commonPrefixWith(new).length
+        if (same > 0 && old[same - 1].isHighSurrogate()) same--
+        val deletions = old.codePointCount(same, old.length)
+        val added = new.substring(same)
+        run {
+            repeat(deletions) { remote.key(KeyEvent.KEYCODE_DEL) }
+            if (added.isNotEmpty()) remote.text(added)
+        }
+    }
+
+    DisposableEffect(remote) {
+        remote.onTextFocus = { value, label ->
+            // Kullanıcı klavyeyi yeni kapattıysa hemen geri açma
+            if (!typing && System.currentTimeMillis() - closedAt > 2000) openKeyboard(value, label)
+        }
+        onDispose { remote.onTextFocus = null }
+    }
 
     val field: @Composable () -> Unit = {
         val h = host
@@ -128,43 +181,53 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
             onValueChange = { input = it },
             singleLine = true,
             modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp),
-            label = { Text(if (needsCode) "Eşleştirme kodu" else "TV'ye yazı gönder") },
+            label = { Text("Eşleştirme kodu") },
             trailingIcon = {
                 IconButton(onClick = {
                     val value = input
-                    if (needsCode && h != null) {
+                    if (h != null) {
                         run {
                             remote.finishPairing(h, value)
                             needsCode = false
                             input = ""
                             connect(h)
                         }
-                    } else if (value.isNotEmpty()) {
-                        input = ""
-                        run { remote.text(value) }
                     }
                 }) { Icon(Icons.Filled.Send, "Gönder") }
             }
         )
     }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(onDismissRequest = { if (typing && ready) closeKeyboard() else onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize(), color = Color(0xFF121317), contentColor = Color.White) {
             Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    RoundKey(Icons.Filled.Close, "Kapat", 56.dp) { onDismiss() }
+                    RoundKey(Icons.Filled.Close, "Kapat", 48.dp) { onDismiss() }
                     Text(
                         devices[host] ?: "TV Kumandası",
                         Modifier.weight(1f).padding(start = 12.dp),
                         style = MaterialTheme.typography.titleLarge
                     )
+                    RoundKey(
+                        if (mouseMode) Icons.Filled.Gamepad else Icons.Filled.Mouse,
+                        if (mouseMode) "Yön tuşları" else "Fare",
+                        48.dp
+                    ) {
+                        mouseMode = !mouseMode
+                        typing = false
+                    }
+                    Spacer(Modifier.width(12.dp))
                     if (ready) {
-                        RoundKey(Icons.Filled.Keyboard, "Klavye", 56.dp) { keyboard = !keyboard }
+                        RoundKey(Icons.Filled.Keyboard, "Klavye", 48.dp) {
+                            if (typing) closeKeyboard() else openKeyboard("", "")
+                        }
                         Spacer(Modifier.width(12.dp))
-                        RoundKey(Icons.Filled.PowerSettingsNew, "Güç", 56.dp) { press(KeyEvent.KEYCODE_POWER) }
+                        RoundKey(Icons.Filled.PowerSettingsNew, "Güç", 48.dp) { press(KeyEvent.KEYCODE_POWER) }
                     }
                 }
-                if (!ready) {
+                if (mouseMode && !typing) {
+                    MousePanel(mouse)
+                } else if (!ready) {
                     Column(
                         Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(top = 20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -183,34 +246,64 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
                         }
                         if (needsCode) field()
                     }
+                } else if (typing) {
+                    val focus = remember { FocusRequester() }
+                    val softKeyboard = LocalSoftwareKeyboardController.current
+                    LaunchedEffect(Unit) {
+                        delay(150) // pencere odağı gelmeden klavye açılmıyor
+                        focus.requestFocus()
+                        softKeyboard?.show()
+                    }
+                    val style = MaterialTheme.typography.headlineSmall.copy(color = Color.White)
+                    BasicTextField(
+                        value = typed,
+                        onValueChange = { type(it) },
+                        modifier = Modifier.fillMaxSize().padding(24.dp).focusRequester(focus),
+                        textStyle = style,
+                        singleLine = true, // klavyede "Bitti" tuşu çıksın
+                        cursorBrush = SolidColor(Color.White),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = {
+                            press(KeyEvent.KEYCODE_ENTER)
+                            closeKeyboard()
+                        }),
+                        decorationBox = { inner ->
+                            Box {
+                                if (typed.text.isEmpty()) {
+                                    Text(hint.ifBlank { "Yazmaya başlayın" }, style = style.copy(color = Color.Gray))
+                                }
+                                inner()
+                            }
+                        }
+                    )
                 } else {
-                    if (keyboard) field()
                     BoxWithConstraints(Modifier.fillMaxSize()) {
                         // Row/Column içinden dış kapsama erişilemediği için ölçüler burada alınır
                         val areaW = maxWidth
                         val areaH = maxHeight
                         val wide = areaW > areaH
                         if (wide) {
-                            val pad = minOf(areaH * 0.95f, areaW * 0.48f)
+                            val pad = minOf(areaH * 0.84f, areaW * 0.42f, 520.dp)
+                            val panel = minOf(areaW * 0.46f, 480.dp)
                             Row(
                                 Modifier.fillMaxSize(),
                                 horizontalArrangement = Arrangement.SpaceEvenly,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 DPad(pad) { press(it) }
-                                val panel = minOf(areaW - pad - 32.dp, 560.dp)
-                                Keys(panel, minOf(panel / 4, areaH / 4, 110.dp)) { press(it) }
+                                Keys(panel, minOf(panel / 6, areaH / 5, 80.dp)) { press(it) }
                             }
                         } else {
-                            val pad = minOf(areaW * 0.94f, areaH * 0.62f)
-                            val panel = minOf(areaW, 640.dp)
+                            val pad = minOf(areaW * 0.78f, areaH * 0.52f, 540.dp)
+                            val panel = minOf(areaW * 0.92f, 600.dp)
+                            val key = (areaW * 0.13f).coerceIn(52.dp, 80.dp)
                             Column(
                                 Modifier.fillMaxSize(),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.SpaceEvenly
                             ) {
                                 DPad(pad) { press(it) }
-                                Keys(panel, minOf(panel / 4, areaH / 8, 120.dp)) { press(it) }
+                                Keys(panel, minOf(key, areaH / 10)) { press(it) }
                             }
                         }
                     }

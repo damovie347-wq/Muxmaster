@@ -86,6 +86,12 @@ class AtvRemote(context: Context) {
     private var pairing: SSLSocket? = null
     private var imeCounter = 0
     private var fieldCounter = 0
+    private var hasImeCounter = false
+    private var hasFieldCounter = false
+
+    /** TV'de yazı alanı açıldığında (mevcut metin, alan etiketi) ile çağrılır. */
+    @Volatile
+    var onTextFocus: ((String, String) -> Unit)? = null
 
     @Volatile
     var connected = false
@@ -234,14 +240,27 @@ class AtvRemote(context: Context) {
                 connected = true
             }
             m.sub(8)?.let { send(s, Pb().msg(9, Pb().int(1, it.num(1))).build()) }
-            m.sub(20)?.let {
-                imeCounter = it.sub(1)?.num(1) ?: imeCounter
-                fieldCounter = it.sub(2)?.num(1) ?: fieldCounter
+            fun focus(status: Map<Int, Any>) {
+                val value = (status[2] as? ByteArray)?.toString(Charsets.UTF_8).orEmpty()
+                val label = (status[6] as? ByteArray)?.toString(Charsets.UTF_8).orEmpty()
+                onTextFocus?.invoke(value, label)
             }
-            m.sub(22)?.sub(2)?.let { fieldCounter = it.num(1) }
+            m.sub(20)?.let {
+                imeCounter = it.sub(1)?.num(1) ?: 0
+                val status = it.sub(2)
+                fieldCounter = status?.num(1) ?: 0
+                hasImeCounter = imeCounter != 0
+                hasFieldCounter = fieldCounter != 0
+                if (status != null && status[6] != null) focus(status)
+            }
+            m.sub(22)?.sub(2)?.let {
+                fieldCounter = it.num(1)
+                hasFieldCounter = true
+                focus(it)
+            }
             m.sub(21)?.let {
-                if (imeCounter == 0) imeCounter = it.num(1)
-                if (fieldCounter == 0) fieldCounter = it.num(2)
+                if (!hasImeCounter) imeCounter = it.num(1)
+                if (!hasFieldCounter) fieldCounter = it.num(2)
             }
         }
         while (!connected) handle(receive(input))
