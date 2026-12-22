@@ -1586,6 +1586,7 @@ class ZeroCopyCastServer(private val context: Context) {
             start + YT_UPSTREAM_CHUNK_BYTES - 1L
         }
 
+        val startedAt = System.currentTimeMillis()
         var firstConn: HttpURLConnection? = null
         try {
             firstConn = openRemoteConnection(targetUrl, "GET", "bytes=$start-$firstEnd", customHeaders)
@@ -1617,6 +1618,10 @@ class ZeroCopyCastServer(private val context: Context) {
                 append("Connection: ").append(if (keepAlive) "keep-alive" else "close").append("\r\n\r\n")
             }
             writeAll(client, headerStr.toByteArray(StandardCharsets.ISO_8859_1))
+            CastDiagLogger.log(
+                "PROXY",
+                "TTFB start=$start ${System.currentTimeMillis() - startedAt}ms"
+            )
             CastDiagLogger.log(
                 "PROXY",
                 "RES GET ${req.path} YT-CHUNK status=${if (hasRange) 206 else 200} ct=$contentType len=$contentLength total=$total tag=${safeUrlTag(finalUrl)}"
@@ -1684,7 +1689,8 @@ class ZeroCopyCastServer(private val context: Context) {
                         chunkRemaining -= n
                     }
                 } finally {
-                    c.disconnect()
+                    // Tamamen okunan bağlantı havuza döner; sonraki istek yeni TLS el sıkışması beklemez
+                    if (pos > chunkEnd) runCatching { c.inputStream.close() } else c.disconnect()
                 }
                 if (pos == before && running.get() && client.isOpen) {
                     throw IOException("YouTube parça yanıtı boş (pos=$pos)")
@@ -1697,6 +1703,11 @@ class ZeroCopyCastServer(private val context: Context) {
                     }
                 }
                 prefetcher?.shutdownNow()
+                // Tanı: ileri sarmada zamanın nerede geçtiğini görmek için
+                CastDiagLogger.log(
+                    "PROXY",
+                    "DONE start=$start sent=${pos - start}/$contentLength sure=${System.currentTimeMillis() - startedAt}ms"
+                )
             }
             return keepAlive
         } finally {

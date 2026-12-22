@@ -1,5 +1,6 @@
 package com.example.muxmaster.ui.screens
 
+import com.example.muxmaster.ui.components.TvRemoteButton
 import android.net.Uri
 import android.os.Environment
 import android.os.SystemClock
@@ -152,6 +153,7 @@ fun PlayerHomeScreen(
                         Text("Video Oynatıcı", color = TextPrimary, fontWeight = FontWeight.Medium)
                     }
                 },
+                actions = { TvRemoteButton() },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = BgDark)
             )
         }

@@ -1,5 +1,6 @@
 package com.example.muxmaster.ui.screens
 
+import com.example.muxmaster.ui.components.TvRemoteButton
 import android.app.Activity
 import android.content.Context
 import android.content.ComponentCallbacks
@@ -8968,6 +8969,7 @@ private fun SingleOrFocusedPlayerContent(
                         modifier = Modifier.size(20.dp)
                     )
                 }
+                TvRemoteButton(Modifier.size(38.dp).background(Color.Black.copy(alpha = 0.6f), CircleShape))
             }
 
             Column(
