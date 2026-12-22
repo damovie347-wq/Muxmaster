@@ -229,7 +229,8 @@ class UnifiedCastManager(context: Context) {
 
     private suspend fun castMediaInternal(
         device: CastDevice,
-        request: CastMediaRequest
+        request: CastMediaRequest,
+        allowDash: Boolean = true
     ): Result<Unit> {
         val myGen = castGeneration.incrementAndGet()
         pollingJob?.cancel()
@@ -387,9 +388,20 @@ class UnifiedCastManager(context: Context) {
         activeFallbackHandler = null
         server.onRemuxFailed = null
 
+        var useDash = false
         val (streamUrl, subtitleUrl) = try {
             withContext(Dispatchers.IO) {
-                if (isDirectUrl) {
+                // Google Cast: süre ve anında sarma için önce DASH dene
+                val dash = if (allowDash && hasSeparateAudio && device.protocol == CastProtocol.GOOGLE_CAST) {
+                    server.start()
+                    server.registerDash(effectiveRequest)
+                } else {
+                    null
+                }
+                if (dash != null) {
+                    useDash = true
+                    dash
+                } else if (isDirectUrl) {
                     server.clearMedia()
                     val subUrl = if (effectiveRequest.subtitleUri != null) {
                         server.start()
@@ -426,7 +438,11 @@ class UnifiedCastManager(context: Context) {
             CastForegroundService.stop(appContext)
         }
 
+        if (useDash) isRemoteRemuxActive = false
+        CastDiagLogger.log("CAST", "DASH=$useDash")
+
         val mimeType = when {
+            useDash -> "application/dash+xml"
             hasSeparateAudio -> ZeroCopyCastServer.remuxMimeType(
                 effectiveRequest.mediaUri.toString(),
                 effectiveRequest.audioUrl
@@ -501,6 +517,10 @@ class UnifiedCastManager(context: Context) {
 
         val primaryUrlStr = effectiveRequest.mediaUri.toString()
         val primaryIsHlsReq = mimeType.equals("application/x-mpegURL", ignoreCase = true) || isLikelyHlsString(primaryUrlStr)
+        // DASH yüklenemezse aynı istekle eski remux yoluna dön
+        if (useDash && castResult.isFailure) {
+            return castMediaInternal(device, effectiveRequest, allowDash = false)
+        }
         if (castResult.isFailure &&
             fallbackMuxed != null &&
             fallbackMuxed != primaryUrlStr &&
@@ -529,12 +549,26 @@ class UnifiedCastManager(context: Context) {
         return castResult.fold(
             onSuccess = {
                 if (castGeneration.get() != myGen) return@fold Result.success(Unit)
-                activeFallbackHandler = if (fallbackMuxed != null) {
+                activeFallbackHandler = if (useDash) {
+                    {
+                        scope.launch {
+                            if (castGeneration.get() == myGen) {
+                                val pos = _playbackState.value.positionMs
+                                castMediaInternal(
+                                    device,
+                                    effectiveRequest.copy(startPositionMs = pos),
+                                    allowDash = false
+                                )
+                            }
+                        }
+                        true
+                    }
+                } else if (fallbackMuxed != null) {
                     { launchMuxedFallbackIfAvailable() }
                 } else {
                     null
                 }
-                server.onRemuxFailed = if (hasSeparateAudio && fallbackMuxed != null) {
+                server.onRemuxFailed = if (!useDash && hasSeparateAudio && fallbackMuxed != null) {
                     { launchMuxedFallbackIfAvailable() }
                 } else {
                     null

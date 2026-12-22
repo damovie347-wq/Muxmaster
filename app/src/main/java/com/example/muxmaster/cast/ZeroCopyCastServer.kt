@@ -135,6 +135,10 @@ class ZeroCopyCastServer(private val context: Context) {
             val mimeType: String,
             val startPositionMs: Long = 0L
         ) : MediaSource()
+        data class Dash(
+            val manifest: ByteArray,
+            val headers: Map<String, String>
+        ) : MediaSource()
         data class SingleSourceAudioRemux(
             val path: String,
             val inputSpec: String,
@@ -285,6 +289,43 @@ class ZeroCopyCastServer(private val context: Context) {
      * Aktif yayın sırasında veya Direct URL modunda yalnızca altyazı dosyasını
      * günceller ve `/subtitle.vtt` adresini döner. [subtitleUri] `null` ise altyazıyı temizler.
      */
+    /** H.264+AAC YouTube çiftini DASH olarak yayınlar; mümkün değilse null. */
+    fun registerDash(request: CastMediaRequest): Pair<String, String?>? {
+        val audioUrl = request.audioUrl?.takeIf { it.isNotBlank() } ?: return null
+        val videoUrl = request.mediaUri.toString()
+        if (!isGoogleVideoPlaybackUrl(videoUrl) || !isGoogleVideoPlaybackUrl(audioUrl)) return null
+        val port = if (running.get() && boundPort > 0) boundPort else start()
+        val base = "http://${getLocalIpv4Address() ?: return null}:$port"
+        val headers = YouTubeResolver.buildStreamHeaders(videoUrl, request.headers)
+        val manifest = YouTubeDash.build(videoUrl, audioUrl, headers, "$base$REMUX_INPUT_PATH?u=")
+            ?: return null
+
+        cancelAllRemuxSessions()
+        lastRemuxFailed.set(false)
+        lastHlsIsFmp4 = false
+        totalBytesTransferred.set(0L)
+        lastRateSampleBytes.set(0L)
+        lastRateSampleTimeMs.set(System.currentTimeMillis())
+        currentMedia = MediaSource.Dash(manifest.toByteArray(StandardCharsets.UTF_8), headers)
+        currentSubtitleVtt = request.subtitleUri?.let { subUri ->
+            runCatching { SrtToVttConverter.convertFromUri(context, subUri) }.getOrNull()
+        }
+        return "$base$MEDIA_PATH" to currentSubtitleVtt?.let { "$base$SUBTITLE_PATH" }
+    }
+
+    private fun serveDashManifest(client: SocketChannel, req: HttpRequest, body: ByteArray, keepAlive: Boolean): Boolean {
+        val header = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: application/dash+xml\r\n")
+            appendCorsHeaders()
+            append("Content-Length: ${body.size}\r\n")
+            append("Connection: ").append(if (keepAlive) "keep-alive" else "close").append("\r\n\r\n")
+        }
+        writeAll(client, header.toByteArray(StandardCharsets.ISO_8859_1))
+        if (req.method != "HEAD") writeAll(client, body)
+        return keepAlive
+    }
+
     fun registerRemoteRemuxSeek(
         request: CastMediaRequest,
         startPositionMs: Long
@@ -478,6 +519,7 @@ class ZeroCopyCastServer(private val context: Context) {
             is MediaSource.RemoteProxy -> m.mimeType
             is MediaSource.RemoteRemux -> m.mimeType
             is MediaSource.SingleSourceAudioRemux -> m.mimeType
+            is MediaSource.Dash -> "application/dash+xml"
             null -> null
         }
     }
@@ -719,6 +761,7 @@ class ZeroCopyCastServer(private val context: Context) {
             is MediaSource.RemoteProxy -> serveRemoteUrl(client, req, media.url, media.headers, media.mimeType, keepAlive)
             is MediaSource.RemoteRemux -> serveRemoteRemux(client, req, media)
             is MediaSource.SingleSourceAudioRemux -> serveSingleSourceAudioRemux(client, req, media)
+            is MediaSource.Dash -> serveDashManifest(client, req, media.manifest, keepAlive)
         }
     }
 
@@ -1045,6 +1088,7 @@ class ZeroCopyCastServer(private val context: Context) {
             is MediaSource.RemoteRemux -> m.headers
             is MediaSource.SingleSourceAudioRemux -> m.headers
             is MediaSource.RemoteProxy -> m.headers
+            is MediaSource.Dash -> m.headers
             else -> emptyMap()
         }
         return serveRemoteUrl(
