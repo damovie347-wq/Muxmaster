@@ -1,5 +1,11 @@
 package com.example.muxmaster.ui.components
 
+import kotlin.math.abs
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.clickable
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -113,67 +119,100 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
         }
     }
 
+    var keyboard by remember { mutableStateOf(false) }
+
+    val field: @Composable () -> Unit = {
+        val h = host
+        OutlinedTextField(
+            value = input,
+            onValueChange = { input = it },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp),
+            label = { Text(if (needsCode) "Eşleştirme kodu" else "TV'ye yazı gönder") },
+            trailingIcon = {
+                IconButton(onClick = {
+                    val value = input
+                    if (needsCode && h != null) {
+                        run {
+                            remote.finishPairing(h, value)
+                            needsCode = false
+                            input = ""
+                            connect(h)
+                        }
+                    } else if (value.isNotEmpty()) {
+                        input = ""
+                        run { remote.text(value) }
+                    }
+                }) { Icon(Icons.Filled.Send, "Gönder") }
+            }
+        )
+    }
+
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize(), color = Color(0xFF121317), contentColor = Color.White) {
-            Column(
-                Modifier.verticalScroll(rememberScrollState()).padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
+            Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    RoundKey(Icons.Filled.Close, "Kapat", 44) { onDismiss() }
-                    Text(devices[host] ?: "TV Kumandası", Modifier.weight(1f).padding(start = 12.dp))
-                    RoundKey(Icons.Filled.PowerSettingsNew, "Güç", 44) { press(KeyEvent.KEYCODE_POWER) }
-                }
-                Text(status, style = MaterialTheme.typography.bodySmall)
-                devices.forEach { (address, name) ->
-                    if (!ready) OutlinedButton(onClick = { choose(address) }) { Text(name) }
-                }
-                val h = host
-                if (h != null && !ready && remote.isPaired(h)) {
-                    TextButton(onClick = { pair(h) }) { Text("Yeniden eşleştir") }
-                }
-                if (needsCode || ready) {
-                    OutlinedTextField(
-                        value = input,
-                        onValueChange = { input = it },
-                        singleLine = true,
-                        label = { Text(if (needsCode) "Eşleştirme kodu" else "TV'ye yazı gönder") },
-                        trailingIcon = {
-                            IconButton(onClick = {
-                                val value = input
-                                if (needsCode && h != null) {
-                                    run {
-                                        remote.finishPairing(h, value)
-                                        needsCode = false
-                                        input = ""
-                                        connect(h)
-                                    }
-                                } else if (value.isNotEmpty()) {
-                                    input = ""
-                                    run { remote.text(value) }
-                                }
-                            }) { Icon(Icons.Filled.Send, "Gönder") }
-                        }
+                    RoundKey(Icons.Filled.Close, "Kapat", 56.dp) { onDismiss() }
+                    Text(
+                        devices[host] ?: "TV Kumandası",
+                        Modifier.weight(1f).padding(start = 12.dp),
+                        style = MaterialTheme.typography.titleLarge
                     )
+                    if (ready) {
+                        RoundKey(Icons.Filled.Keyboard, "Klavye", 56.dp) { keyboard = !keyboard }
+                        Spacer(Modifier.width(12.dp))
+                        RoundKey(Icons.Filled.PowerSettingsNew, "Güç", 56.dp) { press(KeyEvent.KEYCODE_POWER) }
+                    }
                 }
-                if (ready) {
-                    RoundKey(Icons.Filled.KeyboardArrowUp, "Yukarı", 72) { press(KeyEvent.KEYCODE_DPAD_UP) }
-                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        RoundKey(Icons.Filled.KeyboardArrowLeft, "Sol", 72) { press(KeyEvent.KEYCODE_DPAD_LEFT) }
-                        RoundKey(Icons.Filled.Check, "Tamam", 104) { press(KeyEvent.KEYCODE_DPAD_CENTER) }
-                        RoundKey(Icons.Filled.KeyboardArrowRight, "Sağ", 72) { press(KeyEvent.KEYCODE_DPAD_RIGHT) }
+                if (!ready) {
+                    Column(
+                        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(top = 20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Text(status)
+                        devices.forEach { (address, name) ->
+                            OutlinedButton(
+                                onClick = { choose(address) },
+                                modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp).height(60.dp)
+                            ) { Text(name, style = MaterialTheme.typography.titleMedium) }
+                        }
+                        val h = host
+                        if (h != null && remote.isPaired(h)) {
+                            TextButton(onClick = { pair(h) }) { Text("Yeniden eşleştir") }
+                        }
+                        if (needsCode) field()
                     }
-                    RoundKey(Icons.Filled.KeyboardArrowDown, "Aşağı", 72) { press(KeyEvent.KEYCODE_DPAD_DOWN) }
-                    Row(horizontalArrangement = Arrangement.spacedBy(36.dp)) {
-                        RoundKey(Icons.Filled.ArrowBack, "Geri", 64) { press(KeyEvent.KEYCODE_BACK) }
-                        RoundKey(Icons.Filled.Home, "Ana ekran", 64) { press(KeyEvent.KEYCODE_HOME) }
-                        RoundKey(Icons.Filled.PlayArrow, "Oynat / duraklat", 64) { press(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(36.dp)) {
-                        RoundKey(Icons.Filled.VolumeOff, "Sessiz", 64) { press(KeyEvent.KEYCODE_VOLUME_MUTE) }
-                        RoundKey(Icons.Filled.VolumeDown, "Sesi kıs", 64) { press(KeyEvent.KEYCODE_VOLUME_DOWN) }
-                        RoundKey(Icons.Filled.VolumeUp, "Sesi aç", 64) { press(KeyEvent.KEYCODE_VOLUME_UP) }
+                } else {
+                    if (keyboard) field()
+                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                        // Row/Column içinden dış kapsama erişilemediği için ölçüler burada alınır
+                        val areaW = maxWidth
+                        val areaH = maxHeight
+                        val wide = areaW > areaH
+                        if (wide) {
+                            val pad = minOf(areaH * 0.95f, areaW * 0.48f)
+                            Row(
+                                Modifier.fillMaxSize(),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                DPad(pad) { press(it) }
+                                val panel = minOf(areaW - pad - 32.dp, 560.dp)
+                                Keys(panel, minOf(panel / 4, areaH / 4, 110.dp)) { press(it) }
+                            }
+                        } else {
+                            val pad = minOf(areaW * 0.94f, areaH * 0.62f)
+                            val panel = minOf(areaW, 640.dp)
+                            Column(
+                                Modifier.fillMaxSize(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.SpaceEvenly
+                            ) {
+                                DPad(pad) { press(it) }
+                                Keys(panel, minOf(panel / 4, areaH / 8, 120.dp)) { press(it) }
+                            }
+                        }
                     }
                 }
             }
@@ -181,9 +220,69 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
     }
 }
 
+/** Google Home tarzı büyük yön tekeri: ortası onay, çevresi dört yön. */
 @Composable
-private fun RoundKey(icon: ImageVector, label: String, size: Int, onClick: () -> Unit) {
-    IconButton(onClick = onClick, modifier = Modifier.size(size.dp).background(Color(0xFF2A2B30), CircleShape)) {
-        Icon(icon, label, tint = Color.White)
+private fun DPad(size: Dp, press: (Int) -> Unit) {
+    val send by rememberUpdatedState(press)
+    Box(
+        Modifier
+            .size(size)
+            .background(Color(0xFF2A2B30), CircleShape)
+            .pointerInput(Unit) {
+                detectTapGestures { tap ->
+                    val radius = this.size.width / 2f
+                    val x = tap.x - radius
+                    val y = tap.y - radius
+                    val distance = x * x + y * y
+                    if (distance > radius * radius) return@detectTapGestures
+                    send(
+                        when {
+                            distance < radius * radius * 0.2f -> KeyEvent.KEYCODE_DPAD_CENTER
+                            abs(x) > abs(y) -> if (x > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+                            else -> if (y > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+                        }
+                    )
+                }
+            }
+    ) {
+        val arrow = Modifier.size(size * 0.14f)
+        Icon(Icons.Filled.KeyboardArrowUp, "Yukarı", arrow.align(Alignment.TopCenter))
+        Icon(Icons.Filled.KeyboardArrowDown, "Aşağı", arrow.align(Alignment.BottomCenter))
+        Icon(Icons.Filled.KeyboardArrowLeft, "Sol", arrow.align(Alignment.CenterStart))
+        Icon(Icons.Filled.KeyboardArrowRight, "Sağ", arrow.align(Alignment.CenterEnd))
+        Box(Modifier.size(size * 0.44f).align(Alignment.Center).background(Color(0xFFE2E3E8), CircleShape))
+    }
+}
+
+@Composable
+private fun Keys(width: Dp, key: Dp, press: (Int) -> Unit) {
+    Column(Modifier.width(width), verticalArrangement = Arrangement.spacedBy(key * 0.3f)) {
+        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+            RoundKey(Icons.Filled.ArrowBack, "Geri", key) { press(KeyEvent.KEYCODE_BACK) }
+            RoundKey(Icons.Filled.Home, "Ana ekran", key * 1.25f) { press(KeyEvent.KEYCODE_HOME) }
+            RoundKey(Icons.Filled.PlayArrow, "Oynat / duraklat", key) { press(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            RoundKey(Icons.Filled.VolumeOff, "Sessiz", key) { press(KeyEvent.KEYCODE_VOLUME_MUTE) }
+            Spacer(Modifier.width(key * 0.2f))
+            Row(Modifier.weight(1f).height(key).clip(CircleShape).background(Color(0xFF2A2B30))) {
+                listOf(
+                    Triple(Icons.Filled.VolumeDown, "Sesi kıs", KeyEvent.KEYCODE_VOLUME_DOWN),
+                    Triple(Icons.Filled.VolumeUp, "Sesi aç", KeyEvent.KEYCODE_VOLUME_UP)
+                ).forEach { (icon, label, code) ->
+                    Box(
+                        Modifier.weight(1f).fillMaxHeight().clickable { press(code) },
+                        contentAlignment = Alignment.Center
+                    ) { Icon(icon, label, Modifier.size(key * 0.4f)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoundKey(icon: ImageVector, label: String, size: Dp, onClick: () -> Unit) {
+    IconButton(onClick = onClick, modifier = Modifier.size(size).background(Color(0xFF2A2B30), CircleShape)) {
+        Icon(icon, label, Modifier.size(size * 0.42f), tint = Color.White)
     }
 }

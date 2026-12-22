@@ -49,6 +49,15 @@ object YouTubeDash {
         if (Regex("[?&]itag=33[0-7](&|$)").containsMatchIn(videoUrl)) {
             v = Track(v.indexStart, v.indexEnd, v.durationSec, "vp09.02.51.10", v.width, v.height, v.container, v.initEnd)
         }
+        CastDiagLogger.log("DASH", "video=${v.codecs} ${v.width}x${v.height}")
+        // 1080p üstü: bazı alıcılar bildirilen seviye/boyuta bakıp akışı baştan eliyor.
+        // Seviye 4.1 bildir, boyutu yazma; gerçek çözünürlüğü çözücü akıştan okur.
+        if (maxOf(v.width, v.height) > 1920) {
+            val codecs = v.codecs
+                .replace(Regex("^(vp09\\.\\d\\d)\\.\\d\\d"), "$1.41")
+                .replace(Regex("^(av01\\.\\d)\\.\\d\\d[MH]"), "$1.09M")
+            v = Track(v.indexStart, v.indexEnd, v.durationSec, codecs, 0, 0, v.container, v.initEnd)
+        }
         fun proxied(u: String) = proxyPrefix + URLEncoder.encode(u, "UTF-8")
         Result(
             manifest(v, a, proxied(videoUrl), proxied(audioUrl)),
@@ -238,7 +247,7 @@ object YouTubeDash {
         return """<?xml version="1.0" encoding="UTF-8"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" type="static" mediaPresentationDuration="$duration" minBufferTime="PT1.5S">
 <Period>
-${set(v, "video", videoUrl, 5000000, " width=\"${v.width}\" height=\"${v.height}\"")}
+${set(v, "video", videoUrl, 5000000, if (v.width > 0) " width=\"${v.width}\" height=\"${v.height}\"" else "")}
 ${set(a, "audio", audioUrl, 130000, "")}
 </Period>
 </MPD>

@@ -551,6 +551,7 @@ class UnifiedCastManager(context: Context) {
                 if (castGeneration.get() != myGen) return@fold Result.success(Unit)
                 activeFallbackHandler = if (useDash) {
                     {
+                        CastDiagLogger.log("CAST", "DASH alıcıda hata verdi, remux yoluna dönülüyor")
                         scope.launch {
                             if (castGeneration.get() == myGen) {
                                 val pos = _playbackState.value.positionMs
