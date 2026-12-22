@@ -137,7 +137,8 @@ class ZeroCopyCastServer(private val context: Context) {
         ) : MediaSource()
         data class Dash(
             val manifest: ByteArray,
-            val headers: Map<String, String>
+            val headers: Map<String, String>,
+            val heads: Map<String, YouTubeDash.Head>
         ) : MediaSource()
         data class SingleSourceAudioRemux(
             val path: String,
@@ -297,7 +298,7 @@ class ZeroCopyCastServer(private val context: Context) {
         val port = if (running.get() && boundPort > 0) boundPort else start()
         val base = "http://${getLocalIpv4Address() ?: return null}:$port"
         val headers = YouTubeResolver.buildStreamHeaders(videoUrl, request.headers)
-        val manifest = YouTubeDash.build(videoUrl, audioUrl, headers, "$base$REMUX_INPUT_PATH?u=")
+        val dash = YouTubeDash.build(videoUrl, audioUrl, headers, "$base$REMUX_INPUT_PATH?u=")
             ?: return null
 
         cancelAllRemuxSessions()
@@ -306,7 +307,7 @@ class ZeroCopyCastServer(private val context: Context) {
         totalBytesTransferred.set(0L)
         lastRateSampleBytes.set(0L)
         lastRateSampleTimeMs.set(System.currentTimeMillis())
-        currentMedia = MediaSource.Dash(manifest.toByteArray(StandardCharsets.UTF_8), headers)
+        currentMedia = MediaSource.Dash(dash.manifest.toByteArray(StandardCharsets.UTF_8), headers, dash.heads)
         currentSubtitleVtt = request.subtitleUri?.let { subUri ->
             runCatching { SrtToVttConverter.convertFromUri(context, subUri) }.getOrNull()
         }
@@ -324,6 +325,32 @@ class ZeroCopyCastServer(private val context: Context) {
         writeAll(client, header.toByteArray(StandardCharsets.ISO_8859_1))
         if (req.method != "HEAD") writeAll(client, body)
         return keepAlive
+    }
+
+    /** İstenen aralık bellekteyse YouTube'a gitmeden yanıtlar. */
+    private fun serveCachedHead(
+        client: SocketChannel,
+        req: HttpRequest,
+        head: YouTubeDash.Head,
+        keepAlive: Boolean
+    ): Boolean {
+        if (req.method != "GET" || head.total <= 0L) return false
+        val (start, end) = parseOpenRange(req.rangeHeader) ?: return false
+        if (end < start || end >= head.bytes.size) return false
+        val length = (end - start + 1L).toInt()
+        val header = buildString {
+            append("HTTP/1.1 206 Partial Content\r\n")
+            append("Content-Type: ${head.contentType}\r\n")
+            appendCorsHeaders()
+            append("Accept-Ranges: bytes\r\n")
+            append("Content-Length: $length\r\n")
+            append("Content-Range: bytes $start-$end/${head.total}\r\n")
+            append("Connection: ").append(if (keepAlive) "keep-alive" else "close").append("\r\n\r\n")
+        }
+        writeAll(client, header.toByteArray(StandardCharsets.ISO_8859_1))
+        writeAll(client, head.bytes, start.toInt(), length)
+        totalBytesTransferred.addAndGet(length.toLong())
+        return true
     }
 
     fun registerRemoteRemuxSeek(
@@ -1084,6 +1111,8 @@ class ZeroCopyCastServer(private val context: Context) {
             sendSimpleStatus(client, 400, "Bad Request", keepAlive)
             return keepAlive
         }
+        val head = (currentMedia as? MediaSource.Dash)?.heads?.get(targetUrl)
+        if (head != null && serveCachedHead(client, req, head, keepAlive)) return keepAlive
         val headers = when (val m = currentMedia) {
             is MediaSource.RemoteRemux -> m.headers
             is MediaSource.SingleSourceAudioRemux -> m.headers
