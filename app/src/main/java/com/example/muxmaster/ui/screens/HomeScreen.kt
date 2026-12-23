@@ -77,6 +77,7 @@ import com.example.muxmaster.data.MediaThumbs
 import com.example.muxmaster.data.RecentFiles
 import com.example.muxmaster.data.RecentMedia
 import com.example.muxmaster.ui.theme.LocalThemeVariant
+import com.example.muxmaster.ui.components.TvRemoteButton
 import com.example.muxmaster.ui.theme.ThemeVariant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -320,6 +321,7 @@ fun HomeScreen(
                                 fontSize = 12.sp
                             )
                         }
+                        TvRemoteButton(tint = pal.accentText)
                         IconButton(onClick = onOpenSettings) {
                             Icon(
                                 Icons.Filled.Settings,

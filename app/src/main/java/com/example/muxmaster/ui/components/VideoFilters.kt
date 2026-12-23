@@ -72,10 +72,11 @@ data class VideoFilters(
     val saturation: Int = 0,
     val contrast: Int = 0,
     val gamma: Int = 0,
-    val hue: Int = 0
+    val hue: Int = 0,
+    val sharpness: Int = 0
 ) {
     val isDefault: Boolean
-        get() = brightness == 0 && saturation == 0 && contrast == 0 && gamma == 0 && hue == 0
+        get() = brightness == 0 && saturation == 0 && contrast == 0 && gamma == 0 && hue == 0 && sharpness == 0
 }
 
 private const val FILTER_PREFS = "muxmaster_prefs"
@@ -86,13 +87,14 @@ internal fun loadSavedVideoFilters(context: Context): VideoFilters {
         .getSharedPreferences(FILTER_PREFS, Context.MODE_PRIVATE)
         .getString(KEY_VIDEO_FILTERS, null) ?: return VideoFilters()
     val parts = raw.split(',')
-    if (parts.size != 5) return VideoFilters()
+    if (parts.size != 5 && parts.size != 6) return VideoFilters()
     return VideoFilters(
         brightness = (parts[0].toIntOrNull() ?: 0).coerceIn(-100, 100),
         saturation = (parts[1].toIntOrNull() ?: 0).coerceIn(-100, 100),
         contrast = (parts[2].toIntOrNull() ?: 0).coerceIn(-100, 100),
         gamma = (parts[3].toIntOrNull() ?: 0).coerceIn(-100, 100),
-        hue = (parts[4].toIntOrNull() ?: 0).coerceIn(-100, 100)
+        hue = (parts[4].toIntOrNull() ?: 0).coerceIn(-100, 100),
+        sharpness = (parts.getOrNull(5)?.toIntOrNull() ?: 0).coerceIn(0, 100)
     )
 }
 
@@ -101,7 +103,7 @@ internal fun saveVideoFilters(context: Context, filters: VideoFilters) {
     if (filters.isDefault) {
         prefs.edit().remove(KEY_VIDEO_FILTERS).apply()
     } else {
-        val serialized = "${filters.brightness},${filters.saturation},${filters.contrast},${filters.gamma},${filters.hue}"
+        val serialized = "${filters.brightness},${filters.saturation},${filters.contrast},${filters.gamma},${filters.hue},${filters.sharpness}"
         prefs.edit().putString(KEY_VIDEO_FILTERS, serialized).apply()
     }
 }
@@ -156,9 +158,28 @@ private val fallbackHueMatrix = ColorMatrix()
 private val fallbackBcMatrix = ColorMatrix()
 private val fallbackHueArray = FloatArray(20)
 private val fallbackBcArray = FloatArray(20)
+private const val AGSL_SHARPEN_SHADER = """
+    uniform shader contents;
+    uniform float uSharpness;
+
+    half4 main(float2 coord) {
+        half4 c = contents.eval(coord);
+        if (uSharpness <= 0.001) return c;
+        half3 n = contents.eval(coord + float2(0.0, -1.0)).rgb;
+        half3 s = contents.eval(coord + float2(0.0,  1.0)).rgb;
+        half3 w = contents.eval(coord + float2(-1.0, 0.0)).rgb;
+        half3 e = contents.eval(coord + float2( 1.0, 0.0)).rgb;
+        half3 blur = (n + s + w + e) * 0.25h;
+        half3 sharpened = clamp(c.rgb + (c.rgb - blur) * half(uSharpness), 0.0h, 1.0h);
+        return half4(sharpened, c.a);
+    }
+"""
+
 private val fallbackPaintA = Paint()
 private val fallbackPaintB = Paint()
 private var usePaintA = true
+private var sharpenShader: Any? = null
+private val hasRenderEffect = WeakHashMap<TextureView, Boolean>()
 
 internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilters) {
     val previous = lastAppliedFilters[tv]
@@ -169,7 +190,28 @@ internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilte
     }
     lastAppliedFilters[tv] = filters
 
-    if (filters.isDefault) {
+    // Keskinlik == 0 iken RenderEffect kapalı tutulur (sıfır donma / sıfır siyah ekran).
+    if (filters.sharpness > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val ok = runCatching {
+            val shader = (sharpenShader as? RuntimeShader)
+                ?: RuntimeShader(AGSL_SHARPEN_SHADER).also { sharpenShader = it }
+            shader.setFloatUniform("uSharpness", (filters.sharpness / 100f) * 1.6f)
+            tv.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "contents"))
+            hasRenderEffect[tv] = true
+            true
+        }.getOrDefault(false)
+        if (!ok && hasRenderEffect[tv] == true && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { tv.setRenderEffect(null) }
+            hasRenderEffect[tv] = false
+        }
+    } else if (hasRenderEffect[tv] == true && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        runCatching { tv.setRenderEffect(null) }
+        hasRenderEffect[tv] = false
+    }
+
+    val colorDefault = filters.brightness == 0 && filters.saturation == 0 &&
+        filters.contrast == 0 && filters.gamma == 0 && filters.hue == 0
+    if (colorDefault) {
         runCatching { tv.setLayerPaint(null) }
         tv.invalidate()
         return
@@ -334,6 +376,23 @@ internal fun VideoFiltersPanel(
             onValueChange = { latestOnChange.value(latestFilters.value.copy(hue = it)) },
             onValueChangeFinished = { latestOnFinished.value() }
         )
+        FilterSliderRow(
+            label = "Keskinlik",
+            value = filters.sharpness,
+            minValue = 0,
+            maxValue = 100,
+            accent = accent,
+            inactive = trackInactive,
+            onValueChange = { latestOnChange.value(latestFilters.value.copy(sharpness = it)) },
+            onValueChangeFinished = { latestOnFinished.value() }
+        )
+        Text(
+            text = "Uyarı: Keskinlik ekran kartını (GPU) kullanır; yüksek değerler ekstra güç ve cihaz kaynağı tüketebilir.",
+            color = Color(0x99FFD580),
+            fontSize = 11.sp,
+            lineHeight = 14.sp,
+            modifier = Modifier.padding(top = 2.dp, bottom = 4.dp)
+        )
     }
 }
 
@@ -369,7 +428,9 @@ private fun FilterSliderRow(
     accent: Color,
     inactive: Color,
     onValueChange: (Int) -> Unit,
-    onValueChangeFinished: () -> Unit
+    onValueChangeFinished: () -> Unit,
+    minValue: Int = -100,
+    maxValue: Int = 100
 ) {
     val onChangeState = rememberUpdatedState(onValueChange)
     val onFinishedState = rememberUpdatedState(onValueChangeFinished)
@@ -398,9 +459,9 @@ private fun FilterSliderRow(
         }
         FilterStepButton(
             isIncrement = false,
-            enabled = value > -100,
+            enabled = value > minValue,
             onClick = {
-                val next = (value - 1).coerceIn(-100, 100)
+                val next = (value - 1).coerceIn(minValue, maxValue)
                 if (next != value) {
                     onChangeState.value(next)
                     onFinishedState.value()
@@ -422,7 +483,8 @@ private fun FilterSliderRow(
                             val usable = (size.width - pad * 2f).coerceAtLeast(1f)
                             val frac = ((x - pad) / usable).coerceIn(0f, 1f)
                             activeDragFrac = frac
-                            val newVal = ((frac * 200f) - 100f).roundToInt().coerceIn(-100, 100)
+                            val span = (maxValue - minValue).coerceAtLeast(1).toFloat()
+                            val newVal = ((frac * span) + minValue).roundToInt().coerceIn(minValue, maxValue)
                             if (newVal != lastSent) {
                                 lastSent = newVal
                                 onChangeState.value(newVal)
@@ -452,7 +514,8 @@ private fun FilterSliderRow(
             val gap = 4.dp.toPx()
             val usable = (size.width - pad * 2f).coerceAtLeast(1f)
             val cy = size.height / 2f
-            val frac = activeDragFrac ?: ((value + 100f) / 200f).coerceIn(0f, 1f)
+            val span = (maxValue - minValue).coerceAtLeast(1).toFloat()
+            val frac = activeDragFrac ?: ((value - minValue) / span).coerceIn(0f, 1f)
             val thumbX = pad + usable * frac
 
             // Sol taraf (aktif dolgu)
@@ -487,9 +550,9 @@ private fun FilterSliderRow(
         }
         FilterStepButton(
             isIncrement = true,
-            enabled = value < 100,
+            enabled = value < maxValue,
             onClick = {
-                val next = (value + 1).coerceIn(-100, 100)
+                val next = (value + 1).coerceIn(minValue, maxValue)
                 if (next != value) {
                     onChangeState.value(next)
                     onFinishedState.value()

@@ -42,6 +42,9 @@ class HidMouse(context: Context) {
     private var registering = false
 
     @Volatile
+    private var autoRetryUsed = false
+
+    @Volatile
     private var protocol: Byte = BluetoothHidDevice.PROTOCOL_REPORT_MODE
 
     @Volatile
@@ -102,6 +105,7 @@ class HidMouse(context: Context) {
             }
             // Eğer başka bir fare uygulaması yüzünden daha önce kayıt düştüyse yeniden dene.
             if (!isRegistered && !registering) {
+                autoRetryUsed = false
                 register(existing)
                 return
             }
@@ -179,9 +183,25 @@ class HidMouse(context: Context) {
                 if (!registered) {
                     host = null
                     lastErrorText = null
+                    if (!autoRetryUsed && onState != null && !sendExecutor.isShutdown) {
+                        autoRetryUsed = true
+                        report("Bağlanıyor…")
+                        sendExecutor.execute {
+                            try {
+                                Thread.sleep(600)
+                            } catch (_: InterruptedException) {
+                                return@execute
+                            }
+                            if (!isRegistered && !registering && onState != null) {
+                                register(device)
+                            }
+                        }
+                        return
+                    }
                     report("Fare kapandı. Başka fare uygulaması açıksa kapatıp TV'ye tekrar dokunun")
                     return
                 }
+                autoRetryUsed = false
                 val alreadyConnected = runCatching { device.connectedDevices.firstOrNull() }.getOrNull()
                 if (alreadyConnected != null) {
                     pendingDevice = null
@@ -270,9 +290,26 @@ class HidMouse(context: Context) {
             register(proxy)
             return
         }
-        if (host?.address == device.address) {
+        val current = host
+        if (current?.address == device.address) {
             emitCurrentState()
             return
+        }
+        if (current != null) {
+            runCatching { proxy.disconnect(current) }
+            host = null
+            if (!sendExecutor.isShutdown) {
+                report("Bağlanıyor…")
+                sendExecutor.execute {
+                    try {
+                        Thread.sleep(200)
+                    } catch (_: InterruptedException) {
+                        return@execute
+                    }
+                    connectNow(proxy, device)
+                }
+                return
+            }
         }
         connectNow(proxy, device)
     }
@@ -308,7 +345,7 @@ class HidMouse(context: Context) {
             }
             sendRaw(x, y, w, silentOnFail = false)
             try {
-                Thread.sleep(8)
+                Thread.sleep(10)
             } catch (_: InterruptedException) {
                 synchronized(lock) { flushing = false }
                 return

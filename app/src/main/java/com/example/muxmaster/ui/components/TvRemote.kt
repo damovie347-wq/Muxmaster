@@ -85,10 +85,10 @@ private object RemoteSessionHolder {
 }
 
 @Composable
-fun TvRemoteButton(modifier: Modifier = Modifier) {
+fun TvRemoteButton(modifier: Modifier = Modifier, tint: Color = Color.White) {
     var open by remember { mutableStateOf(false) }
     IconButton(onClick = { open = true }, modifier = modifier) {
-        Icon(Icons.Filled.SettingsRemote, "TV kumandası", tint = Color.White)
+        Icon(Icons.Filled.SettingsRemote, "TV kumandası", tint = tint)
     }
     if (open) TvRemoteDialog { open = false }
 }

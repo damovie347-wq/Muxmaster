@@ -5270,8 +5270,9 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
                         configuration.mediaFormat.setInteger("vendor.xiaomi.video.enhance", 0)
                         configuration.mediaFormat.setInteger("vendor.miui.video.pq", 0)
                         if (!isMultiView) {
-                            // Yüksek hızda (4x/6x/8x) kare atlamasını önlemek için gerçek zamanlı VPU önceliği.
+                            // Yüksek hızda (4x/6x/8x) kare atlamasını önlemek için gerçek zamanlı VPU önceliği ve yüksek saat hızı.
                             configuration.mediaFormat.setInteger(android.media.MediaFormat.KEY_PRIORITY, 0)
+                            configuration.mediaFormat.setInteger(android.media.MediaFormat.KEY_OPERATING_RATE, 240)
                         }
                     }
                 }
@@ -5288,7 +5289,9 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
             // AudioTrack zamanlaması + asenkron MediaCodec kuyruğu ile yumuşak yürüt.
             // Çoklu görünümde (2–4 video) AudioFlinger/C2 kilitlenmesini önlemek için kapalı kalır.
             if (!isMultiView) {
-                setEnableAudioTrackPlaybackParams(true)
+                // AudioTrack.setPlaybackParams bazı Samsung/Qualcomm HAL'lerinde 2x–4x üstünde
+                // takıldığı için kapatıldı; Sonic ölçekleyici 8x'e kadar yumuşak ses verirken
+                // asenkron donanım dekoder kuyruğu kareleri kesintisiz besler.
                 forceEnableMediaCodecAsynchronousQueueing()
             }
         }
