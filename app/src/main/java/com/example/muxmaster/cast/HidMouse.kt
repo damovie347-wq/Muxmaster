@@ -45,7 +45,10 @@ class HidMouse(context: Context) {
     private var protocol: Byte = BluetoothHidDevice.PROTOCOL_REPORT_MODE
 
     @Volatile
-    private var lastFailLogMs = 0L
+    private var lastFailNotifyMs = 0L
+
+    @Volatile
+    private var lastErrorText: String? = null
 
     /** (bağlı cihaz adı ya da null, durum metni) */
     @Volatile
@@ -72,7 +75,12 @@ class HidMouse(context: Context) {
     /** Mevcut bağlantı durumunu anında UI'a bildirir (kumanda ↔ fare geçişinde). */
     fun emitCurrentState() {
         val name = host?.let { runCatching { it.name }.getOrNull() ?: it.address }
-        onState?.invoke(name, if (name != null) "Bağlı" else lastStatus)
+        val text = when {
+            lastErrorText != null -> lastErrorText!!
+            name != null -> "Bağlı"
+            else -> lastStatus
+        }
+        onState?.invoke(name, text)
     }
 
     fun start() {
@@ -100,10 +108,7 @@ class HidMouse(context: Context) {
             // Kayıtlı ama henüz bağlı cihaz yoksa sistemde zaten bağlı olanı devral.
             val connected = runCatching { existing.connectedDevices.firstOrNull() }.getOrNull()
             if (connected != null) {
-                host = connected
-                protocol = BluetoothHidDevice.PROTOCOL_REPORT_MODE
-                prefs.edit().putString("last", connected.address).apply()
-                report("Bağlı")
+                onHostConnected(connected)
                 return
             }
             emitCurrentState()
@@ -128,12 +133,32 @@ class HidMouse(context: Context) {
                 host = null
                 isRegistered = false
                 registering = false
+                lastErrorText = null
                 report("Bluetooth bağlantısı kesildi")
             }
         }, BluetoothProfile.HID_DEVICE)
         if (!ok) {
             starting = false
             report("Bu cihaz Bluetooth fare modunu desteklemiyor")
+        }
+    }
+
+    private fun onHostConnected(remote: BluetoothDevice) {
+        host = remote
+        protocol = BluetoothHidDevice.PROTOCOL_REPORT_MODE
+        lastErrorText = null
+        prefs.edit().putString("last", remote.address).apply()
+        report("Bağlı")
+        // Bazı Android TV HID yığınlarını uyandırmak için küçük bir sıfır hareket raporu yolla
+        if (!sendExecutor.isShutdown) {
+            sendExecutor.execute {
+                try {
+                    Thread.sleep(150)
+                } catch (_: InterruptedException) {
+                    return@execute
+                }
+                sendRaw(0, 0, 0, silentOnFail = true)
+            }
         }
     }
 
@@ -144,7 +169,7 @@ class HidMouse(context: Context) {
             "MuxMaster Mouse",
             "MuxMaster HID Mouse",
             "MuxMaster",
-            BluetoothHidDevice.SUBCLASS1_MOUSE,
+            BluetoothHidDevice.SUBCLASS1_COMBO,
             DESCRIPTOR
         )
         val callback = object : BluetoothHidDevice.Callback() {
@@ -153,16 +178,14 @@ class HidMouse(context: Context) {
                 isRegistered = registered
                 if (!registered) {
                     host = null
+                    lastErrorText = null
                     report("Fare kapandı. Başka fare uygulaması açıksa kapatıp TV'ye tekrar dokunun")
                     return
                 }
                 val alreadyConnected = runCatching { device.connectedDevices.firstOrNull() }.getOrNull()
                 if (alreadyConnected != null) {
-                    host = alreadyConnected
-                    protocol = BluetoothHidDevice.PROTOCOL_REPORT_MODE
-                    prefs.edit().putString("last", alreadyConnected.address).apply()
                     pendingDevice = null
-                    report("Bağlı")
+                    onHostConnected(alreadyConnected)
                     return
                 }
                 val target = pendingDevice
@@ -178,15 +201,14 @@ class HidMouse(context: Context) {
 
             override fun onConnectionStateChanged(remote: BluetoothDevice, state: Int) {
                 when (state) {
-                    BluetoothProfile.STATE_CONNECTED -> {
-                        host = remote
-                        protocol = BluetoothHidDevice.PROTOCOL_REPORT_MODE
-                        prefs.edit().putString("last", remote.address).apply()
-                        report("Bağlı")
+                    BluetoothProfile.STATE_CONNECTED -> onHostConnected(remote)
+                    BluetoothProfile.STATE_CONNECTING -> {
+                        lastErrorText = null
+                        report("Bağlanıyor…")
                     }
-                    BluetoothProfile.STATE_CONNECTING -> report("Bağlanıyor…")
                     BluetoothProfile.STATE_DISCONNECTED -> {
                         if (host?.address == remote.address) host = null
+                        lastErrorText = null
                         report("Bağlı değil")
                     }
                 }
@@ -198,20 +220,23 @@ class HidMouse(context: Context) {
             }
 
             override fun onGetReport(remote: BluetoothDevice, type: Byte, id: Byte, bufferSize: Int) {
-                val reportId = if (protocol == BluetoothHidDevice.PROTOCOL_BOOT_MODE) 0 else REPORT_ID
-                val data = currentReportBytes(0, 0, 0)
+                val replyId = if (id.toInt() != 0) id.toInt() else MOUSE_REPORT_ID
+                val data = if (replyId == MOUSE_REPORT_ID) {
+                    byteArrayOf(buttons.toByte(), 0, 0, 0, 0)
+                } else {
+                    ByteArray(7)
+                }
                 runCatching {
-                    device.replyReport(remote, type, if (id.toInt() != 0) id else reportId.toByte(), data)
+                    device.replyReport(remote, type, replyId.toByte(), data)
                 }
             }
 
             override fun onVirtualCableUnplug(remote: BluetoothDevice) {
                 if (host?.address == remote.address) host = null
+                lastErrorText = null
                 report("Bağlı değil")
             }
         }
-        // inQos ve outQos = null: Android TV / Broadcom / MediaTek / Realtek yığınlarıyla
-        // en geniş uyumluluğu sağlar (özel outQos bazı TV kutularında raporları düşürür).
         val ok = runCatching {
             device.registerApp(sdp, null, null, callbackExecutor, callback)
         }.getOrDefault(false)
@@ -223,6 +248,7 @@ class HidMouse(context: Context) {
     }
 
     private fun connectNow(proxy: BluetoothHidDevice, device: BluetoothDevice) {
+        lastErrorText = null
         report("Bağlanıyor…")
         if (!runCatching { proxy.connect(device) }.getOrDefault(false)) {
             report("Bağlanılamadı. Başka fare uygulaması açıksa kapatıp tekrar deneyin")
@@ -280,7 +306,7 @@ class HidMouse(context: Context) {
                     return
                 }
             }
-            send(x, y, w)
+            sendRaw(x, y, w, silentOnFail = false)
             try {
                 Thread.sleep(8)
             } catch (_: InterruptedException) {
@@ -290,24 +316,34 @@ class HidMouse(context: Context) {
         }
     }
 
-    private fun currentReportBytes(x: Int, y: Int, wheel: Int): ByteArray =
-        if (protocol == BluetoothHidDevice.PROTOCOL_BOOT_MODE) {
-            byteArrayOf(buttons.toByte(), x.toByte(), y.toByte())
-        } else {
-            byteArrayOf(buttons.toByte(), x.toByte(), y.toByte(), wheel.toByte())
-        }
-
-    private fun send(x: Int, y: Int, wheel: Int) {
+    private fun sendRaw(x: Int, y: Int, wheel: Int, silentOnFail: Boolean) {
         val target = host ?: return
         val proxy = hid ?: return
-        val reportId = if (protocol == BluetoothHidDevice.PROTOCOL_BOOT_MODE) 0 else REPORT_ID
-        val data = currentReportBytes(x, y, wheel)
-        val sent = runCatching { proxy.sendReport(target, reportId, data) }.getOrDefault(false)
-        if (!sent) {
+
+        // Referans "Bluetooth Klavye & Fare 6.26.5" uygulaması ile birebir aynı format:
+        // Report ID = 2, 5 bayt: [buttons(5 bit + 3 pad), x, y, wheel, hWheel(AC Pan)]
+        val data = if (protocol == BluetoothHidDevice.PROTOCOL_BOOT_MODE) {
+            byteArrayOf(buttons.toByte(), x.toByte(), y.toByte())
+        } else {
+            byteArrayOf(buttons.toByte(), x.toByte(), y.toByte(), wheel.toByte(), 0)
+        }
+        val reportId = if (protocol == BluetoothHidDevice.PROTOCOL_BOOT_MODE) 0 else MOUSE_REPORT_ID
+        val ok = runCatching { proxy.sendReport(target, reportId, data) }.getOrDefault(false)
+        if (ok) {
+            if (lastErrorText != null) {
+                lastErrorText = null
+                report("Bağlı")
+            }
+            return
+        }
+
+        if (!silentOnFail) {
             val now = System.currentTimeMillis()
-            if (now - lastFailLogMs > 2000L) {
-                lastFailLogMs = now
-                CastDiagLogger.log("MOUSE", "sendReport başarısız (id=$reportId, protocol=$protocol)")
+            if (now - lastFailNotifyMs > 1500L) {
+                lastFailNotifyMs = now
+                val msg = "HID raporu reddedildi (id=$reportId, proto=$protocol). TV'de eşleştirmeyi silip yeniden eşleştirin"
+                lastErrorText = msg
+                report(msg)
             }
         }
     }
@@ -317,7 +353,7 @@ class HidMouse(context: Context) {
         if (sendExecutor.isShutdown) return
         sendExecutor.execute {
             buttons = if (down) buttons or button else buttons and button.inv()
-            send(0, 0, 0)
+            sendRaw(0, 0, 0, silentOnFail = false)
         }
     }
 
@@ -325,14 +361,14 @@ class HidMouse(context: Context) {
         if (sendExecutor.isShutdown) return
         sendExecutor.execute {
             buttons = buttons or button
-            send(0, 0, 0)
+            sendRaw(0, 0, 0, silentOnFail = false)
             try {
                 Thread.sleep(25)
             } catch (_: InterruptedException) {
                 // ignore
             }
             buttons = buttons and button.inv()
-            send(0, 0, 0)
+            sendRaw(0, 0, 0, silentOnFail = false)
         }
     }
 
@@ -340,7 +376,8 @@ class HidMouse(context: Context) {
         lastStatus = status
         CastDiagLogger.log("MOUSE", status)
         val name = host?.let { runCatching { it.name }.getOrNull() ?: it.address }
-        onState?.invoke(name, status)
+        val shown = lastErrorText ?: status
+        onState?.invoke(name, shown)
     }
 
     fun close() {
@@ -356,43 +393,39 @@ class HidMouse(context: Context) {
         isRegistered = false
         registering = false
         pendingDevice = null
+        lastErrorText = null
         sendExecutor.shutdownNow()
         callbackExecutor.shutdownNow()
     }
 
     private companion object {
-        const val REPORT_ID = 1
+        const val KEYBOARD_REPORT_ID = 1
+        const val MOUSE_REPORT_ID = 2
 
-        // Standart USB/BT HID fare tanımı (Report ID 1: 3 tuş + 5 bit dolgu + X, Y, Tekerlek)
+        // Referans "Bluetooth Klavye & Fare 6.26.5" APK'sından çıkarılan birebir HID tanımlayıcısı:
+        // Report ID 1: Klavye (47 bayt)
+        // Report ID 2: Fare (63 bayt: 5 tuş + 3 bit dolgu + X, Y, Wheel, AC Pan)
         val DESCRIPTOR = intArrayOf(
-            0x05, 0x01,       // Usage Page (Generic Desktop)
-            0x09, 0x02,       // Usage (Mouse)
-            0xA1, 0x01,       // Collection (Application)
-            0x85, REPORT_ID,  //   Report ID (1)
-            0x09, 0x01,       //   Usage (Pointer)
-            0xA1, 0x00,       //   Collection (Physical)
-            0x05, 0x09,       //     Usage Page (Button)
-            0x19, 0x01,       //     Usage Minimum (Button 1)
-            0x29, 0x03,       //     Usage Maximum (Button 3)
-            0x15, 0x00,       //     Logical Minimum (0)
-            0x25, 0x01,       //     Logical Maximum (1)
-            0x95, 0x03,       //     Report Count (3)
-            0x75, 0x01,       //     Report Size (1)
-            0x81, 0x02,       //     Input (Data, Variable, Absolute)
-            0x95, 0x01,       //     Report Count (1)
-            0x75, 0x05,       //     Report Size (5)
-            0x81, 0x03,       //     Input (Constant)
-            0x05, 0x01,       //     Usage Page (Generic Desktop)
-            0x09, 0x30,       //     Usage (X)
-            0x09, 0x31,       //     Usage (Y)
-            0x09, 0x38,       //     Usage (Wheel)
-            0x15, 0x81,       //     Logical Minimum (-127)
-            0x25, 0x7F,       //     Logical Maximum (127)
-            0x75, 0x08,       //     Report Size (8)
-            0x95, 0x03,       //     Report Count (3)
-            0x81, 0x06,       //     Input (Data, Variable, Relative)
-            0xC0,             //   End Collection
-            0xC0              // End Collection
+            // --- Keyboard (Report ID 1) ---
+            0x05, 0x01, 0x09, 0x06, 0xA1, 0x01,
+            0x85, KEYBOARD_REPORT_ID,
+            0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7,
+            0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+            0x75, 0x08, 0x95, 0x01, 0x81, 0x01,
+            0x75, 0x08, 0x95, 0x05, 0x15, 0x00, 0x25, 0xFF,
+            0x05, 0x07, 0x19, 0x00, 0x29, 0xFF, 0x81, 0x00,
+            0xC0,
+            // --- Mouse (Report ID 2) ---
+            0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
+            0x85, MOUSE_REPORT_ID,
+            0x09, 0x01, 0xA1, 0x00,
+            0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
+            0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x05, 0x81, 0x02,
+            0x75, 0x03, 0x95, 0x01, 0x81, 0x01,
+            0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,
+            0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
+            0x05, 0x0C, 0x0A, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06,
+            0xC0, 0xC0
         ).map { it.toByte() }.toByteArray()
     }
 }
