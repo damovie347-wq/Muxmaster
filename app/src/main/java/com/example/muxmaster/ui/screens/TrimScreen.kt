@@ -5444,7 +5444,7 @@ internal fun VideoSurface(
                 handoffToSurface = false
                 handoffToTexture = true
                 activeIsSurface = false
-                withTimeoutOrNull(140L) { sig.await() }
+                withTimeoutOrNull(400L) { sig.await() }
                 textureReady = true
                 delay(16L)
                 handoffToTexture = false
@@ -5507,6 +5507,26 @@ internal fun VideoSurface(
                             if (Build.VERSION.SDK_INT >= 29) tv.isForceDarkAllowed = false
                             tv.isOpaque = textureReady
                             tv.alpha = if (textureReady) 1f else 0f
+                            tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(
+                                    surface: android.graphics.SurfaceTexture,
+                                    width: Int,
+                                    height: Int
+                                ) = Unit
+                                override fun onSurfaceTextureSizeChanged(
+                                    surface: android.graphics.SurfaceTexture,
+                                    width: Int,
+                                    height: Int
+                                ) = Unit
+                                override fun onSurfaceTextureDestroyed(
+                                    surface: android.graphics.SurfaceTexture
+                                ): Boolean = true
+                                override fun onSurfaceTextureUpdated(
+                                    surface: android.graphics.SurfaceTexture
+                                ) {
+                                    frameSignal?.complete(Unit)
+                                }
+                            }
                             tv.tag = player
                             player.setVideoTextureView(tv)
                             if (!filters.isDefault) applyVideoFiltersToTextureView(tv, filters)
@@ -8213,6 +8233,17 @@ private fun SingleOrFocusedPlayerContent(
         if (!isCastingActive) {
             // Not: orientationKey KULLANILMAZ; böylece telefonu yan/dik çevirirken SurfaceView
             // yok edilip yeniden oluşturulmaz ve 0 ms'de anında döner!
+            var useTextureForSession by remember(holder.slotId) {
+                mutableStateOf(!holder.filters.isDefault || showFiltersPanel)
+            }
+            val isZoomActive by remember(holder) {
+                derivedStateOf { abs(holder.zoom - 1f) > 0.01f }
+            }
+            LaunchedEffect(showFiltersPanel, holder.filters.isDefault, isZoomActive) {
+                if (showFiltersPanel || !holder.filters.isDefault || isZoomActive) {
+                    useTextureForSession = true
+                }
+            }
             key(holder.slotId) {
                 VideoSurface(
                     player = holder.player,
@@ -8224,7 +8255,7 @@ private fun SingleOrFocusedPlayerContent(
                     zoomProvider = { holder.zoom },
                     panXProvider = { holder.panX },
                     panYProvider = { holder.panY },
-                    allowSurfaceView = holder.filters.isDefault,
+                    allowSurfaceView = !useTextureForSession,
                     filters = holder.filters,
                     onBaseMetrics = { bw, bh, cw, ch ->
                         holder.updateBaseMetrics(bw, bh, cw, ch)
@@ -8289,8 +8320,7 @@ private fun SingleOrFocusedPlayerContent(
         val toggleState = rememberUpdatedState(onToggleControls)
         val interactionState = rememberUpdatedState(onInteraction)
 
-        var zoomHintPct by remember { mutableIntStateOf(-1) }
-        var zoomHintTick by remember { mutableIntStateOf(0) }
+        val zoomHintState = remember { ZoomHintState() }
         val scrubHudState = remember { ScrubHudState() }
         val gestureHudState = remember { GestureHudState() }
 
@@ -8407,8 +8437,8 @@ private fun SingleOrFocusedPlayerContent(
                                 if (zoomChange != 1f || panChange != Offset.Zero) {
                                     holder.applyPinch(zoomChange, panChange.x, panChange.y)
                                     if (abs(zoomChange - 1f) > 0.002f) {
-                                        zoomHintPct = (holder.zoom * 100f).roundToInt()
-                                        zoomHintTick++
+                                        zoomHintState.pct = (holder.zoom * 100f).roundToInt()
+                                        zoomHintState.tick++
                                     }
                                 }
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
@@ -8596,27 +8626,12 @@ private fun SingleOrFocusedPlayerContent(
             }
         }
 
-        // 2) Yakınlaştırma (%) Göstergesi
-        if (zoomHintPct >= 0 && !holder.isHolding2x) {
-            LaunchedEffect(zoomHintTick) {
-                delay(900)
-                zoomHintPct = -1
-            }
-            Text(
-                text = "%$zoomHintPct",
-                color = Color.White,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 28.dp)
-                    .defaultMinSize(minWidth = 64.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xCC000000))
-                    .padding(horizontal = 14.dp, vertical = 6.dp)
-            )
-        }
+        // 2) Yakınlaştırma (%) Göstergesi (izole Composable: VideoSurface'i yeniden çizmez)
+        ZoomHintOverlay(
+            state = zoomHintState,
+            hidden = holder.isHolding2x,
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
 
         // 3a) Parlaklık / Ses Kaydırma Göstergesi (izole Composable: VideoSurface'i yeniden çizmez)
         GestureHudOverlay(
@@ -9161,7 +9176,7 @@ private fun SingleOrFocusedPlayerContent(
                             holder.resetZoom()
                             holder.scaleMode = newScale
                         },
-                        isZoomed = abs(holder.zoom - 1f) > 0.02f,
+                        isZoomed = remember(holder) { derivedStateOf { abs(holder.zoom - 1f) > 0.02f } }.value,
                         onResetZoom = {
                             onInteraction()
                             holder.resetZoom()
@@ -9553,6 +9568,39 @@ private fun SingleOrFocusedPlayerContent(
                     .padding(start = 16.dp, end = 20.dp, top = 16.dp, bottom = 20.dp)
             )
         }
+    }
+}
+
+@Stable
+private class ZoomHintState {
+    var pct by mutableIntStateOf(-1)
+    var tick by mutableIntStateOf(0)
+}
+
+@Composable
+private fun ZoomHintOverlay(
+    state: ZoomHintState,
+    hidden: Boolean,
+    modifier: Modifier = Modifier
+) {
+    if (state.pct >= 0 && !hidden) {
+        LaunchedEffect(state.tick) {
+            delay(900)
+            state.pct = -1
+        }
+        Text(
+            text = "%${state.pct}",
+            color = Color.White,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center,
+            modifier = modifier
+                .padding(top = 28.dp)
+                .defaultMinSize(minWidth = 64.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color(0xCC000000))
+                .padding(horizontal = 14.dp, vertical = 6.dp)
+        )
     }
 }
 

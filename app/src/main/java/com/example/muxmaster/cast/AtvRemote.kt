@@ -8,11 +8,13 @@ import java.io.DataInputStream
 import java.io.EOFException
 import java.io.OutputStream
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPublicKey
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
@@ -46,7 +48,7 @@ internal class Pb {
             fun varint(): Long {
                 var r = 0L
                 var shift = 0
-                while (i < b.size) {
+                while (i < b.size && shift < 64) {
                     val c = b[i++].toInt()
                     r = r or ((c and 0x7F).toLong() shl shift)
                     if (c and 0x80 == 0) break
@@ -55,16 +57,25 @@ internal class Pb {
                 return r
             }
             while (i < b.size) {
-                val key = varint().toInt()
-                when (key and 7) {
-                    0 -> map[key shr 3] = varint()
+                val key = varint()
+                val fieldNo = (key ushr 3).toInt()
+                when ((key and 7L).toInt()) {
+                    0 -> map[fieldNo] = varint()
                     2 -> {
-                        val n = varint().toInt()
-                        map[key shr 3] = b.copyOfRange(i, i + n)
-                        i += n
+                        val n = varint()
+                        if (n < 0 || n > (b.size - i).toLong()) return map
+                        val len = n.toInt()
+                        map[fieldNo] = b.copyOfRange(i, i + len)
+                        i += len
                     }
-                    5 -> i += 4
-                    1 -> i += 8
+                    5 -> {
+                        if (i + 4 > b.size) return map
+                        i += 4
+                    }
+                    1 -> {
+                        if (i + 8 > b.size) return map
+                        i += 8
+                    }
                     else -> return map
                 }
             }
@@ -82,12 +93,15 @@ private fun Map<Int, Any>.num(field: Int) = (this[field] as? Long)?.toInt() ?: 0
  */
 class AtvRemote(context: Context) {
     private val prefs = context.getSharedPreferences("atv_remote", Context.MODE_PRIVATE)
+    @Volatile
     private var socket: SSLSocket? = null
+    @Volatile
     private var pairing: SSLSocket? = null
     private var imeCounter = 0
     private var fieldCounter = 0
     private var hasImeCounter = false
     private var hasFieldCounter = false
+    private val pingSeq = AtomicInteger(1)
 
     /** TV'de yazı alanı açıldığında (mevcut metin, alan etiketi) ile çağrılır. */
     @Volatile
@@ -124,7 +138,7 @@ class AtvRemote(context: Context) {
         return ks
     }
 
-    private fun open(host: String, port: Int): SSLSocket {
+    private fun open(host: String, port: Int, readTimeoutMs: Int = 15_000): SSLSocket {
         val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
         kmf.init(keyStore(), null)
         // TV sertifikası kendinden imzalıdır; güven, PIN eşleştirmesi ve saklanan parmak iziyle sağlanır.
@@ -135,8 +149,10 @@ class AtvRemote(context: Context) {
         }
         val ssl = SSLContext.getInstance("TLS").apply { init(kmf.keyManagers, arrayOf(trust), null) }
         val s = ssl.socketFactory.createSocket() as SSLSocket
-        s.connect(InetSocketAddress(host, port), 5000)
-        s.soTimeout = 8000
+        runCatching { s.keepAlive = true }
+        runCatching { s.tcpNoDelay = true }
+        s.connect(InetSocketAddress(host, port), 6000)
+        s.soTimeout = readTimeoutMs
         s.startHandshake()
         return s
     }
@@ -147,7 +163,7 @@ class AtvRemote(context: Context) {
         MessageDigest.getInstance("SHA-256").digest(c.encoded).joinToString("") { "%02x".format(it) }
 
     private fun send(s: SSLSocket, body: ByteArray) {
-        val out = ByteArrayOutputStream()
+        val out = ByteArrayOutputStream(body.size + 5)
         var n = body.size
         while (n >= 0x80) {
             out.write((n and 0x7F) or 0x80)
@@ -155,9 +171,10 @@ class AtvRemote(context: Context) {
         }
         out.write(n)
         out.write(body)
+        val packet = out.toByteArray()
         val stream: OutputStream = s.outputStream
         synchronized(stream) {
-            stream.write(out.toByteArray())
+            stream.write(packet)
             stream.flush()
         }
     }
@@ -171,8 +188,9 @@ class AtvRemote(context: Context) {
             n = n or ((c and 0x7F) shl shift)
             if (c and 0x80 == 0) break
             shift += 7
+            check(shift <= 28) { "Geçersiz mesaj uzunluğu" }
         }
-        check(n in 0..65536)
+        check(n in 0..1_048_576) { "Mesaj boyutu sınırı aşıldı: $n" }
         val b = ByteArray(n)
         input.readFully(b)
         return Pb.parse(b)
@@ -190,7 +208,7 @@ class AtvRemote(context: Context) {
     /** TV ekranında 6 haneli kod gösterir. */
     fun startPairing(host: String) {
         close()
-        val s = open(host, 6467)
+        val s = open(host, 6467, readTimeoutMs = 15_000)
         pairing = s
         val hex = Pb().int(1, 3).int(2, 6)
         exchange(s, outer(10, Pb().str(1, "atvremote").str(2, "MuxMaster")))
@@ -200,7 +218,11 @@ class AtvRemote(context: Context) {
 
     fun finishPairing(host: String, code: String) {
         val s = checkNotNull(pairing) { "Eşleştirme başlatılmadı" }
-        val bytes = code.trim().chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val cleaned = code.trim().replace(" ", "").replace("-", "")
+        require(cleaned.length == 6 && cleaned.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+            "Kod 6 haneli olmalı"
+        }
+        val bytes = cleaned.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         require(bytes.size == 3) { "Kod 6 haneli olmalı" }
         val client = keyStore().getCertificate(ALIAS).publicKey as RSAPublicKey
         val server = serverCert(s).publicKey as RSAPublicKey
@@ -213,37 +235,46 @@ class AtvRemote(context: Context) {
         val secret = sha.digest()
         require(secret[0] == bytes[0]) { "Kod yanlış" }
         exchange(s, outer(40, Pb().bytes(1, secret)))
-        prefs.edit().putString(host, fingerprint(serverCert(s))).apply()
-        s.close()
+        prefs.edit().putString(host, fingerprint(serverCert(s))).commit()
+        runCatching { s.close() }
         pairing = null
     }
 
     fun connect(host: String, onClosed: () -> Unit) {
         close()
-        val s = open(host, 6466)
+        val s = open(host, 6466, readTimeoutMs = 15_000)
         if (fingerprint(serverCert(s)) != prefs.getString(host, null)) {
-            s.close()
+            runCatching { s.close() }
             error("TV kimliği değişmiş, yeniden eşleştirin")
         }
-        // TV düzenli ping gönderir; 20 sn sessizlik bağlantı koptu demektir
-        s.soTimeout = 20_000
+        s.soTimeout = 15_000
         socket = s
+        hasImeCounter = false
+        hasFieldCounter = false
+        imeCounter = 0
+        fieldCounter = 0
+        var activeFeatures = 615 // PING, KEY, IME, POWER, VOLUME, APP_LINK
         val input = DataInputStream(s.inputStream)
+
         fun handle(m: Map<Int, Any>) {
-            val features = 615 // PING, KEY, IME, POWER, VOLUME, APP_LINK
+            val features = 615
             m.sub(1)?.let { cfg ->
+                val negotiated = features and cfg.num(1)
+                activeFeatures = if (negotiated != 0) negotiated else features
                 val info = Pb().int(3, 1).str(4, "1").str(5, "atvremote").str(6, "1.0.0")
-                send(s, Pb().msg(1, Pb().int(1, features and cfg.num(1)).msg(2, info)).build())
+                send(s, Pb().msg(1, Pb().int(1, activeFeatures).msg(2, info)).build())
             }
             if (m.containsKey(2)) {
-                send(s, Pb().msg(2, Pb().int(1, features)).build())
+                send(s, Pb().msg(2, Pb().int(1, activeFeatures)).build())
                 connected = true
             }
-            m.sub(8)?.let { send(s, Pb().msg(9, Pb().int(1, it.num(1))).build()) }
+            m.sub(8)?.let { ping ->
+                runCatching { send(s, Pb().msg(9, Pb().int(1, ping.num(1))).build()) }
+            }
             fun focus(status: Map<Int, Any>) {
                 val value = (status[2] as? ByteArray)?.toString(Charsets.UTF_8).orEmpty()
                 val label = (status[6] as? ByteArray)?.toString(Charsets.UTF_8).orEmpty()
-                onTextFocus?.invoke(value, label)
+                runCatching { onTextFocus?.invoke(value, label) }
             }
             m.sub(20)?.let {
                 imeCounter = it.sub(1)?.num(1) ?: 0
@@ -263,25 +294,55 @@ class AtvRemote(context: Context) {
                 if (!hasFieldCounter) fieldCounter = it.num(2)
             }
         }
-        while (!connected) handle(receive(input))
-        Thread {
-            runCatching { while (true) handle(receive(input)) }
-            if (socket === s) {
-                connected = false
-                onClosed()
+
+        // İlk el sıkışma sırasında maksimum 15 sn bekleyerek konfigürasyon tamamlanır
+        while (!connected) {
+            handle(receive(input))
+        }
+
+        Thread({
+            var missedTimeouts = 0
+            try {
+                while (socket === s && !s.isClosed) {
+                    try {
+                        val msg = receive(input)
+                        missedTimeouts = 0
+                        handle(msg)
+                    } catch (_: SocketTimeoutException) {
+                        // TV düzenli ping göndermese bile bağlantıyı koparma:
+                        // istemci tarafından ping atıp soketin canlılığını doğrula.
+                        missedTimeouts++
+                        if (socket !== s || s.isClosed) break
+                        try {
+                            send(s, Pb().msg(8, Pb().int(1, pingSeq.getAndIncrement())).build())
+                        } catch (_: Throwable) {
+                            break
+                        }
+                        if (missedTimeouts >= 3) break
+                    }
+                }
+            } catch (_: Throwable) {
+                // EOF veya gerçek bağlantı kopması
+            } finally {
+                if (socket === s) {
+                    connected = false
+                    socket = null
+                    runCatching { s.close() }
+                    onClosed()
+                }
             }
-        }.apply { isDaemon = true }.start()
+        }, "atv-remote-reader").apply { isDaemon = true }.start()
     }
 
     /** [code]: android.view.KeyEvent tuş kodu. */
     fun key(code: Int) {
-        val s = checkNotNull(socket)
+        val s = checkNotNull(socket) { "TV bağlı değil" }
         send(s, Pb().msg(10, Pb().int(1, code).int(2, 3)).build())
     }
 
     /** TV'de açık olan yazı alanına metin ekler. */
     fun text(value: String) {
-        val s = checkNotNull(socket)
+        val s = checkNotNull(socket) { "TV bağlı değil" }
         val ime = Pb().int(1, value.length).int(2, value.length).str(3, value)
         val edit = Pb().int(1, 1).msg(2, ime)
         send(s, Pb().msg(21, Pb().int(1, imeCounter).int(2, fieldCounter).msg(3, edit)).build())

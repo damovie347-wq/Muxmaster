@@ -144,9 +144,11 @@ private const val AGSL_FILTER_SHADER = """
     }
 """
 
-// Ana iş parçacığında önbelleğe alınmış GPU shader ve yeniden kullanılabilir matris tamponları:
-// Sürükleme sırasında her karede shader derlemesi ve bellek tahsisatı sıfıra indirilir.
-private var cachedRuntimeShader: Any? = null
+// Ana iş parçacığında yeniden kullanılabilir matris tamponları:
+// AGSL RuntimeShader / RenderEffect bazı cihazlarda (özellikle Android 13+) TextureView
+// sürüklemesi sırasında dekoderi dondurduğu için tek geçişli donanım ColorMatrixColorFilter
+// kullanılır; ayrıca View.setLayerPaint() referans kontrolünü aşmak için iki Paint dönüşümlü
+// kullanılır ve her güncellemede anlık, donmasız, siyah ekransız çizim sağlanır.
 private val lastAppliedFilters = WeakHashMap<TextureView, VideoFilters>()
 private val fallbackResultMatrix = ColorMatrix()
 private val fallbackSatMatrix = ColorMatrix()
@@ -154,7 +156,9 @@ private val fallbackHueMatrix = ColorMatrix()
 private val fallbackBcMatrix = ColorMatrix()
 private val fallbackHueArray = FloatArray(20)
 private val fallbackBcArray = FloatArray(20)
-private val fallbackPaint = Paint()
+private val fallbackPaintA = Paint()
+private val fallbackPaintB = Paint()
+private var usePaintA = true
 
 internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilters) {
     val previous = lastAppliedFilters[tv]
@@ -166,45 +170,17 @@ internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilte
     lastAppliedFilters[tv] = filters
 
     if (filters.isDefault) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching { tv.setRenderEffect(null) }
-        }
         runCatching { tv.setLayerPaint(null) }
+        tv.invalidate()
         return
     }
 
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        val appliedShader = runCatching {
-            val shader = (cachedRuntimeShader as? RuntimeShader)
-                ?: RuntimeShader(AGSL_FILTER_SHADER).also { cachedRuntimeShader = it }
-            val brightness = (filters.brightness / 100f) * 0.45f
-            val contrast = (1f + filters.contrast / 100f * 0.8f).coerceIn(0.2f, 1.8f)
-            val saturation = if (filters.saturation >= 0) (1f + (filters.saturation / 100f) * 1.25f).coerceIn(1f, 2.25f) else (1f + filters.saturation / 100f).coerceIn(0f, 1f)
-            val gammaInv = 2.0.pow(-filters.gamma / 100.0).toFloat().coerceIn(0.35f, 2.8f)
-            val hueRad = Math.toRadians(filters.hue * 1.8).toFloat()
-
-            shader.setFloatUniform("uBrightness", brightness)
-            shader.setFloatUniform("uContrast", contrast)
-            shader.setFloatUniform("uSaturation", saturation)
-            shader.setFloatUniform("uGammaInv", gammaInv)
-            shader.setFloatUniform("uHueRad", hueRad)
-
-            if (tv.layerType != android.view.View.LAYER_TYPE_NONE) {
-                tv.setLayerPaint(null)
-            }
-            tv.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "contents"))
-            true
-        }.getOrDefault(false)
-        if (appliedShader) return
-    }
-
-    // API 26–32 (veya RuntimeShader yedek yolu): tek geçişli donanım ColorMatrixColorFilter
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        runCatching { tv.setRenderEffect(null) }
-    }
     val cm = buildFallbackColorMatrix(filters)
-    fallbackPaint.colorFilter = ColorMatrixColorFilter(cm)
-    runCatching { tv.setLayerPaint(fallbackPaint) }
+    val paint = if (usePaintA) fallbackPaintA else fallbackPaintB
+    usePaintA = !usePaintA
+    paint.colorFilter = ColorMatrixColorFilter(cm)
+    runCatching { tv.setLayerPaint(paint) }
+    tv.invalidate()
 }
 
 private fun buildFallbackColorMatrix(filters: VideoFilters): ColorMatrix {
@@ -212,7 +188,12 @@ private fun buildFallbackColorMatrix(filters: VideoFilters): ColorMatrix {
     result.reset()
 
     if (filters.saturation != 0) {
-        fallbackSatMatrix.setSaturation((1f + filters.saturation / 100f).coerceIn(0f, 2f))
+        val sat = if (filters.saturation >= 0) {
+            (1f + (filters.saturation / 100f) * 1.25f).coerceIn(1f, 2.25f)
+        } else {
+            (1f + filters.saturation / 100f).coerceIn(0f, 1f)
+        }
+        fallbackSatMatrix.setSaturation(sat)
         result.postConcat(fallbackSatMatrix)
     }
 

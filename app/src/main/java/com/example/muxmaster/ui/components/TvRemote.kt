@@ -27,6 +27,8 @@ import androidx.compose.foundation.clickable
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -47,6 +49,10 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.muxmaster.cast.AtvRemote
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 @Composable
 fun TvRemoteButton(modifier: Modifier = Modifier) {
@@ -60,8 +66,17 @@ fun TvRemoteButton(modifier: Modifier = Modifier) {
 @Composable
 private fun TvRemoteDialog(onDismiss: () -> Unit) {
     val context = LocalContext.current
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val remote = remember { AtvRemote(context.applicationContext) }
-    val io = remember { Executors.newSingleThreadExecutor() }
+    val io: ScheduledExecutorService = remember {
+        Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "tv-remote-ui-io").apply { isDaemon = true }
+        }
+    }
+    val closedByUser = remember { AtomicBoolean(false) }
+    val reconnecting = remember { AtomicBoolean(false) }
+    val reconnectAttempts = remember { AtomicInteger(0) }
+
     val devices = remember { mutableStateMapOf<String, String>() } // host -> ad
     var host by remember { mutableStateOf<String?>(null) }
     var needsCode by remember { mutableStateOf(false) }
@@ -69,42 +84,143 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
     var status by remember { mutableStateOf("TV aranıyor…") }
     var input by remember { mutableStateOf("") }
 
+    fun ui(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
+    }
+
     fun run(block: () -> Unit) {
         if (io.isShutdown) return
         io.execute {
             runCatching(block).onFailure {
-                ready = remote.connected
-                status = "Hata: ${it.message ?: it.javaClass.simpleName}"
+                val msg = it.message ?: it.javaClass.simpleName
+                val isConnected = remote.connected
+                ui {
+                    ready = isConnected
+                    status = "Hata: $msg"
+                }
             }
         }
     }
 
-    fun connect(h: String) = run {
-        status = "Bağlanıyor…"
-        remote.connect(h) {
-            ready = false
-            status = "Bağlantı koptu. TV'ye tekrar dokunun."
+    lateinit var scheduleReconnect: (String) -> Unit
+
+    fun connect(h: String, fromRetry: Boolean = false) {
+        if (io.isShutdown || closedByUser.get()) return
+        io.execute {
+            if (closedByUser.get()) return@execute
+            if (!fromRetry) {
+                ui { status = "Bağlanıyor…" }
+            }
+            val result = runCatching {
+                remote.connect(h) {
+                    if (!closedByUser.get()) {
+                        scheduleReconnect(h)
+                    }
+                }
+            }
+            if (result.isSuccess) {
+                reconnectAttempts.set(0)
+                reconnecting.set(false)
+                ui {
+                    ready = true
+                    status = "Bağlı"
+                }
+            } else {
+                val err = result.exceptionOrNull()
+                if (fromRetry && remote.isPaired(h) && !closedByUser.get()) {
+                    reconnecting.set(false)
+                    scheduleReconnect(h)
+                } else {
+                    reconnecting.set(false)
+                    ui {
+                        ready = false
+                        status = "Hata: ${err?.message ?: err?.javaClass?.simpleName ?: "Bağlanılamadı"}"
+                    }
+                }
+            }
         }
-        ready = true
-        status = "Bağlı"
+    }
+
+    scheduleReconnect = { h ->
+        if (!closedByUser.get() && remote.isPaired(h) && reconnecting.compareAndSet(false, true)) {
+            val attempt = reconnectAttempts.incrementAndGet()
+            if (attempt <= 3 && !io.isShutdown) {
+                val delayMs = when (attempt) {
+                    1 -> 800L
+                    2 -> 1600L
+                    else -> 2800L
+                }
+                runCatching {
+                    io.schedule({
+                        if (!closedByUser.get()) {
+                            connect(h, fromRetry = true)
+                        } else {
+                            reconnecting.set(false)
+                        }
+                    }, delayMs, TimeUnit.MILLISECONDS)
+                }.onFailure {
+                    reconnecting.set(false)
+                }
+            } else {
+                reconnecting.set(false)
+                reconnectAttempts.set(0)
+                ui {
+                    ready = false
+                    status = "Bağlantı koptu. TV'ye tekrar dokunun."
+                }
+            }
+        }
     }
 
     fun pair(h: String) = run {
-        ready = false
-        status = "Eşleştirme başlatılıyor…"
+        reconnectAttempts.set(0)
+        reconnecting.set(false)
+        ui {
+            ready = false
+            status = "Eşleştirme başlatılıyor…"
+        }
         remote.startPairing(h)
-        needsCode = true
-        status = "TV ekranındaki 6 haneli kodu girin"
+        ui {
+            needsCode = true
+            status = "TV ekranındaki 6 haneli kodu girin"
+        }
     }
 
     fun choose(h: String) {
         host = h
         needsCode = false
         input = ""
+        reconnectAttempts.set(0)
+        reconnecting.set(false)
         if (remote.isPaired(h)) connect(h) else pair(h)
     }
 
-    fun press(code: Int) = run { remote.key(code) }
+    fun press(code: Int) {
+        if (io.isShutdown) return
+        val currentHost = host
+        io.execute {
+            val first = runCatching { remote.key(code) }
+            if (first.isFailure && currentHost != null && remote.isPaired(currentHost) && !closedByUser.get()) {
+                // Bağlantı anlık koptuysa yeniden eşleştirme istemeden sessizce yeniden bağlanıp tuşu gönder.
+                val reconnected = runCatching {
+                    remote.connect(currentHost) {
+                        if (!closedByUser.get()) scheduleReconnect(currentHost)
+                    }
+                    remote.key(code)
+                }
+                if (reconnected.isSuccess) {
+                    reconnectAttempts.set(0)
+                    reconnecting.set(false)
+                    ui {
+                        ready = true
+                        status = "Bağlı"
+                    }
+                } else {
+                    scheduleReconnect(currentHost)
+                }
+            }
+        }
+    }
 
     DisposableEffect(Unit) {
         val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
@@ -112,7 +228,7 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
             override fun onDiscoveryStarted(serviceType: String) = Unit
             override fun onDiscoveryStopped(serviceType: String) = Unit
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                status = "Arama başlatılamadı ($errorCode)"
+                ui { status = "Arama başlatılamadı ($errorCode)" }
             }
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
             override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
@@ -123,16 +239,19 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
                     override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
                     override fun onServiceResolved(info: NsdServiceInfo) {
                         val address = info.host?.hostAddress ?: return
-                        devices[address] = info.serviceName
-                        if (host == null) status = "TV'nizi seçin"
+                        ui {
+                            devices[address] = info.serviceName
+                            if (host == null) status = "TV'nizi seçin"
+                        }
                     }
                 })
             }
         }
         runCatching { nsd.discoverServices("_androidtvremote2._tcp", NsdManager.PROTOCOL_DNS_SD, listener) }
         onDispose {
+            closedByUser.set(true)
             runCatching { nsd.stopServiceDiscovery(listener) }
-            io.execute { remote.close() }
+            runCatching { io.execute { remote.close() } }
             io.shutdown()
         }
     }
@@ -174,8 +293,10 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
 
     DisposableEffect(remote) {
         remote.onTextFocus = { value, label ->
-            // Kullanıcı klavyeyi yeni kapattıysa hemen geri açma
-            if (!typing && System.currentTimeMillis() - closedAt > 2000) openKeyboard(value, label)
+            ui {
+                // Kullanıcı klavyeyi yeni kapattıysa hemen geri açma
+                if (!typing && System.currentTimeMillis() - closedAt > 2000) openKeyboard(value, label)
+            }
         }
         onDispose { remote.onTextFocus = null }
     }
@@ -194,8 +315,13 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
                     if (h != null) {
                         run {
                             remote.finishPairing(h, value)
-                            needsCode = false
-                            input = ""
+                            ui {
+                                needsCode = false
+                                input = ""
+                                status = "Bağlanıyor…"
+                            }
+                            // TV'nin 6466 portunu yeni sertifikayla hazırlaması için kısa bekleme
+                            try { Thread.sleep(250) } catch (_: InterruptedException) {}
                             connect(h)
                         }
                     }
