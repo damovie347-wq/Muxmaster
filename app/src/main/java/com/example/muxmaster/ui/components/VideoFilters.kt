@@ -162,16 +162,54 @@ private const val AGSL_SHARPEN_SHADER = """
     uniform shader contents;
     uniform float uSharpness;
 
+    float luma(float3 v) {
+        return dot(v, float3(0.2126, 0.7152, 0.0722));
+    }
+
+    // GPU Contrast-Adaptive Luminance Sharpening (CAS tarzı çift yarıçaplı netleştirme):
+    // • Sadece parlaklık (luma) kanalında çalışır -> renkli hale/gökkuşağı artefaktı yapmaz.
+    // • Yüksek kontrastlı kenarları koruyarak yumuşak detayları güçlü ve temiz biçimde netleştirir.
     half4 main(float2 coord) {
         half4 c = contents.eval(coord);
         if (uSharpness <= 0.001) return c;
-        half3 n = contents.eval(coord + float2(0.0, -1.0)).rgb;
-        half3 s = contents.eval(coord + float2(0.0,  1.0)).rgb;
-        half3 w = contents.eval(coord + float2(-1.0, 0.0)).rgb;
-        half3 e = contents.eval(coord + float2( 1.0, 0.0)).rgb;
-        half3 blur = (n + s + w + e) * 0.25h;
-        half3 sharpened = clamp(c.rgb + (c.rgb - blur) * half(uSharpness), 0.0h, 1.0h);
-        return half4(sharpened, c.a);
+
+        float3 rgb = float3(c.rgb);
+        float cL = luma(rgb);
+
+        // İnce detay halkası (1.5 px)
+        float3 n1 = float3(contents.eval(coord + float2( 0.0, -1.5)).rgb);
+        float3 s1 = float3(contents.eval(coord + float2( 0.0,  1.5)).rgb);
+        float3 w1 = float3(contents.eval(coord + float2(-1.5,  0.0)).rgb);
+        float3 e1 = float3(contents.eval(coord + float2( 1.5,  0.0)).rgb);
+
+        // Orta detay halkası (3.0 px, diyagonal - yüksek DPI ekranlar ve akış videoları için)
+        float3 nw = float3(contents.eval(coord + float2(-2.2, -2.2)).rgb);
+        float3 ne = float3(contents.eval(coord + float2( 2.2, -2.2)).rgb);
+        float3 sw = float3(contents.eval(coord + float2(-2.2,  2.2)).rgb);
+        float3 se = float3(contents.eval(coord + float2( 2.2,  2.2)).rgb);
+
+        float lN = luma(n1);
+        float lS = luma(s1);
+        float lW = luma(w1);
+        float lE = luma(e1);
+        float lNW = luma(nw);
+        float lNE = luma(ne);
+        float lSW = luma(sw);
+        float lSE = luma(se);
+
+        float mn = min(cL, min(min(lN, lS), min(lW, lE)));
+        float mx = max(cL, max(max(lN, lS), max(lW, lE)));
+        float localContrast = clamp(mx - mn, 0.0, 1.0);
+        // Yumuşak alanları güçlü, aşırı keskin kenarları kontrollü netleştir (CAS ağırlığı)
+        float casWeight = mix(1.0, 0.35, localContrast);
+
+        float blurFine = (lN + lS + lW + lE) * 0.25;
+        float blurMid = (lNW + lNE + lSW + lSE) * 0.25;
+        float detail = (cL - blurFine) * 0.72 + (cL - blurMid) * 0.28;
+
+        float delta = clamp(detail * uSharpness * casWeight, -0.35, 0.35);
+        float3 outRgb = clamp(rgb + float3(delta), 0.0, 1.0);
+        return half4(half3(outRgb), c.a);
     }
 """
 
@@ -195,7 +233,7 @@ internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilte
         val ok = runCatching {
             val shader = (sharpenShader as? RuntimeShader)
                 ?: RuntimeShader(AGSL_SHARPEN_SHADER).also { sharpenShader = it }
-            shader.setFloatUniform("uSharpness", (filters.sharpness / 100f) * 1.6f)
+            shader.setFloatUniform("uSharpness", (filters.sharpness / 100f) * 3.8f)
             tv.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "contents"))
             hasRenderEffect[tv] = true
             true

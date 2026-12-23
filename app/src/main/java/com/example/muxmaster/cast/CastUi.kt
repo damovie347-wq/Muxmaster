@@ -42,6 +42,10 @@ import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.RotateLeft
+import androidx.compose.material.icons.rounded.RotateRight
+import androidx.compose.material.icons.rounded.ZoomIn
+import androidx.compose.material.icons.rounded.ZoomOut
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Subtitles
@@ -72,6 +76,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -441,7 +446,9 @@ private enum class CastControlPopup {
     AUDIO_TRACKS,
     PHONE_AUDIO,
     VOLUME,
-    SPEED
+    SPEED,
+    SEEK_POSITION,
+    TRANSFORM
 }
 
 /**
@@ -463,6 +470,11 @@ fun ActiveCastControlBar(
     onSyncPhoneAudio: () -> Unit = {},
     onPlaybackRateChange: (Float) -> Unit = {},
     onToggleLoop: () -> Unit = {},
+    onZoomIn: (() -> Unit)? = null,
+    onZoomOut: (() -> Unit)? = null,
+    onRotateLeft: (() -> Unit)? = null,
+    onRotateRight: (() -> Unit)? = null,
+    onResetTransform: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val showBar = playbackState.connectionState == CastConnectionState.CONNECTED ||
@@ -584,12 +596,25 @@ fun ActiveCastControlBar(
                     Text(
                         text = formatCastTime(shownPos),
                         style = MaterialTheme.typography.labelSmall,
-                        color = CastMutedText
+                        color = if (durationMs > 0L) CastAccent else CastMutedText,
+                        fontWeight = if (durationMs > 0L) FontWeight.SemiBold else FontWeight.Normal,
+                        modifier = if (durationMs > 0L) {
+                            Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { activePopup = CastControlPopup.SEEK_POSITION }
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        } else Modifier
                     )
                     Text(
                         text = if (durationMs > 0L) formatCastTime(durationMs) else "--:--",
                         style = MaterialTheme.typography.labelSmall,
-                        color = CastMutedText
+                        color = CastMutedText,
+                        modifier = if (durationMs > 0L) {
+                            Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { activePopup = CastControlPopup.SEEK_POSITION }
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        } else Modifier
                     )
                 }
 
@@ -653,7 +678,8 @@ fun ActiveCastControlBar(
                 HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // 4. Kompakt alt araç satırı: Ses Parçası | Altyazı | Hız | Ses Seviyesi | Durdur
+                // 4. Kompakt alt araç satırı: Ses | Altyazı | Hız | Tekrar | Döndür | Ses Seviyesi | Durdur
+                val hasTransform = onZoomIn != null || onZoomOut != null || onRotateLeft != null || onRotateRight != null
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
@@ -680,6 +706,22 @@ fun ActiveCastControlBar(
                         onClick = { activePopup = CastControlPopup.SPEED },
                         modifier = Modifier.weight(1f)
                     )
+                    CastCompactAction(
+                        icon = if (playbackState.isLooping) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
+                        label = "Tekrar",
+                        tint = if (playbackState.isLooping) CastAccent else CastMutedText,
+                        onClick = onToggleLoop,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (hasTransform) {
+                        CastCompactAction(
+                            icon = Icons.Rounded.RotateRight,
+                            label = "Döndür",
+                            tint = CastMutedText,
+                            onClick = { activePopup = CastControlPopup.TRANSFORM },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                     CastCompactAction(
                         icon = if (playbackState.isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
                         label = if (playbackState.isMuted) "Sessiz" else "%${(playbackState.volume * 100).toInt()}",
@@ -771,6 +813,29 @@ fun ActiveCastControlBar(
                 )
             }
 
+            CastControlPopup.SEEK_POSITION -> {
+                SeekToPositionCastDialog(
+                    currentMs = currentMs,
+                    durationMs = durationMs,
+                    onSeekTo = { targetMs ->
+                        activePopup = CastControlPopup.NONE
+                        onSeekTo(targetMs)
+                    },
+                    onDismiss = { activePopup = CastControlPopup.NONE }
+                )
+            }
+
+            CastControlPopup.TRANSFORM -> {
+                TransformCastDialog(
+                    onZoomIn = { onZoomIn?.invoke() },
+                    onZoomOut = { onZoomOut?.invoke() },
+                    onRotateLeft = { onRotateLeft?.invoke() },
+                    onRotateRight = { onRotateRight?.invoke() },
+                    onReset = { onResetTransform?.invoke() },
+                    onDismiss = { activePopup = CastControlPopup.NONE }
+                )
+            }
+
             CastControlPopup.NONE -> Unit
         }
     }
@@ -789,7 +854,7 @@ private fun CastCompactAction(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .padding(vertical = 6.dp, horizontal = 4.dp)
+            .padding(vertical = 6.dp, horizontal = 1.dp)
     ) {
         Icon(
             imageVector = icon,
@@ -800,7 +865,7 @@ private fun CastCompactAction(
         Spacer(modifier = Modifier.height(3.dp))
         Text(
             text = label,
-            fontSize = 11.sp,
+            fontSize = 10.sp,
             fontWeight = FontWeight.Medium,
             color = tint,
             maxLines = 1,
@@ -1316,6 +1381,247 @@ private fun PlaybackSpeedCastDialog(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SeekToPositionCastDialog(
+    currentMs: Long,
+    durationMs: Long,
+    onSeekTo: (Long) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val maxSec = (durationMs / 1000L).coerceAtLeast(0L)
+    val initSec = (currentMs / 1000L).coerceIn(0L, maxSec.coerceAtLeast(0L))
+    var hours by remember { mutableIntStateOf((initSec / 3600L).toInt()) }
+    var minutes by remember { mutableIntStateOf(((initSec % 3600L) / 60L).toInt()) }
+    var seconds by remember { mutableIntStateOf((initSec % 60L).toInt()) }
+    val maxHours = (maxSec / 3600L).toInt().coerceAtLeast(0)
+
+    fun applyTotalSec(sec: Long) {
+        val clamped = if (maxSec > 0L) sec.coerceIn(0L, maxSec) else sec.coerceAtLeast(0L)
+        hours = (clamped / 3600L).toInt()
+        minutes = ((clamped % 3600L) / 60L).toInt()
+        seconds = (clamped % 60L).toInt()
+    }
+
+    val totalMs = ((hours * 3600L) + (minutes * 60L) + seconds) * 1000L
+
+    NonDimmingCastDialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = CastPanelBg,
+            contentColor = Color.White,
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, CastBorder, RoundedCornerShape(18.dp))
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "Video konumu",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = if (durationMs > 0L) "/ ${formatCastTime(durationMs)}" else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CastMutedText
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TimeUnitStepper(
+                        label = "Saat",
+                        value = hours,
+                        onDecrement = { hours = (hours - 1).coerceAtLeast(0) },
+                        onIncrement = {
+                            val cap = if (durationMs > 0L) maxHours else 23
+                            hours = (hours + 1).coerceAtMost(cap)
+                        }
+                    )
+                    Text(":", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = CastMutedText)
+                    TimeUnitStepper(
+                        label = "Dakika",
+                        value = minutes,
+                        onDecrement = { minutes = if (minutes <= 0) 59 else minutes - 1 },
+                        onIncrement = { minutes = if (minutes >= 59) 0 else minutes + 1 }
+                    )
+                    Text(":", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = CastMutedText)
+                    TimeUnitStepper(
+                        label = "Saniye",
+                        value = seconds,
+                        onDecrement = { seconds = if (seconds <= 0) 59 else seconds - 1 },
+                        onIncrement = { seconds = if (seconds >= 59) 0 else seconds + 1 }
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(-60L to "-1 dk", 60L to "+1 dk", 300L to "+5 dk").forEach { (delta, label) ->
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(CastCardBg)
+                                .border(1.dp, CastBorder, RoundedCornerShape(8.dp))
+                                .clickable { applyTotalSec((totalMs / 1000L) + delta) }
+                                .padding(vertical = 7.dp)
+                        ) {
+                            Text(label, fontSize = 12.sp, color = Color.White, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("İptal", color = CastMutedText)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            val target = if (durationMs > 0L) totalMs.coerceIn(0L, durationMs) else totalMs
+                            onSeekTo(target)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CastAccent,
+                            contentColor = CastPanelBg
+                        )
+                    ) {
+                        Text("Konuma git", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TimeUnitStepper(
+    label: String,
+    value: Int,
+    onDecrement: () -> Unit,
+    onIncrement: () -> Unit
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = CastMutedText)
+        Spacer(Modifier.height(4.dp))
+        IconButton(onClick = onIncrement, modifier = Modifier.size(34.dp)) {
+            Icon(Icons.Rounded.Add, contentDescription = "$label artır", tint = Color.White, modifier = Modifier.size(18.dp))
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .width(58.dp)
+                .height(44.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(CastCardBg)
+                .border(1.dp, CastBorder, RoundedCornerShape(10.dp))
+        ) {
+            Text(
+                text = String.format(Locale.US, "%02d", value),
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White
+            )
+        }
+        IconButton(onClick = onDecrement, modifier = Modifier.size(34.dp)) {
+            Icon(Icons.Rounded.Remove, contentDescription = "$label azalt", tint = Color.White, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+private fun TransformCastDialog(
+    onZoomIn: () -> Unit,
+    onZoomOut: () -> Unit,
+    onRotateLeft: () -> Unit,
+    onRotateRight: () -> Unit,
+    onReset: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    NonDimmingCastDialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = CastPanelBg,
+            contentColor = Color.White,
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, CastBorder, RoundedCornerShape(18.dp))
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.RotateRight, contentDescription = null, tint = CastAccent)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Döndür ve yakınlaştır",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Kapat", tint = CastMutedText)
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    CastCompactAction(
+                        icon = Icons.Rounded.ZoomIn,
+                        label = "Yakınlaştır",
+                        tint = Color.White,
+                        onClick = onZoomIn,
+                        modifier = Modifier.weight(1f)
+                    )
+                    CastCompactAction(
+                        icon = Icons.Rounded.ZoomOut,
+                        label = "Uzaklaştır",
+                        tint = Color.White,
+                        onClick = onZoomOut,
+                        modifier = Modifier.weight(1f)
+                    )
+                    CastCompactAction(
+                        icon = Icons.Rounded.RotateLeft,
+                        label = "Sola dön",
+                        tint = Color.White,
+                        onClick = onRotateLeft,
+                        modifier = Modifier.weight(1f)
+                    )
+                    CastCompactAction(
+                        icon = Icons.Rounded.RotateRight,
+                        label = "Sağa dön",
+                        tint = Color.White,
+                        onClick = onRotateRight,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Yerel oynatıcı görüntüsüne uygulanır; standart DLNA/Chromecast alıcıları uzak ekran döndürmeyi desteklemez.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CastMutedText
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onReset) { Text("Sıfırla", color = CastAccent) }
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(onClick = onDismiss) { Text("Kapat", color = CastMutedText) }
                 }
             }
         }

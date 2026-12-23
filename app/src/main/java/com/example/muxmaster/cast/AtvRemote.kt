@@ -113,6 +113,14 @@ class AtvRemote(context: Context) {
 
     fun isPaired(host: String) = prefs.contains(host)
 
+    fun lastHost(): String? = prefs.getString("__last_host__", null)?.takeIf { prefs.contains(it) }
+    fun lastName(): String? = prefs.getString("__last_name__", null)
+    fun saveLastDevice(host: String, name: String?) {
+        val e = prefs.edit().putString("__last_host__", host)
+        if (!name.isNullOrBlank()) e.putString("__last_name__", name)
+        e.apply()
+    }
+
     private fun keyStore(): KeyStore {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         if (!ks.containsAlias(ALIAS)) {
@@ -334,10 +342,10 @@ class AtvRemote(context: Context) {
         }, "atv-remote-reader").apply { isDaemon = true }.start()
     }
 
-    /** [code]: android.view.KeyEvent tuş kodu. */
-    fun key(code: Int) {
+    /** [code]: android.view.KeyEvent tuş kodu. [direction]: 1=START_LONG, 2=END_LONG, 3=SHORT. */
+    fun key(code: Int, direction: Int = 3) {
         val s = checkNotNull(socket) { "TV bağlı değil" }
-        send(s, Pb().msg(10, Pb().int(1, code).int(2, 3)).build())
+        send(s, Pb().msg(10, Pb().int(1, code).int(2, direction)).build())
     }
 
     /** TV'de açık olan yazı alanına metin ekler. */

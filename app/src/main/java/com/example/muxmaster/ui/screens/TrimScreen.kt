@@ -8129,6 +8129,9 @@ private fun SingleOrFocusedPlayerContent(
     val scope = rememberCoroutineScope()
     var showRing by remember { mutableStateOf(false) }
     var showFiltersPanel by remember { mutableStateOf(false) }
+    var previewRotationDeg by remember(holder.slotId) { mutableFloatStateOf(0f) }
+    var pendingResumeCast by remember { mutableStateOf<Triple<Long, Long, (Long) -> Unit>?>(null) }
+    var activeCastMediaKey by remember { mutableStateOf<String?>(null) }
     val castManager = remember(context) { UnifiedCastManager.getInstance(context.applicationContext) }
     val castDevices by castManager.devices.collectAsState()
     val castDiscovering by castManager.isDiscovering.collectAsState()
@@ -8267,7 +8270,7 @@ private fun SingleOrFocusedPlayerContent(
                     videoWpx = holder.videoWpx,
                     videoHpx = holder.videoHpx,
                     mode = holder.scaleMode,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().graphicsLayer { rotationZ = previewRotationDeg },
                     zoomProvider = { holder.zoom },
                     panXProvider = { holder.panX },
                     panYProvider = { holder.panY },
@@ -9249,6 +9252,20 @@ private fun SingleOrFocusedPlayerContent(
             }
         }
 
+        val castPrefs = remember(context) { com.example.muxmaster.data.AppPreferences(context) }
+        val castSaveBucket = castPlayback.positionMs / 5000L
+        LaunchedEffect(castSaveBucket, activeCastMediaKey, castPlayback.connectionState, castPlayback.isPlaying) {
+            val k = activeCastMediaKey
+            if (k != null && castPlayback.connectionState == com.example.muxmaster.cast.CastConnectionState.CONNECTED) {
+                val pos = castPlayback.positionMs
+                val dur = castPlayback.durationMs
+                val finished = dur > 15_000L && pos >= dur - 10_000L
+                if (finished || (castPlayback.isPlaying && pos >= 5_000L)) {
+                    castPrefs.savePlaybackPosition(k, pos, dur)
+                }
+            }
+        }
+
         ActiveCastControlBar(
             playbackState = castPlayback,
             onPlayPause = {
@@ -9256,7 +9273,15 @@ private fun SingleOrFocusedPlayerContent(
             },
             onSeekTo = { posMs -> castManager.seekTo(posMs) },
             onVolumeChange = { vol -> castManager.setVolume(vol) },
-            onStop = { castManager.stop() },
+            onStop = {
+                activeCastMediaKey?.let { k ->
+                    val pos = castPlayback.positionMs
+                    if (pos >= 5_000L) {
+                        castPrefs.savePlaybackPosition(k, pos, castPlayback.durationMs)
+                    }
+                }
+                castManager.stop()
+            },
             onPickSubtitle = {
                 castSubtitlePicker.launch(arrayOf("*/*"))
             },
@@ -9288,6 +9313,24 @@ private fun SingleOrFocusedPlayerContent(
             onToggleLoop = {
                 castManager.toggleLoop()
             },
+            onZoomIn = {
+                holder.zoom = (holder.zoom * 1.2f).coerceIn(0.5f, 4.0f)
+            },
+            onZoomOut = {
+                holder.zoom = (holder.zoom / 1.2f).coerceIn(0.5f, 4.0f)
+            },
+            onRotateLeft = {
+                previewRotationDeg = (previewRotationDeg - 90f) % 360f
+            },
+            onRotateRight = {
+                previewRotationDeg = (previewRotationDeg + 90f) % 360f
+            },
+            onResetTransform = {
+                holder.zoom = 1f
+                holder.panX = 0f
+                holder.panY = 0f
+                previewRotationDeg = 0f
+            },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 12.dp, vertical = 10.dp)
@@ -9306,6 +9349,37 @@ private fun SingleOrFocusedPlayerContent(
                 activeCastUriStr.contains("127.0.0.1") ||
                 activeCastUriStr.contains("localhost")
             )
+
+        pendingResumeCast?.let { (savedPos, savedDur, proceed) ->
+            val posText = formatClock(savedPos)
+            val durText = if (savedDur > 0L) " / ${formatClock(savedDur)}" else ""
+            AlertDialog(
+                onDismissRequest = { pendingResumeCast = null },
+                title = { Text("Devam et") },
+                text = { Text("Bu videoyu son kaldığınız yerden ($posText$durText) oynatmaya devam etmek ister misiniz?") },
+                confirmButton = {
+                    Button(onClick = {
+                        pendingResumeCast = null
+                        proceed(savedPos)
+                    }) {
+                        Text("Devam et")
+                    }
+                },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = { pendingResumeCast = null }) {
+                            Text("İptal")
+                        }
+                        TextButton(onClick = {
+                            pendingResumeCast = null
+                            proceed(0L)
+                        }) {
+                            Text("Baştan başlat")
+                        }
+                    }
+                }
+            )
+        }
 
         CastDevicePickerDialog(
             visible = castPickerOpen,
@@ -9497,10 +9571,19 @@ private fun SingleOrFocusedPlayerContent(
                         ?: holder.player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
                         ?: 0L
                     val mediaTitle = holder.youtubeTitle ?: targetUri.lastPathSegment?.substringAfterLast('/') ?: "MuxMaster"
+                    val mediaKey = if (holder.isYouTube && !holder.youtubeTitle.isNullOrBlank()) {
+                        "yt_title:${holder.youtubeTitle}"
+                    } else {
+                        holder.loadedUri?.toString() ?: targetUrlStr
+                    }
                     val isRemoteHttp = targetUri.scheme.equals("http", ignoreCase = true) ||
                         targetUri.scheme.equals("https", ignoreCase = true)
 
-                    fun launchCast(mimeType: String?) {
+                    fun launchCast(mimeType: String?, overrideStartMs: Long = startPosMs) {
+                        activeCastMediaKey = mediaKey
+                        if (overrideStartMs == 0L) {
+                            castPrefs.clearPlaybackPosition(mediaKey)
+                        }
                         // Cast başladığında telefonun arka planda video çözmesini ve ısınmasını
                         // önlemek için yerel oynatıcı/decoder'ı anında durdur ve yüzeyi bırak.
                         if (!castPlayback.playAudioOnPhone) {
@@ -9521,7 +9604,7 @@ private fun SingleOrFocusedPlayerContent(
                                 subtitleUri = extSub?.uri,
                                 subtitleLanguage = activeYtSubTrack?.language ?: "tr",
                                 subtitleLabel = extSub?.label ?: activeYtSubTrack?.name ?: "Altyazı",
-                                startPositionMs = startPosMs,
+                                startPositionMs = overrideStartMs,
                                 durationMs = totalDurMs,
                                 headers = reqHeaders,
                                 routeThroughPhone = routeThroughPhone,
@@ -9536,20 +9619,31 @@ private fun SingleOrFocusedPlayerContent(
                         )
                     }
 
-                    when {
-                        selectedQ?.isHls == true || useYtHlsManifest -> launchCast("application/x-mpegURL")
-                        !holder.isYouTube && isRemoteHttp -> {
-                            val cached = hlsDetectCache[targetUrlStr]
-                            when {
-                                isHlsUrlFastPath(targetUrlStr) || cached == true -> launchCast("application/x-mpegURL")
-                                cached == false -> launchCast(null)
-                                else -> scope.launch {
-                                    val isHls = detectHlsSource(targetUrlStr)
-                                    launchCast(if (isHls) "application/x-mpegURL" else null)
+                    fun startWithResolvedMime(chosenStartMs: Long) {
+                        when {
+                            selectedQ?.isHls == true || useYtHlsManifest -> launchCast("application/x-mpegURL", chosenStartMs)
+                            !holder.isYouTube && isRemoteHttp -> {
+                                val cached = hlsDetectCache[targetUrlStr]
+                                when {
+                                    isHlsUrlFastPath(targetUrlStr) || cached == true -> launchCast("application/x-mpegURL", chosenStartMs)
+                                    cached == false -> launchCast(null, chosenStartMs)
+                                    else -> scope.launch {
+                                        val isHls = detectHlsSource(targetUrlStr)
+                                        launchCast(if (isHls) "application/x-mpegURL" else null, chosenStartMs)
+                                    }
                                 }
                             }
+                            else -> launchCast(null, chosenStartMs)
                         }
-                        else -> launchCast(null)
+                    }
+
+                    val savedEntry = if (startPosMs < 5_000L) castPrefs.loadPlaybackPosition(mediaKey) else null
+                    if (savedEntry != null) {
+                        pendingResumeCast = Triple(savedEntry.first, maxOf(savedEntry.second, totalDurMs)) { chosen ->
+                            startWithResolvedMime(chosen)
+                        }
+                    } else {
+                        startWithResolvedMime(startPosMs)
                     }
                 }
             },

@@ -7,7 +7,11 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloatAsState
 import com.example.muxmaster.cast.HidMouse
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.TextRange
@@ -104,9 +108,16 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
     val reconnectAttempts = remember { AtomicInteger(0) }
 
     val devices = remember {
-        mutableStateMapOf<String, String>().apply { putAll(RemoteSessionHolder.lastDevices) }
+        mutableStateMapOf<String, String>().apply {
+            putAll(RemoteSessionHolder.lastDevices)
+            val savedHost = remote.lastHost()
+            val savedName = remote.lastName()
+            if (!savedHost.isNullOrBlank() && savedHost !in this) {
+                this[savedHost] = savedName ?: savedHost
+            }
+        }
     } // host -> ad
-    var host by remember { mutableStateOf(RemoteSessionHolder.lastHost) }
+    var host by remember { mutableStateOf(RemoteSessionHolder.lastHost ?: remote.lastHost()) }
     var needsCode by remember { mutableStateOf(false) }
     var ready by remember { mutableStateOf(remote.connected) }
     var status by remember {
@@ -157,6 +168,8 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
             if (result.isSuccess) {
                 reconnectAttempts.set(0)
                 reconnecting.set(false)
+                RemoteSessionHolder.lastHost = h
+                remote.saveLastDevice(h, RemoteSessionHolder.lastDevices[h] ?: remote.lastName())
                 ui {
                     ready = true
                     status = "Bağlı"
@@ -225,6 +238,7 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
     fun choose(h: String) {
         host = h
         RemoteSessionHolder.lastHost = h
+        remote.saveLastDevice(h, devices[h])
         needsCode = false
         input = ""
         reconnectAttempts.set(0)
@@ -232,18 +246,18 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
         if (remote.isPaired(h)) connect(h) else pair(h)
     }
 
-    fun press(code: Int) {
+    fun press(code: Int, direction: Int = 3) {
         if (io.isShutdown) return
         val currentHost = host
         io.execute {
-            val first = runCatching { remote.key(code) }
+            val first = runCatching { remote.key(code, direction) }
             if (first.isFailure && currentHost != null && remote.isPaired(currentHost) && !closedByUser.get()) {
                 // Bağlantı anlık koptuysa yeniden eşleştirme istemeden sessizce yeniden bağlanıp tuşu gönder.
                 val reconnected = runCatching {
                     remote.connect(currentHost) {
                         if (!closedByUser.get()) scheduleReconnect(currentHost)
                     }
-                    remote.key(code)
+                    remote.key(code, direction)
                 }
                 if (reconnected.isSuccess) {
                     reconnectAttempts.set(0)
@@ -290,6 +304,29 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
             closedByUser.set(true)
             runCatching { nsd.stopServiceDiscovery(listener) }
         }
+    }
+
+    LaunchedEffect(Unit) {
+        val h = host ?: remote.lastHost()
+        if (!remote.connected && h != null && remote.isPaired(h)) {
+            connect(h, fromRetry = true)
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, remote) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val h = host ?: remote.lastHost()
+                if (!closedByUser.get() && !remote.connected && h != null && remote.isPaired(h)) {
+                    reconnectAttempts.set(0)
+                    reconnecting.set(false)
+                    connect(h, fromRetry = true)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     var typing by remember { mutableStateOf(false) }
@@ -365,9 +402,18 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
         )
     }
 
-    Dialog(onDismissRequest = { if (typing && ready) closeKeyboard() else onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(
+        onDismissRequest = { if (typing && ready) closeKeyboard() else onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
         Surface(Modifier.fillMaxSize(), color = Color(0xFF121317), contentColor = Color.White) {
-            Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .systemBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     RoundKey(Icons.Filled.Close, "Kapat", 48.dp) { onDismiss() }
                     Text(
@@ -458,7 +504,7 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
                                 horizontalArrangement = Arrangement.SpaceEvenly,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                DPad(pad) { press(it) }
+                                DPad(pad) { code, dir -> press(code, dir) }
                                 Keys(panel, minOf(panel / 6, areaH / 5, 80.dp)) { press(it) }
                             }
                         } else {
@@ -475,7 +521,7 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.SpaceEvenly
                             ) {
-                                DPad(pad) { press(it) }
+                                DPad(pad) { code, dir -> press(code, dir) }
                                 Keys(panel, minOf(key, areaH / 8)) { press(it) }
                             }
                         }
@@ -488,9 +534,10 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
 
 /** Google Home tarzı büyük yön tekeri: basılan dilim parlar, orta düğme içe çöker. */
 @Composable
-private fun DPad(size: Dp, press: (Int) -> Unit) {
+private fun DPad(size: Dp, press: (Int, Int) -> Unit) {
     val send by rememberUpdatedState(press)
     val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     var active by remember { mutableIntStateOf(0) }
     var shown by remember { mutableIntStateOf(0) }
     val glow by animateFloatAsState(if (active != 0) 1f else 0f, tween(if (active != 0) 60 else 350), label = "glow")
@@ -524,19 +571,53 @@ private fun DPad(size: Dp, press: (Int) -> Unit) {
                         active = code
                         shown = code
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        // Parmak değer değmez gönder: tepki daha hızlı
-                        send(code)
-                        tryAwaitRelease()
-                        active = 0
+                        if (code == KeyEvent.KEYCODE_DPAD_CENTER) {
+                            val longStarted = AtomicBoolean(false)
+                            val holdJob = scope.launch {
+                                delay(180L)
+                                if (longStarted.compareAndSet(false, true)) {
+                                    send(code, 1) // START_LONG
+                                }
+                            }
+                            var released = false
+                            try {
+                                released = tryAwaitRelease()
+                            } finally {
+                                holdJob.cancel()
+                                if (longStarted.get()) {
+                                    send(code, 2) // END_LONG
+                                } else if (released) {
+                                    send(code, 3) // SHORT
+                                }
+                                active = 0
+                            }
+                        } else {
+                            // Yön tuşları: anında gönder, basılı tutulursa hızlıca tekrarla
+                            send(code, 3)
+                            val repeatJob = scope.launch {
+                                delay(350L)
+                                while (true) {
+                                    send(code, 3)
+                                    delay(85L)
+                                }
+                            }
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                repeatJob.cancel()
+                                active = 0
+                            }
+                        }
                     }
                 })
             }
     ) {
-        val arrow = Modifier.size(size * 0.14f)
-        Icon(Icons.Filled.KeyboardArrowUp, "Yukarı", arrow.align(Alignment.TopCenter))
-        Icon(Icons.Filled.KeyboardArrowDown, "Aşağı", arrow.align(Alignment.BottomCenter))
-        Icon(Icons.Filled.KeyboardArrowLeft, "Sol", arrow.align(Alignment.CenterStart))
-        Icon(Icons.Filled.KeyboardArrowRight, "Sağ", arrow.align(Alignment.CenterEnd))
+        val arrowPad = size * 0.075f
+        val arrowSize = size * 0.14f
+        Icon(Icons.Filled.KeyboardArrowUp, "Yukarı", Modifier.align(Alignment.TopCenter).padding(top = arrowPad).size(arrowSize))
+        Icon(Icons.Filled.KeyboardArrowDown, "Aşağı", Modifier.align(Alignment.BottomCenter).padding(bottom = arrowPad).size(arrowSize))
+        Icon(Icons.Filled.KeyboardArrowLeft, "Sol", Modifier.align(Alignment.CenterStart).padding(start = arrowPad).size(arrowSize))
+        Icon(Icons.Filled.KeyboardArrowRight, "Sağ", Modifier.align(Alignment.CenterEnd).padding(end = arrowPad).size(arrowSize))
         val pressed = active == KeyEvent.KEYCODE_DPAD_CENTER
         val scale by animateFloatAsState(if (pressed) 0.9f else 1f, tween(90), label = "center")
         Box(
@@ -555,10 +636,14 @@ private fun DPad(size: Dp, press: (Int) -> Unit) {
 @Composable
 private fun Keys(width: Dp, key: Dp, press: (Int) -> Unit) {
     Column(Modifier.width(width), verticalArrangement = Arrangement.spacedBy(key * 0.3f)) {
-        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-            RoundKey(Icons.Filled.ArrowBack, "Geri", key) { press(KeyEvent.KEYCODE_BACK) }
-            RoundKey(Icons.Filled.Home, "Ana ekran", key * 1.25f) { press(KeyEvent.KEYCODE_HOME) }
-            RoundKey(Icons.Filled.PlayArrow, "Oynat / duraklat", key) { press(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(key * 0.2f),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PillKey(Icons.Filled.ArrowBack, "Geri", key * 0.42f, Modifier.weight(1f).height(key)) { press(KeyEvent.KEYCODE_BACK) }
+            RoundKey(Icons.Filled.Home, "Ana ekran", key * 1.15f) { press(KeyEvent.KEYCODE_HOME) }
+            PillKey(Icons.Filled.PlayArrow, "Oynat / duraklat", key * 0.42f, Modifier.weight(1f).height(key)) { press(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) }
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             RoundKey(Icons.Filled.VolumeOff, "Sessiz", key) { press(KeyEvent.KEYCODE_VOLUME_MUTE) }
@@ -575,6 +660,16 @@ private fun Keys(width: Dp, key: Dp, press: (Int) -> Unit) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PillKey(icon: ImageVector, label: String, iconSize: Dp, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Box(
+        modifier.clip(CircleShape).background(Color(0xFF2A2B30)).clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(icon, label, Modifier.size(iconSize), tint = Color.White)
     }
 }
 

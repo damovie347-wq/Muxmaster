@@ -33,6 +33,9 @@ import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.muxmaster.cast.HidMouse
@@ -98,6 +101,17 @@ fun MousePanel(mouse: HidMouse) {
             mouse.emitCurrentState()
         }
         onDispose { mouse.onState = null }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, allowed, mouse) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && allowed && name == null) {
+                mouse.start()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val isError = status.startsWith("HID raporu") ||
@@ -224,7 +238,7 @@ fun MousePanel(mouse: HidMouse) {
         }
 
         // Yalnızca hata varsa ince tek satırlık uyarı göster; dokunmatik alanı daraltma.
-        if (isError) {
+        if (isError && name == null) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -345,9 +359,10 @@ fun MousePanel(mouse: HidMouse) {
             title = { Text("Yeni cihaz bağla") },
             text = {
                 Text(
-                    "Görünür ol düğmesine basın, ardından TV'de Ayarlar > Uzaktan kumandalar ve " +
-                        "aksesuarlar > Aksesuar ekle bölümünden bu cihazı seçin. Daha önce başka " +
-                        "bir fare uygulamasıyla eşleştiyse mevcut eşleşmeyi bir kez silip yeniden ekleyin.",
+                    "Android güvenlik kuralları gereği ilk fare eşleştirmesi TV üzerinden başlatılır. " +
+                        "Görünür ol'a basın ve TV'de Ayarlar > Uzaktan kumandalar ve aksesuarlar > " +
+                        "Aksesuar ekle menüsünden bu cihazı seçin. Eşleştikten sonra listeden tek tıkla " +
+                        "ve otomatik olarak bağlanır.",
                     style = MaterialTheme.typography.bodyMedium
                 )
             },

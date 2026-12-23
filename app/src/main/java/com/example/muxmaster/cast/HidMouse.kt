@@ -72,8 +72,22 @@ class HidMouse(context: Context) {
     @Volatile
     private var buttons = 0
 
+    private fun isLikelyTvOrHost(device: BluetoothDevice): Boolean {
+        val name = runCatching { device.name.orEmpty().lowercase() }.getOrDefault("")
+        val keywords = listOf("tv", "box", "stick", "chromecast", "shield", "fire", "mi ", "android", "sony", "samsung", "lg", "philips", "tcl", "vestel", "beko", "arcelik", "arçelik", "grundig", "next")
+        if (keywords.any { name.contains(it) }) return true
+        val major = runCatching { device.bluetoothClass?.majorDeviceClass }.getOrNull()
+        return major == android.bluetooth.BluetoothClass.Device.Major.COMPUTER
+    }
+
     fun devices(): List<BluetoothDevice> =
-        runCatching { adapter?.bondedDevices?.sortedBy { it.name.orEmpty() } }.getOrNull().orEmpty()
+        runCatching {
+            adapter?.bondedDevices
+                ?.sortedWith(
+                    compareByDescending<BluetoothDevice> { isLikelyTvOrHost(it) }
+                        .thenBy { it.name.orEmpty().lowercase() }
+                )
+        }.getOrNull().orEmpty()
 
     /** Mevcut bağlantı durumunu anında UI'a bildirir (kumanda ↔ fare geçişinde). */
     fun emitCurrentState() {
@@ -183,7 +197,7 @@ class HidMouse(context: Context) {
                 if (!registered) {
                     host = null
                     lastErrorText = null
-                    if (!autoRetryUsed && onState != null && !sendExecutor.isShutdown) {
+                    if (!autoRetryUsed && !sendExecutor.isShutdown) {
                         autoRetryUsed = true
                         report("Bağlanıyor…")
                         sendExecutor.execute {
@@ -263,6 +277,21 @@ class HidMouse(context: Context) {
         if (!ok) {
             registering = false
             isRegistered = false
+            if (!autoRetryUsed && !sendExecutor.isShutdown) {
+                autoRetryUsed = true
+                report("Bağlanıyor…")
+                sendExecutor.execute {
+                    try {
+                        Thread.sleep(450)
+                    } catch (_: InterruptedException) {
+                        return@execute
+                    }
+                    if (!isRegistered && !registering && hid === device) {
+                        register(device)
+                    }
+                }
+                return
+            }
             report("Fare kaydedilemedi. Başka fare uygulamasını kapatıp tekrar deneyin")
         }
     }
