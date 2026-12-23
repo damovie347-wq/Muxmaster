@@ -110,8 +110,7 @@ class AppPreferences(context: Context) {
         val raw = prefs.getString(KEY_PLAYBACK_POSITIONS, null).orEmpty()
         val map = LinkedHashMap<String, Pair<Long, Long>>()
         if (raw.isEmpty()) return map
-        raw.split('
-').forEach { line ->
+        raw.split('\n').forEach { line ->
             val parts = line.split('|')
             if (parts.size == 3) {
                 val k = parts[0]
@@ -126,8 +125,7 @@ class AppPreferences(context: Context) {
     }
 
     private fun persistPositionMap(map: LinkedHashMap<String, Pair<Long, Long>>) {
-        val serialized = map.entries.joinToString("
-") { (k, v) -> "$k|${v.first}|${v.second}" }
+        val serialized = map.entries.joinToString("\n") { (k, v) -> "$k|${v.first}|${v.second}" }
         prefs.edit().putString(KEY_PLAYBACK_POSITIONS, serialized).apply()
     }
 
