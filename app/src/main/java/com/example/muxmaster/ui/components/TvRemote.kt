@@ -54,6 +54,36 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+/**
+ * Kumanda (Android TV Remote) ve Bluetooth fare oturumlarını uygulama genelinde canlı tutar.
+ * Kullanıcı kumanda ↔ fare arasında geçtiğinde ya da paneli kapatıp açtığında hiçbir bağlantı kopmaz.
+ */
+private object RemoteSessionHolder {
+    @Volatile private var remoteInstance: AtvRemote? = null
+    @Volatile private var mouseInstance: HidMouse? = null
+    @Volatile private var ioInstance: ScheduledExecutorService? = null
+    var lastHost: String? = null
+    var lastDevices: MutableMap<String, String> = mutableMapOf()
+
+    fun remote(context: Context): AtvRemote =
+        remoteInstance ?: synchronized(this) {
+            remoteInstance ?: AtvRemote(context.applicationContext).also { remoteInstance = it }
+        }
+
+    fun mouse(context: Context): HidMouse =
+        mouseInstance ?: synchronized(this) {
+            mouseInstance ?: HidMouse(context.applicationContext).also { mouseInstance = it }
+        }
+
+    fun io(): ScheduledExecutorService =
+        ioInstance?.takeIf { !it.isShutdown } ?: synchronized(this) {
+            ioInstance?.takeIf { !it.isShutdown }
+                ?: Executors.newSingleThreadScheduledExecutor { r ->
+                    Thread(r, "tv-remote-ui-io").apply { isDaemon = true }
+                }.also { ioInstance = it }
+        }
+}
+
 @Composable
 fun TvRemoteButton(modifier: Modifier = Modifier) {
     var open by remember { mutableStateOf(false) }
@@ -67,21 +97,27 @@ fun TvRemoteButton(modifier: Modifier = Modifier) {
 private fun TvRemoteDialog(onDismiss: () -> Unit) {
     val context = LocalContext.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    val remote = remember { AtvRemote(context.applicationContext) }
-    val io: ScheduledExecutorService = remember {
-        Executors.newSingleThreadScheduledExecutor { r ->
-            Thread(r, "tv-remote-ui-io").apply { isDaemon = true }
-        }
-    }
+    val remote = remember { RemoteSessionHolder.remote(context) }
+    val io: ScheduledExecutorService = remember { RemoteSessionHolder.io() }
     val closedByUser = remember { AtomicBoolean(false) }
     val reconnecting = remember { AtomicBoolean(false) }
     val reconnectAttempts = remember { AtomicInteger(0) }
 
-    val devices = remember { mutableStateMapOf<String, String>() } // host -> ad
-    var host by remember { mutableStateOf<String?>(null) }
+    val devices = remember {
+        mutableStateMapOf<String, String>().apply { putAll(RemoteSessionHolder.lastDevices) }
+    } // host -> ad
+    var host by remember { mutableStateOf(RemoteSessionHolder.lastHost) }
     var needsCode by remember { mutableStateOf(false) }
-    var ready by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("TV aranıyor…") }
+    var ready by remember { mutableStateOf(remote.connected) }
+    var status by remember {
+        mutableStateOf(
+            when {
+                remote.connected -> "Bağlı"
+                devices.isNotEmpty() -> "TV'nizi seçin"
+                else -> "TV aranıyor…"
+            }
+        )
+    }
     var input by remember { mutableStateOf("") }
 
     fun ui(block: () -> Unit) {
@@ -188,6 +224,7 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
 
     fun choose(h: String) {
         host = h
+        RemoteSessionHolder.lastHost = h
         needsCode = false
         input = ""
         reconnectAttempts.set(0)
@@ -241,7 +278,8 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
                         val address = info.host?.hostAddress ?: return
                         ui {
                             devices[address] = info.serviceName
-                            if (host == null) status = "TV'nizi seçin"
+                            RemoteSessionHolder.lastDevices[address] = info.serviceName
+                            if (host == null && !remote.connected) status = "TV'nizi seçin"
                         }
                     }
                 })
@@ -251,15 +289,12 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
         onDispose {
             closedByUser.set(true)
             runCatching { nsd.stopServiceDiscovery(listener) }
-            runCatching { io.execute { remote.close() } }
-            io.shutdown()
         }
     }
 
     var typing by remember { mutableStateOf(false) }
     var mouseMode by remember { mutableStateOf(false) }
-    val mouse = remember { HidMouse(context.applicationContext) }
-    DisposableEffect(mouse) { onDispose { mouse.close() } }
+    val mouse = remember { RemoteSessionHolder.mouse(context) }
     var typed by remember { mutableStateOf(TextFieldValue("")) }
     var hint by remember { mutableStateOf("") }
     var closedAt by remember { mutableStateOf(0L) }

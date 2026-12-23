@@ -33,6 +33,15 @@ class HidMouse(context: Context) {
     private var host: BluetoothDevice? = null
 
     @Volatile
+    private var pendingDevice: BluetoothDevice? = null
+
+    @Volatile
+    private var isRegistered = false
+
+    @Volatile
+    private var registering = false
+
+    @Volatile
     private var protocol: Byte = BluetoothHidDevice.PROTOCOL_REPORT_MODE
 
     @Volatile
@@ -44,6 +53,8 @@ class HidMouse(context: Context) {
 
     @Volatile
     private var lastStatus = "Hazırlanıyor…"
+
+    @Volatile
     private var starting = false
 
     private val lock = Any()
@@ -58,6 +69,12 @@ class HidMouse(context: Context) {
     fun devices(): List<BluetoothDevice> =
         runCatching { adapter?.bondedDevices?.sortedBy { it.name.orEmpty() } }.getOrNull().orEmpty()
 
+    /** Mevcut bağlantı durumunu anında UI'a bildirir (kumanda ↔ fare geçişinde). */
+    fun emitCurrentState() {
+        val name = host?.let { runCatching { it.name }.getOrNull() ?: it.address }
+        onState?.invoke(name, if (name != null) "Bağlı" else lastStatus)
+    }
+
     fun start() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
             report("Fare modu Android 9 ve üstünde çalışır")
@@ -68,8 +85,32 @@ class HidMouse(context: Context) {
             report("Bluetooth'u açıp tekrar deneyin")
             return
         }
-        if (hid != null || starting) {
-            report(lastStatus)
+        val existing = hid
+        if (existing != null) {
+            // Zaten bağlıysa bağlantıyı asla kesme, sadece durumu bildir.
+            if (host != null) {
+                emitCurrentState()
+                return
+            }
+            // Eğer başka bir fare uygulaması yüzünden daha önce kayıt düştüyse yeniden dene.
+            if (!isRegistered && !registering) {
+                register(existing)
+                return
+            }
+            // Kayıtlı ama henüz bağlı cihaz yoksa sistemde zaten bağlı olanı devral.
+            val connected = runCatching { existing.connectedDevices.firstOrNull() }.getOrNull()
+            if (connected != null) {
+                host = connected
+                protocol = BluetoothHidDevice.PROTOCOL_REPORT_MODE
+                prefs.edit().putString("last", connected.address).apply()
+                report("Bağlı")
+                return
+            }
+            emitCurrentState()
+            return
+        }
+        if (starting) {
+            emitCurrentState()
             return
         }
         starting = true
@@ -85,6 +126,8 @@ class HidMouse(context: Context) {
             override fun onServiceDisconnected(profile: Int) {
                 hid = null
                 host = null
+                isRegistered = false
+                registering = false
                 report("Bluetooth bağlantısı kesildi")
             }
         }, BluetoothProfile.HID_DEVICE)
@@ -95,6 +138,8 @@ class HidMouse(context: Context) {
     }
 
     private fun register(device: BluetoothHidDevice) {
+        if (registering) return
+        registering = true
         val sdp = BluetoothHidDeviceAppSdpSettings(
             "MuxMaster Mouse",
             "MuxMaster HID Mouse",
@@ -104,9 +149,11 @@ class HidMouse(context: Context) {
         )
         val callback = object : BluetoothHidDevice.Callback() {
             override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
+                registering = false
+                isRegistered = registered
                 if (!registered) {
                     host = null
-                    report("Fare kapandı. Başka fare uygulaması açıksa kapatın")
+                    report("Fare kapandı. Başka fare uygulaması açıksa kapatıp TV'ye tekrar dokunun")
                     return
                 }
                 val alreadyConnected = runCatching { device.connectedDevices.firstOrNull() }.getOrNull()
@@ -114,12 +161,19 @@ class HidMouse(context: Context) {
                     host = alreadyConnected
                     protocol = BluetoothHidDevice.PROTOCOL_REPORT_MODE
                     prefs.edit().putString("last", alreadyConnected.address).apply()
+                    pendingDevice = null
                     report("Bağlı")
                     return
                 }
-                report("TV'nizi seçin")
-                val last = prefs.getString("last", null)
-                (pluggedDevice ?: devices().firstOrNull { it.address == last })?.let { connect(it) }
+                val target = pendingDevice
+                    ?: pluggedDevice
+                    ?: prefs.getString("last", null)?.let { addr -> devices().firstOrNull { it.address == addr } }
+                pendingDevice = null
+                if (target != null) {
+                    connectNow(device, target)
+                } else {
+                    report("TV'nizi seçin")
+                }
             }
 
             override fun onConnectionStateChanged(remote: BluetoothDevice, state: Int) {
@@ -158,23 +212,43 @@ class HidMouse(context: Context) {
         }
         // inQos ve outQos = null: Android TV / Broadcom / MediaTek / Realtek yığınlarıyla
         // en geniş uyumluluğu sağlar (özel outQos bazı TV kutularında raporları düşürür).
-        val registered = runCatching {
+        val ok = runCatching {
             device.registerApp(sdp, null, null, callbackExecutor, callback)
         }.getOrDefault(false)
-        if (!registered) {
-            report("Fare kaydedilemedi. Başka fare uygulamasını kapatın")
+        if (!ok) {
+            registering = false
+            isRegistered = false
+            report("Fare kaydedilemedi. Başka fare uygulamasını kapatıp tekrar deneyin")
+        }
+    }
+
+    private fun connectNow(proxy: BluetoothHidDevice, device: BluetoothDevice) {
+        report("Bağlanıyor…")
+        if (!runCatching { proxy.connect(device) }.getOrDefault(false)) {
+            report("Bağlanılamadı. Başka fare uygulaması açıksa kapatıp tekrar deneyin")
         }
     }
 
     fun connect(device: BluetoothDevice) {
         val proxy = hid
         if (proxy == null) {
-            report("Fare henüz hazır değil, birkaç saniye sonra tekrar deneyin")
+            pendingDevice = device
+            report("Fare hazırlanıyor…")
             start()
             return
         }
-        report("Bağlanıyor…")
-        if (!proxy.connect(device)) report("Bağlanılamadı. TV'de eşleştirmeyi silip yeniden eşleştirin")
+        if (!isRegistered) {
+            // Uygulama henüz HID olarak kaydedilmemişse önce kaydet, onaylanınca otomatik bağlan.
+            pendingDevice = device
+            report("Bağlanıyor…")
+            register(proxy)
+            return
+        }
+        if (host?.address == device.address) {
+            emitCurrentState()
+            return
+        }
+        connectNow(proxy, device)
     }
 
     fun move(dx: Float, dy: Float, wheel: Float = 0f) {
@@ -279,6 +353,9 @@ class HidMouse(context: Context) {
         }
         hid = null
         host = null
+        isRegistered = false
+        registering = false
+        pendingDevice = null
         sendExecutor.shutdownNow()
         callbackExecutor.shutdownNow()
     }

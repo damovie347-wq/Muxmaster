@@ -57,12 +57,23 @@ fun MousePanel(mouse: HidMouse) {
     val discoverable = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {}
 
     LaunchedEffect(Unit) { if (!allowed) ask.launch(permissions) }
-    DisposableEffect(allowed) {
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
+    DisposableEffect(allowed, mouse) {
         mouse.onState = { device, text ->
-            name = device
-            status = text
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                name = device
+                status = text
+            } else {
+                mainHandler.post {
+                    name = device
+                    status = text
+                }
+            }
         }
-        if (allowed) mouse.start()
+        if (allowed) {
+            mouse.start()
+            mouse.emitCurrentState()
+        }
         onDispose { mouse.onState = null }
     }
 

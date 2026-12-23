@@ -5269,6 +5269,10 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
                         configuration.mediaFormat.setInteger("vendor.mtk.pq.enable", 0)
                         configuration.mediaFormat.setInteger("vendor.xiaomi.video.enhance", 0)
                         configuration.mediaFormat.setInteger("vendor.miui.video.pq", 0)
+                        if (!isMultiView) {
+                            // Yüksek hızda (4x/6x/8x) kare atlamasını önlemek için gerçek zamanlı VPU önceliği.
+                            configuration.mediaFormat.setInteger(android.media.MediaFormat.KEY_PRIORITY, 0)
+                        }
                     }
                 }
                 delegate.createAdapter(configuration)
@@ -5279,6 +5283,15 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
         .setMediaCodecSelector(hwFirstSelector)
         // Donanım dekoderi gerçekten çalışmazsa yazılım dekoderine düşmeyi korur.
         .setEnableDecoderFallback(true)
+        .apply {
+            // Tekli oynatıcıda 4x/6x/8x oynatma hızını yazılım Sonic yerine doğrudan donanım
+            // AudioTrack zamanlaması + asenkron MediaCodec kuyruğu ile yumuşak yürüt.
+            // Çoklu görünümde (2–4 video) AudioFlinger/C2 kilitlenmesini önlemek için kapalı kalır.
+            if (!isMultiView) {
+                setEnableAudioTrackPlaybackParams(true)
+                forceEnableMediaCodecAsynchronousQueueing()
+            }
+        }
 
     val extractorsFactory = DefaultExtractorsFactory()
         .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
