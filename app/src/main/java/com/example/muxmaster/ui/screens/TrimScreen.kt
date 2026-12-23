@@ -1,5 +1,6 @@
 package com.example.muxmaster.ui.screens
 
+import com.example.muxmaster.ui.components.PlayerLock
 import com.example.muxmaster.ui.components.TvRemoteButton
 import android.app.Activity
 import android.content.Context
@@ -8050,6 +8051,8 @@ fun StreamPlayerScreen(
                 }
             }
         }
+
+        PlayerLock(buttonVisible = controlsVisible)
     }
 
     if (showAddDialog) {

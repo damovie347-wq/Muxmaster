@@ -1,5 +1,7 @@
 package com.example.muxmaster.ui.components
 
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
@@ -48,7 +50,6 @@ fun MousePanel(mouse: HidMouse) {
     }
     var name by remember { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf("Bluetooth izni gerekli") }
-    var menu by remember { mutableStateOf(false) }
 
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         allowed = result.values.all { it }
@@ -70,33 +71,41 @@ fun MousePanel(mouse: HidMouse) {
         Modifier.fillMaxSize().padding(top = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Row(Modifier.fillMaxWidth(), Arrangement.Center, Alignment.CenterVertically) {
-            Box {
-                TextButton(onClick = { if (allowed) { mouse.start(); menu = true } else ask.launch(permissions) }) {
-                    Icon(Icons.Filled.Bluetooth, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(name ?: status)
-                }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+        val bluetooth = {
+            if (!allowed) ask.launch(permissions) else mouse.start()
+        }
+        Text(name?.let { "Bağlı: $it" } ?: status, Modifier.align(Alignment.CenterHorizontally))
+        if (name == null) {
+            // Bağlı değilken seçenekler gizli menüde değil, doğrudan ekranda
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (allowed) {
                     mouse.devices().forEach { device ->
-                        DropdownMenuItem(
-                            text = { Text(device.name ?: device.address) },
-                            onClick = {
-                                menu = false
-                                mouse.connect(device)
-                            }
-                        )
+                        OutlinedButton(
+                            onClick = { mouse.connect(device) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text(device.name ?: device.address) }
                     }
-                    DropdownMenuItem(
-                        text = { Text("Yeni eşleştirme (görünür ol)") },
-                        onClick = {
-                            menu = false
+                }
+                Button(
+                    onClick = {
+                        bluetooth()
+                        if (allowed) {
                             runCatching {
                                 discoverable.launch(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE))
                             }
                         }
-                    )
-                }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (allowed) "Yeni eşleştirme (görünür ol)" else "Bluetooth izni ver") }
+                Text(
+                    "İlk kurulum: düğmeye basın, TV'de Ayarlar > Uzaktan kumandalar ve aksesuarlar > " +
+                        "Aksesuar ekle bölümünden bu cihazı seçin. Daha önce eşleşmişse önce eşleşmeyi silin.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Faint
+                )
             }
         }
         Row(Modifier.weight(1f).fillMaxWidth(), Arrangement.spacedBy(10.dp)) {

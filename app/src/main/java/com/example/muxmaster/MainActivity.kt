@@ -161,10 +161,26 @@ class MainActivity : AppCompatActivity() {
 
     /** Açılan dosyayı ana ekrandaki "Son Dosyalar" listesine ekler (arka planda, sessizce). */
     private fun rememberRecent(uri: Uri, name: String?) {
-        if (name.isNullOrBlank()) return
+        val web = uri.scheme == "http" || uri.scheme == "https"
+        // Bağlantıdan açılan videoların başlığı yoktur; adresten bir ad üretilir
+        val fallback = if (web) uri.lastPathSegment?.takeIf { it.contains('.') } ?: uri.toString() else null
+        val label = name?.takeIf { it.isNotBlank() } ?: fallback ?: return
         val appContext = applicationContext
         recentExecutor.execute {
-            runCatching { RecentFiles.add(appContext, uri, name) }
+            runCatching { RecentFiles.add(appContext, uri, label) }
+            if (name.isNullOrBlank() && uri.host.orEmpty().contains("youtu")) {
+                // YouTube başlığını öğrenip kaydı güncelle
+                runCatching {
+                    val api = "https://www.youtube.com/oembed?format=json&url=" + Uri.encode(uri.toString())
+                    val connection = java.net.URL(api).openConnection().apply {
+                        connectTimeout = 5000
+                        readTimeout = 5000
+                    }
+                    val body = connection.getInputStream().bufferedReader().use { it.readText() }
+                    val title = org.json.JSONObject(body).optString("title")
+                    if (title.isNotBlank()) RecentFiles.add(appContext, uri, title)
+                }
+            }
         }
     }
 

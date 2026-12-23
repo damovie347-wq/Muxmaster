@@ -29,6 +29,10 @@ class HidMouse(context: Context) {
     @Volatile
     var onState: ((String?, String) -> Unit)? = null
 
+    @Volatile
+    private var lastStatus = "Hazırlanıyor…"
+    private var starting = false
+
     private val lock = Any()
     private var accX = 0f
     private var accY = 0f
@@ -51,12 +55,17 @@ class HidMouse(context: Context) {
             report("Bluetooth'u açıp tekrar deneyin")
             return
         }
-        if (hid != null) return
+        if (hid != null || starting) {
+            report(lastStatus)
+            return
+        }
+        starting = true
         report("Hazırlanıyor…")
         val ok = bt.getProfileProxy(app, object : BluetoothProfile.ServiceListener {
             override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
                 val device = proxy as BluetoothHidDevice
                 hid = device
+                starting = false
                 register(device)
             }
 
@@ -66,6 +75,7 @@ class HidMouse(context: Context) {
                 report("Bluetooth bağlantısı kesildi")
             }
         }, BluetoothProfile.HID_DEVICE)
+        if (!ok) starting = false
         if (!ok) report("Bu cihaz Bluetooth fare modunu desteklemiyor")
     }
 
@@ -112,8 +122,14 @@ class HidMouse(context: Context) {
     }
 
     fun connect(device: BluetoothDevice) {
+        val proxy = hid
+        if (proxy == null) {
+            report("Fare henüz hazır değil, birkaç saniye sonra tekrar deneyin")
+            start()
+            return
+        }
         report("Bağlanıyor…")
-        if (hid?.connect(device) != true) report("Bağlanılamadı")
+        if (!proxy.connect(device)) report("Bağlanılamadı. TV'de eşleştirmeyi silip yeniden eşleştirin")
     }
 
     fun move(dx: Float, dy: Float, wheel: Float = 0f) {
@@ -173,6 +189,8 @@ class HidMouse(context: Context) {
     }
 
     private fun report(status: String) {
+        lastStatus = status
+        CastDiagLogger.log("MOUSE", status)
         val name = host?.let { runCatching { it.name }.getOrNull() ?: it.address }
         onState?.invoke(name, status)
     }

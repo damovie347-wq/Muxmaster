@@ -1,5 +1,11 @@
 package com.example.muxmaster.ui.components
 
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateFloatAsState
 import com.example.muxmaster.cast.HidMouse
 import kotlinx.coroutines.delay
 import androidx.compose.ui.text.input.TextFieldValue
@@ -206,7 +212,8 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
                     Text(
                         devices[host] ?: "TV Kumandası",
                         Modifier.weight(1f).padding(start = 12.dp),
-                        style = MaterialTheme.typography.titleLarge
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2
                     )
                     RoundKey(
                         if (mouseMode) Icons.Filled.Gamepad else Icons.Filled.Mouse,
@@ -294,16 +301,21 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
                                 Keys(panel, minOf(panel / 6, areaH / 5, 80.dp)) { press(it) }
                             }
                         } else {
-                            val pad = minOf(areaW * 0.78f, areaH * 0.52f, 540.dp)
-                            val panel = minOf(areaW * 0.92f, 600.dp)
-                            val key = (areaW * 0.13f).coerceIn(52.dp, 80.dp)
+                            val phone = areaW < 600.dp
+                            val pad = if (phone) {
+                                minOf(areaW * 0.98f, areaH * 0.62f)
+                            } else {
+                                minOf(areaW * 0.78f, areaH * 0.52f, 540.dp)
+                            }
+                            val panel = minOf(areaW * if (phone) 0.98f else 0.92f, 600.dp)
+                            val key = if (phone) areaW * 0.18f else (areaW * 0.13f).coerceIn(52.dp, 80.dp)
                             Column(
                                 Modifier.fillMaxSize(),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.SpaceEvenly
                             ) {
                                 DPad(pad) { press(it) }
-                                Keys(panel, minOf(key, areaH / 10)) { press(it) }
+                                Keys(panel, minOf(key, areaH / 8)) { press(it) }
                             }
                         }
                     }
@@ -313,29 +325,50 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
     }
 }
 
-/** Google Home tarzı büyük yön tekeri: ortası onay, çevresi dört yön. */
+/** Google Home tarzı büyük yön tekeri: basılan dilim parlar, orta düğme içe çöker. */
 @Composable
 private fun DPad(size: Dp, press: (Int) -> Unit) {
     val send by rememberUpdatedState(press)
+    val haptic = LocalHapticFeedback.current
+    var active by remember { mutableIntStateOf(0) }
+    var shown by remember { mutableIntStateOf(0) }
+    val glow by animateFloatAsState(if (active != 0) 1f else 0f, tween(if (active != 0) 60 else 350), label = "glow")
     Box(
         Modifier
             .size(size)
-            .background(Color(0xFF2A2B30), CircleShape)
+            .clip(CircleShape)
+            .background(Color(0xFF2A2B30))
+            .drawBehind {
+                val start = when (shown) {
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> -45f
+                    KeyEvent.KEYCODE_DPAD_DOWN -> 45f
+                    KeyEvent.KEYCODE_DPAD_LEFT -> 135f
+                    KeyEvent.KEYCODE_DPAD_UP -> 225f
+                    else -> return@drawBehind
+                }
+                drawArc(Color.White.copy(alpha = 0.18f * glow), start, 90f, useCenter = true)
+            }
             .pointerInput(Unit) {
-                detectTapGestures { tap ->
-                    val radius = this.size.width / 2f
+                detectTapGestures(onPress = { tap ->
+                    val radius = this@pointerInput.size.width / 2f
                     val x = tap.x - radius
                     val y = tap.y - radius
                     val distance = x * x + y * y
-                    if (distance > radius * radius) return@detectTapGestures
-                    send(
-                        when {
+                    if (distance <= radius * radius) {
+                        val code = when {
                             distance < radius * radius * 0.2f -> KeyEvent.KEYCODE_DPAD_CENTER
                             abs(x) > abs(y) -> if (x > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
                             else -> if (y > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
                         }
-                    )
-                }
+                        active = code
+                        shown = code
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        // Parmak değer değmez gönder: tepki daha hızlı
+                        send(code)
+                        tryAwaitRelease()
+                        active = 0
+                    }
+                })
             }
     ) {
         val arrow = Modifier.size(size * 0.14f)
@@ -343,7 +376,18 @@ private fun DPad(size: Dp, press: (Int) -> Unit) {
         Icon(Icons.Filled.KeyboardArrowDown, "Aşağı", arrow.align(Alignment.BottomCenter))
         Icon(Icons.Filled.KeyboardArrowLeft, "Sol", arrow.align(Alignment.CenterStart))
         Icon(Icons.Filled.KeyboardArrowRight, "Sağ", arrow.align(Alignment.CenterEnd))
-        Box(Modifier.size(size * 0.44f).align(Alignment.Center).background(Color(0xFFE2E3E8), CircleShape))
+        val pressed = active == KeyEvent.KEYCODE_DPAD_CENTER
+        val scale by animateFloatAsState(if (pressed) 0.9f else 1f, tween(90), label = "center")
+        Box(
+            Modifier
+                .size(size * 0.44f)
+                .align(Alignment.Center)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .background(Color(0xFFE2E3E8), CircleShape)
+        )
     }
 }
 
@@ -375,7 +419,10 @@ private fun Keys(width: Dp, key: Dp, press: (Int) -> Unit) {
 
 @Composable
 private fun RoundKey(icon: ImageVector, label: String, size: Dp, onClick: () -> Unit) {
-    IconButton(onClick = onClick, modifier = Modifier.size(size).background(Color(0xFF2A2B30), CircleShape)) {
+    Box(
+        Modifier.size(size).clip(CircleShape).background(Color(0xFF2A2B30)).clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
         Icon(icon, label, Modifier.size(size * 0.42f), tint = Color.White)
     }
 }
