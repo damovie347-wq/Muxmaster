@@ -8502,7 +8502,12 @@ private fun SingleOrFocusedPlayerContent(
                     mode = holder.scaleMode,
                     modifier = Modifier.fillMaxSize().graphicsLayer {
                         rotationZ = previewRotationDeg
-                        renderEffect = buildSharpenRenderEffect(holder.filters.sharpness)
+                        renderEffect = buildSharpenRenderEffect(
+                            sharpness = holder.filters.sharpness,
+                            viewWidth = size.width,
+                            videoWidth = holder.videoWpx.toFloat(),
+                            density = density
+                        )
                     },
                     zoomProvider = { holder.zoom },
                     panXProvider = { holder.panX },

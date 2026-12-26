@@ -161,9 +161,11 @@ private val fallbackHueArray = FloatArray(20)
 private val fallbackBcArray = FloatArray(20)
 private const val AGSL_SHARPEN_SHADER = """
     uniform shader content;
-    uniform float uStrength;
+    uniform float uStrength; // sliderValue / 100.0 (0.0 .. 1.0)
+    uniform float uStep;     // clamp(viewWidth / videoWidth, 1.0, 2.5)
 
     const float3 LUMA_W = float3(0.2126, 0.7152, 0.0722);
+    const float RCAS_LIMIT = 0.1875;
 
     half4 main(float2 coord) {
         half4 eColor = content.eval(coord);
@@ -171,41 +173,75 @@ private const val AGSL_SHARPEN_SHADER = """
             return eColor;
         }
 
+        float s1 = max(uStep, 1.0);
+        float s2 = s1 * 1.414; // çapraz mikro-kontrast yarıçapı
+
+        // Artı (+) komşular: gerçek video piksel adımı
+        float3 b = float3(content.eval(coord + float2( 0.0, -s1)).rgb);
+        float3 d = float3(content.eval(coord + float2(-s1,  0.0)).rgb);
         float3 e = float3(eColor.rgb);
+        float3 f = float3(content.eval(coord + float2( s1,  0.0)).rgb);
+        float3 h = float3(content.eval(coord + float2( 0.0,  s1)).rgb);
+
+        // Çapraz komşular: yerel min/max kilidi ve yumuşak clarity için
+        float3 a = float3(content.eval(coord + float2(-s2, -s2)).rgb);
+        float3 c = float3(content.eval(coord + float2( s2, -s2)).rgb);
+        float3 g = float3(content.eval(coord + float2(-s2,  s2)).rgb);
+        float3 i = float3(content.eval(coord + float2( s2,  s2)).rgb);
+
+        float bL = dot(b, LUMA_W);
+        float dL = dot(d, LUMA_W);
         float eL = dot(e, LUMA_W);
+        float fL = dot(f, LUMA_W);
+        float hL = dot(h, LUMA_W);
 
-        // Ölçek 1: ince detay (1.0 px artı komşuluk)
-        float bL = dot(float3(content.eval(coord + float2( 0.0, -1.0)).rgb), LUMA_W);
-        float dL = dot(float3(content.eval(coord + float2(-1.0,  0.0)).rgb), LUMA_W);
-        float fL = dot(float3(content.eval(coord + float2( 1.0,  0.0)).rgb), LUMA_W);
-        float hL = dot(float3(content.eval(coord + float2( 0.0,  1.0)).rgb), LUMA_W);
+        float aL = dot(a, LUMA_W);
+        float cL = dot(c, LUMA_W);
+        float gL = dot(g, LUMA_W);
+        float iL = dot(i, LUMA_W);
 
-        // Ölçek 2: orta detay (2.5 px çapraz komşuluk - yüksek DPI tablet ekranlarında belirginlik için)
-        float ulL = dot(float3(content.eval(coord + float2(-2.5, -2.5)).rgb), LUMA_W);
-        float urL = dot(float3(content.eval(coord + float2( 2.5, -2.5)).rgb), LUMA_W);
-        float dlL = dot(float3(content.eval(coord + float2(-2.5,  2.5)).rgb), LUMA_W);
-        float drL = dot(float3(content.eval(coord + float2( 2.5,  2.5)).rgb), LUMA_W);
+        // Gerçek 4-komşu ve 9-piksel min/max sınırları
+        float mn4 = min(min(bL, dL), min(fL, hL));
+        float mx4 = max(max(bL, dL), max(fL, hL));
+        float mn5 = min(mn4, eL);
+        float mx5 = max(mx4, eL);
+        float mn9 = min(mn5, min(min(aL, cL), min(gL, iL)));
+        float mx9 = max(mx5, max(max(aL, cL), max(gL, iL)));
 
-        float avgFine = 0.25 * (bL + dL + fL + hL);
-        float avgMed = 0.25 * (ulL + urL + dlL + drL);
+        float range = mx5 - mn5;
+        if (range < 0.012) {
+            return eColor;
+        }
 
-        float highFine = eL - avgFine;
-        float highMed = eL - avgMed;
+        // Yumuşak kullanıcı eğrisi (10/100 doğal, 100/100 güçlü)
+        float strength = pow(clamp(uStrength, 0.0, 1.0), 1.15);
 
-        float mn = min(min(min(bL, dL), min(fL, hL)), min(min(ulL, urL), min(dlL, drL)));
-        float mx = max(max(max(bL, dL), max(fL, hL)), max(max(ulL, urL), max(dlL, drL)));
-        float range = max(mx, eL) - min(mn, eL);
+        // Kumlanma ve düşük kontrast blok koruması
+        float coring = smoothstep(0.012, 0.055, range);
+        float avg4 = 0.25 * (bL + dL + fL + hL);
+        float nz = avg4 - eL;
+        float noiseWeight = 1.0 - 0.5 * clamp(abs(nz) / max(range, 1e-4), 0.0, 1.0);
 
-        // Düz siyah/tek renkli alanlarda aşırı kumlanmayı yumuşakça dizginle
-        float coring = smoothstep(0.004, 0.025, range);
+        // 1) Gerçek AMD FSR 1.0 RCAS mikro-detay
+        float hitMin = mn5 / max(4.0 * mx4, 1e-5);
+        float hitMax = (1.0 - mx5) / min(4.0 * mn4 - 4.0, -1e-5);
+        float lobe = max(-hitMin, hitMax);
+        lobe = max(-RCAS_LIMIT, min(lobe, 0.0)) * strength * noiseWeight * coring;
 
-        // Güçlü çok ölçekli parlaklık keskinleştirme (0..100 -> 0.0 .. 3.8x etki)
-        float gain = uStrength * 3.8;
-        float rawDelta = (0.62 * highFine + 0.58 * highMed) * gain * coring;
-        float delta = clamp(rawDelta, -0.48, 0.48);
+        float rcpL = 1.0 / (4.0 * lobe + 1.0);
+        float rcasL = (lobe * (bL + dL + fL + hL) + eL) * rcpL;
 
-        float a = float(eColor.a);
-        float3 result = clamp(e + float3(delta), 0.0, a);
+        // 2) Tablet/yüksek DPI için yumuşak yerel kontrast (clarity) desteği
+        float avgDiag = 0.25 * (aL + cL + gL + iL);
+        float clarityDelta = (eL - avgDiag) * (strength * 0.55 * coring * noiseWeight);
+
+        // 3) KESİN HALENİN ÖNLENMESİ (Hard Anti-Ringing Clamp)
+        // Çıktı parlaklığı komşu piksellerin gerçek min/max aralığını ASLA aşamaz
+        float targetL = clamp(rcasL + clarityDelta, mn9, mx9);
+        float delta = targetL - eL;
+
+        float alpha = float(eColor.a);
+        float3 result = clamp(e + float3(delta), 0.0, alpha);
         return half4(half3(result), eColor.a);
     }
 """
@@ -214,23 +250,38 @@ private val fallbackPaintA = Paint()
 private val fallbackPaintB = Paint()
 private var usePaintA = true
 private var cachedSharpenLevel: Int = -1
+private var cachedSharpenStepBucket: Int = -1
 private var cachedSharpenEffect: androidx.compose.ui.graphics.RenderEffect? = null
 
 /**
- * Keskinlik (0..100) değerine göre GPU RenderEffect üretir.
+ * Keskinlik (0..100) değerine ve gerçek video/görünüm piksel oranına göre
+ * AMD FSR 1.0 RCAS + 9-komşu sert anti-ringing clamp GPU RenderEffect üretir.
  * Not: TextureView üzerine doğrudan setRenderEffect() bazı Samsung/Adreno sürücülerinde
  * atlandığı için bu efekt Compose graphicsLayer { renderEffect = ... } katmanına uygulanır.
  */
-internal fun buildSharpenRenderEffect(sharpness: Int): androidx.compose.ui.graphics.RenderEffect? {
+internal fun buildSharpenRenderEffect(
+    sharpness: Int,
+    viewWidth: Float = 0f,
+    videoWidth: Float = 0f,
+    density: Float = 1f
+): androidx.compose.ui.graphics.RenderEffect? {
     val level = sharpness.coerceIn(0, 100)
     if (level <= 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
-    if (level == cachedSharpenLevel) return cachedSharpenEffect
+    val step = if (videoWidth > 1f && viewWidth > 1f) {
+        (viewWidth / videoWidth.coerceAtLeast(1f)).coerceIn(1.0f, 2.5f)
+    } else {
+        (density * 0.65f).coerceIn(1.0f, 2.0f)
+    }
+    val stepBucket = (step * 100f).roundToInt()
+    if (level == cachedSharpenLevel && stepBucket == cachedSharpenStepBucket) return cachedSharpenEffect
     val effect = runCatching {
         val shader = RuntimeShader(AGSL_SHARPEN_SHADER)
         shader.setFloatUniform("uStrength", level / 100f)
+        shader.setFloatUniform("uStep", step)
         RenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
     }.getOrNull()
     cachedSharpenLevel = level
+    cachedSharpenStepBucket = stepBucket
     cachedSharpenEffect = effect
     return effect
 }
