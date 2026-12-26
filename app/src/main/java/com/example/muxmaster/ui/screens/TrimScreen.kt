@@ -6733,9 +6733,10 @@ internal class SlotPlayerHolder(
             return
         }
         val baseUrl = youtubeTranslationBaseUrl ?: return
+        val scopeNow = retryScope ?: return
         selectedAutoTranslateLang = lang.code
         autoTranslateLoading = true
-        autoTranslateJob = scope.launch {
+        autoTranslateJob = scopeNow.launch {
             val vtt = withContext(Dispatchers.IO) {
                 YouTubeResolver.fetchAutoTranslatedVtt(baseUrl, lang.code)
             }
@@ -9039,7 +9040,8 @@ private fun SingleOrFocusedPlayerContent(
 
         if (!isCastingActive) {
             val activeSubText = if (holder.autoTranslateCues.isNotEmpty()) {
-                lookupAutoTranslateCue(holder.autoTranslateCues, holder.positionMs + holder.syncState.subtitleDelayMs)
+                val subDelayMs = PlayerSyncRegistry.get(holder.player, context).subtitleDelayMs
+                lookupAutoTranslateCue(holder.autoTranslateCues, holder.positionMs + subDelayMs)
             } else {
                 holder.cueText
             }
