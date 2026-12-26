@@ -275,12 +275,19 @@ data class YouTubeSubtitleTrack(
     val mimeType: String = MimeTypes.TEXT_VTT
 )
 
+data class YouTubeTranslationLang(
+    val code: String,
+    val name: String
+)
+
 data class YouTubeStreamResult(
     val title: String,
     val qualities: List<YouTubeQuality>,
     val hlsUrl: String?,
     val audioTracks: List<YouTubeAudioTrack> = emptyList(),
-    val subtitles: List<YouTubeSubtitleTrack> = emptyList()
+    val subtitles: List<YouTubeSubtitleTrack> = emptyList(),
+    val translationBaseUrl: String? = null,
+    val translationLanguages: List<YouTubeTranslationLang> = emptyList()
 )
 
 object YouTubeResolver {
@@ -438,11 +445,19 @@ object YouTubeResolver {
         val audioIsDefault: Boolean = false
     )
 
+    private data class ParsedCaptions(
+        val tracks: List<YouTubeSubtitleTrack>,
+        val translationBaseUrl: String? = null,
+        val translationLanguages: List<YouTubeTranslationLang> = emptyList()
+    )
+
     private data class VrResult(
         val title: String?,
         val formats: List<VrRawFormat>,
         val hlsUrl: String? = null,
-        val subtitles: List<YouTubeSubtitleTrack> = emptyList()
+        val subtitles: List<YouTubeSubtitleTrack> = emptyList(),
+        val translationBaseUrl: String? = null,
+        val translationLanguages: List<YouTubeTranslationLang> = emptyList()
     )
 
     fun resolve(rawUrl: String, forceRefreshVisitor: Boolean = false): YouTubeStreamResult {
@@ -864,9 +879,17 @@ object YouTubeResolver {
         )
 
         val subtitleMap = LinkedHashMap<String, YouTubeSubtitleTrack>()
+        var resolvedTranslationBaseUrl: String? = null
+        val translationLangMap = LinkedHashMap<String, YouTubeTranslationLang>()
         for (res in listOf(vr, ios, androidFallback)) {
             for (sub in res?.subtitles.orEmpty()) {
                 subtitleMap.putIfAbsent(sub.id, sub)
+            }
+            if (resolvedTranslationBaseUrl.isNullOrBlank() && !res?.translationBaseUrl.isNullOrBlank()) {
+                resolvedTranslationBaseUrl = res?.translationBaseUrl
+            }
+            for (lang in res?.translationLanguages.orEmpty()) {
+                translationLangMap.putIfAbsent(lang.code.lowercase(Locale.US), lang)
             }
         }
         val resolvedSubtitles = subtitleMap.values.sortedWith(
@@ -880,13 +903,24 @@ object YouTubeResolver {
                 }
             }.thenBy { it.displayName.lowercase(Locale("tr")) }
         )
+        val resolvedTranslationLanguages = translationLangMap.values.sortedWith(
+            compareBy<YouTubeTranslationLang> {
+                when {
+                    it.code.equals("tr", ignoreCase = true) -> 0
+                    it.code.equals("en", ignoreCase = true) -> 1
+                    else -> 2
+                }
+            }.thenBy { it.name.lowercase(Locale("tr")) }
+        )
 
         return YouTubeStreamResult(
             title = title,
             qualities = list,
             hlsUrl = hls,
             audioTracks = resolvedAudioTracks,
-            subtitles = resolvedSubtitles
+            subtitles = resolvedSubtitles,
+            translationBaseUrl = resolvedTranslationBaseUrl,
+            translationLanguages = resolvedTranslationLanguages
         )
     }
 
@@ -1056,8 +1090,15 @@ object YouTubeResolver {
             }
             parseArr(streamingData.optJSONArray("adaptiveFormats"), isMuxed = false)
             parseArr(streamingData.optJSONArray("formats"), isMuxed = true)
-            val parsedSubs = parseInnertubeSubtitles(json)
-            VrResult(title = title, formats = list, hlsUrl = hlsUrl, subtitles = parsedSubs)
+            val parsedCaps = parseInnertubeSubtitles(json)
+            VrResult(
+                title = title,
+                formats = list,
+                hlsUrl = hlsUrl,
+                subtitles = parsedCaps.tracks,
+                translationBaseUrl = parsedCaps.translationBaseUrl,
+                translationLanguages = parsedCaps.translationLanguages
+            )
         } finally {
             conn.disconnect()
         }
@@ -1080,11 +1121,79 @@ object YouTubeResolver {
         return base ?: rawUrl
     }
 
-    private fun parseInnertubeSubtitles(json: JSONObject): List<YouTubeSubtitleTrack> {
-        val tracksArr = json.optJSONObject("captions")
+    private fun buildTimedTextUrl(rawUrl: String, fmt: String?, tlang: String? = null): String {
+        val base = runCatching {
+            val u = Uri.parse(rawUrl)
+            val b = u.buildUpon().clearQuery()
+            for (name in u.queryParameterNames) {
+                if (name.equals("fmt", ignoreCase = true)) continue
+                if (tlang != null && name.equals("tlang", ignoreCase = true)) continue
+                val value = u.getQueryParameter(name)
+                if (value != null) b.appendQueryParameter(name, value)
+            }
+            if (!fmt.isNullOrBlank()) b.appendQueryParameter("fmt", fmt)
+            if (!tlang.isNullOrBlank()) b.appendQueryParameter("tlang", tlang)
+            b.build().toString()
+        }.getOrNull()
+        return base ?: rawUrl
+    }
+
+    private val defaultTranslationLanguages: List<YouTubeTranslationLang> by lazy {
+        val codes = listOf(
+            "tr", "en", "de", "fr", "es", "it", "ru", "ar", "az", "pt", "nl", "pl",
+            "uk", "ja", "ko", "zh-Hans", "zh-Hant", "hi", "fa", "he", "id", "vi",
+            "th", "sv", "no", "da", "fi", "el", "cs", "ro", "hu", "bg", "hr", "sk",
+            "sr", "kk", "uz", "ku", "ka", "ur", "bn", "ms", "fil", "ca"
+        )
+        val trLocale = Locale("tr")
+        codes.map { code ->
+            val display = Locale.forLanguageTag(code).getDisplayName(trLocale)
+                .takeIf { it.isNotBlank() && !it.equals(code, ignoreCase = true) }
+                ?: code.uppercase(Locale.US)
+            YouTubeTranslationLang(code = code, name = display)
+        }
+    }
+
+    fun fetchAutoTranslatedVtt(baseUrl: String, targetLang: String): String? {
+        val candidates = listOf(
+            buildTimedTextUrl(baseUrl, fmt = "srv3", tlang = targetLang),
+            buildTimedTextUrl(baseUrl, fmt = "vtt", tlang = targetLang),
+            buildTimedTextUrl(baseUrl, fmt = null, tlang = targetLang)
+        ).distinct()
+        for (url in candidates) {
+            val vtt = runCatching {
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    connectTimeout = 4_000
+                    readTimeout = 8_000
+                    useCaches = false
+                    for ((k, v) in buildStreamHeaders(url)) {
+                        setRequestProperty(k, v)
+                    }
+                    setRequestProperty("Accept-Encoding", "identity")
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code !in 200..299) return@runCatching null
+                    val raw = conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+                    if (raw.isBlank()) return@runCatching null
+                    YouTubeSubtitleConverter.toVtt(raw, trimOverlap = true)
+                } finally {
+                    runCatching { conn.disconnect() }
+                }
+            }.getOrNull()
+            if (!vtt.isNullOrBlank()) return vtt
+        }
+        return null
+    }
+
+    private fun parseInnertubeSubtitles(json: JSONObject): ParsedCaptions {
+        val renderer = json.optJSONObject("captions")
             ?.optJSONObject("playerCaptionsTracklistRenderer")
-            ?.optJSONArray("captionTracks")
-            ?: return emptyList()
+            ?: return ParsedCaptions(emptyList())
+        val tracksArr = renderer.optJSONArray("captionTracks")
+            ?: return ParsedCaptions(emptyList())
 
         val result = ArrayList<YouTubeSubtitleTrack>()
         var hasNativeTurkish = false
@@ -1137,6 +1246,28 @@ object YouTubeResolver {
             }
         }
 
+        val parsedLangs = ArrayList<YouTubeTranslationLang>()
+        val trLocale = Locale("tr")
+        val tArr = renderer.optJSONArray("translationLanguages")
+        if (tArr != null) {
+            for (i in 0 until tArr.length()) {
+                val o = tArr.optJSONObject(i) ?: continue
+                val code = o.optString("languageCode").trim()
+                if (code.isBlank()) continue
+                val nameObj = o.optJSONObject("languageName")
+                val localized = Locale.forLanguageTag(code).getDisplayName(trLocale)
+                    .takeIf { it.isNotBlank() && !it.equals(code, ignoreCase = true) }
+                val rawName = localized
+                    ?: nameObj?.optString("simpleText")?.takeIf { it.isNotBlank() }
+                    ?: nameObj?.optJSONArray("runs")?.optJSONObject(0)?.optString("text")?.takeIf { it.isNotBlank() }
+                    ?: code.uppercase(Locale.US)
+                parsedLangs.add(YouTubeTranslationLang(code = code, name = rawName))
+            }
+        }
+        val finalLangs = if (parsedLangs.isNotEmpty()) parsedLangs else {
+            if (!bestTranslatableUrl.isNullOrBlank()) defaultTranslationLanguages else emptyList()
+        }
+
         if (!hasNativeTurkish && !bestTranslatableUrl.isNullOrBlank()) {
             result.add(
                 YouTubeSubtitleTrack(
@@ -1149,7 +1280,11 @@ object YouTubeResolver {
                 )
             )
         }
-        return result
+        return ParsedCaptions(
+            tracks = result,
+            translationBaseUrl = bestTranslatableUrl,
+            translationLanguages = finalLangs
+        )
     }
 
     fun pickDefaultQuality(

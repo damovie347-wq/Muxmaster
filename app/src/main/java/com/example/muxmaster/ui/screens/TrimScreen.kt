@@ -195,6 +195,7 @@ import com.example.muxmaster.data.YouTubeAudioPreference
 import com.example.muxmaster.data.YouTubeHdrPreference
 import com.example.muxmaster.data.YouTubeAudioTrack
 import com.example.muxmaster.data.YouTubeSubtitleTrack
+import com.example.muxmaster.data.YouTubeTranslationLang
 import com.example.muxmaster.data.YouTubeQuality
 import com.example.muxmaster.data.YouTubeChunkedDataSource
 import androidx.compose.material.icons.filled.Cast
@@ -2832,6 +2833,53 @@ internal fun TrackDownloadBanner(modifier: Modifier = Modifier) {
     }
 }
 
+private val VTT_CUE_TIME_RE = Regex("(\\d+:)?(\\d+):(\\d+)[.,](\\d+)\\s*-->\\s*(\\d+:)?(\\d+):(\\d+)[.,](\\d+)")
+
+private fun parseVttTimeMs(h: String, m: String, s: String, ms: String): Long {
+    val hv = h.trimEnd(':').toLongOrNull() ?: 0L
+    val mv = m.toLongOrNull() ?: 0L
+    val sv = s.toLongOrNull() ?: 0L
+    val msv = ms.take(3).padEnd(3, '0').toLongOrNull() ?: 0L
+    return ((hv * 60L + mv) * 60L + sv) * 1000L + msv
+}
+
+private fun parseAutoTranslateVtt(vtt: String): List<Triple<Long, Long, String>> {
+    val out = ArrayList<Triple<Long, Long, String>>()
+    val blocks = vtt.replace("\r\n", "\n").replace('\r', '\n').split(Regex("\n{2,}"))
+    for (block in blocks) {
+        val lines = block.split('\n')
+        val idx = lines.indexOfFirst { it.contains("-->") }
+        if (idx < 0) continue
+        val m = VTT_CUE_TIME_RE.find(lines[idx]) ?: continue
+        val start = parseVttTimeMs(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
+        val end = parseVttTimeMs(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8])
+        val body = lines.drop(idx + 1)
+            .joinToString("\n")
+            .replace(Regex("<[^>]*>"), "")
+            .trim()
+        if (body.isNotEmpty() && end > start) {
+            out.add(Triple(start, end, body))
+        }
+    }
+    return out
+}
+
+private fun lookupAutoTranslateCue(cues: List<Triple<Long, Long, String>>, posMs: Long): String {
+    if (cues.isEmpty()) return ""
+    var lo = 0
+    var hi = cues.lastIndex
+    while (lo <= hi) {
+        val mid = (lo + hi) ushr 1
+        val c = cues[mid]
+        when {
+            posMs < c.first -> hi = mid - 1
+            posMs > c.second -> lo = mid + 1
+            else -> return c.third
+        }
+    }
+    return ""
+}
+
 @Composable
 internal fun TrackMenuButtons(
     player: ExoPlayer,
@@ -2845,6 +2893,10 @@ internal fun TrackMenuButtons(
     youtubeAudioTracks: List<YouTubeAudioTrack> = emptyList(),
     selectedYoutubeAudioTrackId: String? = null,
     onSelectYoutubeAudioTrack: ((YouTubeAudioTrack) -> Unit)? = null,
+    youtubeTranslationLanguages: List<YouTubeTranslationLang> = emptyList(),
+    selectedAutoTranslateLang: String? = null,
+    autoTranslateLoading: Boolean = false,
+    onSelectAutoTranslate: ((YouTubeTranslationLang?) -> Unit)? = null,
     onMenuState: (Boolean) -> Unit = {}
 ) {
     val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
@@ -2852,6 +2904,7 @@ internal fun TrackMenuButtons(
     var audioMenu by remember { mutableStateOf(false) }
     var textMenu by remember { mutableStateOf(false) }
     var sizePanel by remember { mutableStateOf(false) }
+    var autoTranslateDialog by remember { mutableStateOf(false) }
     var audioDelayPanel by remember { mutableStateOf(false) }
     var subtitleDelayPanel by remember { mutableStateOf(false) }
     var audioClosedAt by remember { mutableLongStateOf(0L) }
@@ -2926,6 +2979,7 @@ internal fun TrackMenuButtons(
     val textAuto = !textOff && params.overrides.values.none { it.type == C.TRACK_TYPE_TEXT }
 
     val select: (Tracks.Group, Int) -> Unit = { group, idx ->
+        if (group.type == C.TRACK_TYPE_TEXT) onSelectAutoTranslate?.invoke(null)
         val b = player.trackSelectionParameters.buildUpon()
         if (group.type == C.TRACK_TYPE_TEXT) b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
         if (group.type == C.TRACK_TYPE_AUDIO) b.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
@@ -2933,6 +2987,7 @@ internal fun TrackMenuButtons(
         player.trackSelectionParameters = b.build()
     }
     val auto: (Int) -> Unit = { type ->
+        if (type == C.TRACK_TYPE_TEXT) onSelectAutoTranslate?.invoke(null)
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(type).setTrackTypeDisabled(type, false).build()
     }
@@ -3237,7 +3292,7 @@ internal fun TrackMenuButtons(
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                if (textOff) Icons.Filled.SubtitlesOff else Icons.Filled.Subtitles,
+                if (textOff && selectedAutoTranslateLang == null) Icons.Filled.SubtitlesOff else Icons.Filled.Subtitles,
                 "Altyazı (basılı tut: boyut)", tint = tint, modifier = Modifier.size(20.dp)
             )
         }
@@ -3286,6 +3341,103 @@ internal fun TrackMenuButtons(
                 onDismiss = { subtitleDelayPanel = false }
             )
         }
+        if (autoTranslateDialog && onSelectAutoTranslate != null) {
+            var langQuery by remember { mutableStateOf("") }
+            val filteredLangs = remember(youtubeTranslationLanguages, langQuery) {
+                val q = langQuery.trim().lowercase(Locale("tr"))
+                if (q.isEmpty()) youtubeTranslationLanguages
+                else youtubeTranslationLanguages.filter {
+                    it.name.lowercase(Locale("tr")).contains(q) || it.code.lowercase(Locale.US).contains(q)
+                }
+            }
+            Dialog(onDismissRequest = { autoTranslateDialog = false }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 460.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF14161D))
+                        .padding(14.dp)
+                ) {
+                    Text(
+                        "Otomatik Çeviri",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = langQuery,
+                        onValueChange = { langQuery = it },
+                        placeholder = { Text("Dil ara (ör. Türkçe, İngilizce, Arapça)", fontSize = 13.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Column(
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        if (selectedAutoTranslateLang != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onSelectAutoTranslate(null)
+                                        autoTranslateDialog = false
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 10.dp)
+                            ) {
+                                Icon(Icons.Filled.Close, null, tint = Color(0xFFFF7B7B), modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Text("Otomatik çeviriyi kapat", color = Color(0xFFFF9E9E), fontSize = 14.sp)
+                            }
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                        }
+                        filteredLangs.forEach { lang ->
+                            val isSel = lang.code == selectedAutoTranslateLang
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onSelectAutoTranslate(lang)
+                                        autoTranslateDialog = false
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 10.dp)
+                            ) {
+                                if (isSel) {
+                                    Icon(Icons.Filled.Check, null, tint = PlayerTurquoise, modifier = Modifier.size(18.dp))
+                                } else {
+                                    Spacer(Modifier.size(18.dp))
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    lang.name,
+                                    color = if (isSel) PlayerTurquoise else Color.White,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    lang.code,
+                                    color = Color.White.copy(alpha = 0.45f),
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    TextButton(
+                        onClick = { autoTranslateDialog = false },
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text("Kapat", color = PlayerTurquoise)
+                    }
+                }
+            }
+        }
         DropdownMenu(expanded = textMenu, onDismissRequest = { textMenu = false; textClosedAt = System.currentTimeMillis() }, properties = NonFocusPopup) {
             DropdownMenuItem(
                 text = { Text("Harici altyazı ekle") },
@@ -3307,10 +3459,31 @@ internal fun TrackMenuButtons(
                 }
             )
             HorizontalDivider()
+            if (youtubeTranslationLanguages.isNotEmpty() && onSelectAutoTranslate != null) {
+                val activeName = youtubeTranslationLanguages.firstOrNull { it.code == selectedAutoTranslateLang }?.name
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            when {
+                                autoTranslateLoading -> "Otomatik çeviri yükleniyor…"
+                                activeName != null -> "Otomatik Çeviri: $activeName"
+                                else -> "Otomatik Çeviri (${youtubeTranslationLanguages.size} dil)"
+                            },
+                            color = if (activeName != null) PlayerTurquoise else Color.Unspecified
+                        )
+                    },
+                    leadingIcon = { TickIcon(activeName != null) },
+                    onClick = {
+                        textMenu = false
+                        autoTranslateDialog = true
+                    }
+                )
+            }
             DropdownMenuItem(
                 text = { Text("Kapalı") },
-                leadingIcon = { TickIcon(textOff) },
+                leadingIcon = { TickIcon(textOff && selectedAutoTranslateLang == null) },
                 onClick = {
+                    onSelectAutoTranslate?.invoke(null)
                     player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
                     textMenu = false
@@ -6544,6 +6717,48 @@ internal class SlotPlayerHolder(
     var youtubeQualities: List<YouTubeQuality> by mutableStateOf(emptyList())
     var youtubeAudioTracks: List<YouTubeAudioTrack> by mutableStateOf(emptyList())
     var youtubeSubtitles: List<YouTubeSubtitleTrack> by mutableStateOf(emptyList())
+    var youtubeTranslationBaseUrl: String? by mutableStateOf(null)
+    var youtubeTranslationLanguages: List<YouTubeTranslationLang> by mutableStateOf(emptyList())
+    var selectedAutoTranslateLang: String? by mutableStateOf(null)
+    var autoTranslateCues: List<Triple<Long, Long, String>> by mutableStateOf(emptyList())
+    var autoTranslateLoading: Boolean by mutableStateOf(false)
+    private var autoTranslateJob: Job? = null
+
+    fun selectYouTubeAutoTranslate(lang: YouTubeTranslationLang?) {
+        autoTranslateJob?.cancel()
+        if (lang == null) {
+            selectedAutoTranslateLang = null
+            autoTranslateCues = emptyList()
+            autoTranslateLoading = false
+            return
+        }
+        val baseUrl = youtubeTranslationBaseUrl ?: return
+        selectedAutoTranslateLang = lang.code
+        autoTranslateLoading = true
+        autoTranslateJob = scope.launch {
+            val vtt = withContext(Dispatchers.IO) {
+                YouTubeResolver.fetchAutoTranslatedVtt(baseUrl, lang.code)
+            }
+            if (released || selectedAutoTranslateLang != lang.code) return@launch
+            autoTranslateLoading = false
+            if (!vtt.isNullOrBlank()) {
+                val parsed = parseAutoTranslateVtt(vtt)
+                autoTranslateCues = parsed
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+                Toast.makeText(
+                    appContext,
+                    if (parsed.isNotEmpty()) "${lang.name} otomatik çeviri açıldı" else "Bu dilde çeviri alınamadı",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                selectedAutoTranslateLang = null
+                autoTranslateCues = emptyList()
+                Toast.makeText(appContext, "${lang.name} otomatik çeviri alınamadı", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
     var selectedYoutubeAudioTrackId: String? by mutableStateOf(null)
     var selectedQualityLabel: String? by mutableStateOf(null)
     var selectedQualityShort: String? by mutableStateOf(null)
@@ -7059,6 +7274,12 @@ internal class SlotPlayerHolder(
         youtubeQualities = emptyList()
         youtubeAudioTracks = emptyList()
         youtubeSubtitles = emptyList()
+        autoTranslateJob?.cancel()
+        youtubeTranslationBaseUrl = null
+        youtubeTranslationLanguages = emptyList()
+        selectedAutoTranslateLang = null
+        autoTranslateCues = emptyList()
+        autoTranslateLoading = false
         selectedYoutubeAudioTrackId = null
         selectedQualityLabel = null
         selectedQualityShort = null
@@ -7093,6 +7314,8 @@ internal class SlotPlayerHolder(
                 youtubeQualities = resolved.qualities
                 youtubeAudioTracks = resolved.audioTracks
                 youtubeSubtitles = resolved.subtitles
+                youtubeTranslationBaseUrl = resolved.translationBaseUrl
+                youtubeTranslationLanguages = resolved.translationLanguages
                 selectedYoutubeAudioTrackId = resolved.audioTracks.firstOrNull { it.isOriginal }?.id
                     ?: resolved.audioTracks.firstOrNull()?.id
                 val initial = YouTubeResolver.pickDefaultQuality(resolved.qualities, youtubeHdrPrefState.value)
@@ -8791,7 +9014,7 @@ private fun SingleOrFocusedPlayerContent(
                     }
                 }
             }
-            if (activeZone != 0 && holder.durationMs > 0L) {
+            if (!controlsVisible && activeZone != 0 && holder.durationMs > 0L) {
                 // Alt kenarda pürüzsüz kayan ince beyaz ilerleme çubuğu (YouTube tarzı)
                 Box(
                     modifier = Modifier
@@ -8815,8 +9038,13 @@ private fun SingleOrFocusedPlayerContent(
         }
 
         if (!isCastingActive) {
+            val activeSubText = if (holder.autoTranslateCues.isNotEmpty()) {
+                lookupAutoTranslateCue(holder.autoTranslateCues, holder.positionMs + holder.syncState.subtitleDelayMs)
+            } else {
+                holder.cueText
+            }
             SubtitleOverlay(
-                text = holder.cueText,
+                text = activeSubText,
                 draggable = true,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -9178,7 +9406,11 @@ private fun SingleOrFocusedPlayerContent(
                             youtubeM4aUrl = ytM4a,
                             youtubeAudioTracks = if (holder.isYouTube) holder.youtubeAudioTracks else emptyList(),
                             selectedYoutubeAudioTrackId = holder.selectedYoutubeAudioTrackId,
-                            onSelectYoutubeAudioTrack = { track -> holder.selectYouTubeAudioTrack(track) }
+                            onSelectYoutubeAudioTrack = { track -> holder.selectYouTubeAudioTrack(track) },
+                            youtubeTranslationLanguages = if (holder.isYouTube) holder.youtubeTranslationLanguages else emptyList(),
+                            selectedAutoTranslateLang = holder.selectedAutoTranslateLang,
+                            autoTranslateLoading = holder.autoTranslateLoading,
+                            onSelectAutoTranslate = { lang -> holder.selectYouTubeAutoTranslate(lang) }
                         ) { onMenuOpen(it) }
                         IconButton(
                             onClick = {
@@ -9250,7 +9482,11 @@ private fun SingleOrFocusedPlayerContent(
                     ) {
                         PlayerControls(
                         isPlaying = holder.isPlaying,
-                        positionMs = holder.positionMs,
+                        positionMs = if (activeZone != null && activeZone != 0 && holder.durationMs > 0L) {
+                            (smoothSeekFrac * holder.durationMs).toLong().coerceIn(0L, holder.durationMs)
+                        } else {
+                            holder.positionMs
+                        },
                         startMs = 0L,
                         endMs = holder.durationMs,
                         onTogglePlay = {

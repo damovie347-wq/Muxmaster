@@ -164,7 +164,6 @@ private const val AGSL_SHARPEN_SHADER = """
     uniform float uStrength;
 
     const float3 LUMA_W = float3(0.2126, 0.7152, 0.0722);
-    const float RCAS_LIMIT = 0.1875;
 
     half4 main(float2 coord) {
         half4 eColor = content.eval(coord);
@@ -172,45 +171,42 @@ private const val AGSL_SHARPEN_SHADER = """
             return eColor;
         }
 
-        float3 b = content.eval(coord + float2( 0.0, -1.0)).rgb;
-        float3 d = content.eval(coord + float2(-1.0,  0.0)).rgb;
-        float3 e = eColor.rgb;
-        float3 f = content.eval(coord + float2( 1.0,  0.0)).rgb;
-        float3 h = content.eval(coord + float2( 0.0,  1.0)).rgb;
-
-        float bL = dot(b, LUMA_W);
-        float dL = dot(d, LUMA_W);
+        float3 e = float3(eColor.rgb);
         float eL = dot(e, LUMA_W);
-        float fL = dot(f, LUMA_W);
-        float hL = dot(h, LUMA_W);
 
-        float mn4 = min(min(bL, dL), min(fL, hL));
-        float mx4 = max(max(bL, dL), max(fL, hL));
-        float mn5 = min(mn4, eL);
-        float mx5 = max(mx4, eL);
-        float range = mx5 - mn5;
+        // Ölçek 1: ince detay (1.0 px artı komşuluk)
+        float bL = dot(float3(content.eval(coord + float2( 0.0, -1.0)).rgb), LUMA_W);
+        float dL = dot(float3(content.eval(coord + float2(-1.0,  0.0)).rgb), LUMA_W);
+        float fL = dot(float3(content.eval(coord + float2( 1.0,  0.0)).rgb), LUMA_W);
+        float hL = dot(float3(content.eval(coord + float2( 0.0,  1.0)).rgb), LUMA_W);
 
-        if (range < 0.008) {
-            return eColor;
-        }
+        // Ölçek 2: orta detay (2.5 px çapraz komşuluk - yüksek DPI tablet ekranlarında belirginlik için)
+        float ulL = dot(float3(content.eval(coord + float2(-2.5, -2.5)).rgb), LUMA_W);
+        float urL = dot(float3(content.eval(coord + float2( 2.5, -2.5)).rgb), LUMA_W);
+        float dlL = dot(float3(content.eval(coord + float2(-2.5,  2.5)).rgb), LUMA_W);
+        float drL = dot(float3(content.eval(coord + float2( 2.5,  2.5)).rgb), LUMA_W);
 
-        float hitMin = mn5 / max(4.0 * mx4, 1e-5);
-        float hitMax = (1.0 - mx5) / min(4.0 * mn4 - 4.0, -1e-5);
-        float lobe = max(-hitMin, hitMax);
-        lobe = max(-RCAS_LIMIT, min(lobe, 0.0));
+        float avgFine = 0.25 * (bL + dL + fL + hL);
+        float avgMed = 0.25 * (ulL + urL + dlL + drL);
 
-        float nz = 0.25 * (bL + dL + fL + hL) - eL;
-        float noiseWeight = 1.0 - 0.5 * clamp(abs(nz) / max(range, 1e-4), 0.0, 1.0);
-        float coring = smoothstep(0.008, 0.04, range);
+        float highFine = eL - avgFine;
+        float highMed = eL - avgMed;
 
-        lobe *= (uStrength * noiseWeight * coring);
+        float mn = min(min(min(bL, dL), min(fL, hL)), min(min(ulL, urL), min(dlL, drL)));
+        float mx = max(max(max(bL, dL), max(fL, hL)), max(max(ulL, urL), max(dlL, drL)));
+        float range = max(mx, eL) - min(mn, eL);
 
-        float rcpL = 1.0 / (4.0 * lobe + 1.0);
-        float outL = (lobe * (bL + dL + fL + hL) + eL) * rcpL;
-        float delta = outL - eL;
+        // Düz siyah/tek renkli alanlarda aşırı kumlanmayı yumuşakça dizginle
+        float coring = smoothstep(0.004, 0.025, range);
 
-        float3 result = clamp(e + float3(delta), 0.0, eColor.a);
-        return half4(result, eColor.a);
+        // Güçlü çok ölçekli parlaklık keskinleştirme (0..100 -> 0.0 .. 3.8x etki)
+        float gain = uStrength * 3.8;
+        float rawDelta = (0.62 * highFine + 0.58 * highMed) * gain * coring;
+        float delta = clamp(rawDelta, -0.48, 0.48);
+
+        float a = float(eColor.a);
+        float3 result = clamp(e + float3(delta), 0.0, a);
+        return half4(half3(result), eColor.a);
     }
 """
 
