@@ -219,6 +219,12 @@ import com.example.muxmaster.ui.components.FRAME_TIMELINE_MAX_ZOOM
 import com.example.muxmaster.ui.components.FrameTrimTimeline
 import com.example.muxmaster.ui.components.MuxSeekSlider
 import com.example.muxmaster.ui.components.VideoCard
+import com.example.muxmaster.memc.MemcSettings
+import com.example.muxmaster.memc.MemcStatus
+import com.example.muxmaster.memc.MemcSurfaceView
+import com.example.muxmaster.memc.getMaxDisplayRefreshRate
+import com.example.muxmaster.memc.loadSavedMemcSettings
+import com.example.muxmaster.memc.saveMemcSettings
 import com.example.muxmaster.ui.components.VideoFilters
 import com.example.muxmaster.ui.components.VideoFiltersPanel
 import com.example.muxmaster.ui.components.applyVideoFiltersToTextureView
@@ -5573,6 +5579,9 @@ internal fun VideoSurface(
     panYProvider: () -> Float = { 0f },
     allowSurfaceView: Boolean = true,
     filters: VideoFilters = VideoFilters(),
+    memcSettings: MemcSettings = MemcSettings(),
+    sourceFps: Float = 0f,
+    onMemcStatus: ((MemcStatus) -> Unit)? = null,
     onBaseMetrics: ((baseWpx: Float, baseHpx: Float, cwPx: Float, chPx: Float) -> Unit)? = null
 ) {
     val density = LocalDensity.current
@@ -5660,6 +5669,40 @@ internal fun VideoSurface(
                 textureReady = !allowSurfaceView
                 activeIsSurface = allowSurfaceView
             }
+        }
+
+        if (memcSettings.isEnabled) {
+            key("memc_gpu_surface") {
+                AndroidView(
+                    factory = { ctx ->
+                        MemcSurfaceView(ctx).also { mv ->
+                            mv.bind(
+                                exoPlayer = player,
+                                settings = memcSettings,
+                                sourceFps = sourceFps,
+                                videoW = videoWpx,
+                                videoH = videoHpx,
+                                onStatus = onMemcStatus
+                            )
+                        }
+                    },
+                    update = { mv ->
+                        mv.bind(
+                            exoPlayer = player,
+                            settings = memcSettings,
+                            sourceFps = sourceFps,
+                            videoW = videoWpx,
+                            videoH = videoHpx,
+                            onStatus = onMemcStatus
+                        )
+                    },
+                    onRelease = { mv ->
+                        mv.unbindPlayerIfMatching(player)
+                    },
+                    modifier = transformModifier
+                )
+            }
+            return@BoxWithConstraints
         }
 
         val showSurface = activeIsSurface || handoffToTexture
@@ -6789,6 +6832,19 @@ internal class SlotPlayerHolder(
     fun updateFilters(newFilters: VideoFilters) {
         filters = newFilters
         saveVideoFilters(appContext, newFilters)
+    }
+
+    var memcSettings: MemcSettings by mutableStateOf(loadSavedMemcSettings(appContext))
+        private set
+    var memcStatus: MemcStatus by mutableStateOf(MemcStatus())
+        internal set
+
+    fun updateMemcSettings(newSettings: MemcSettings) {
+        memcSettings = newSettings
+        saveMemcSettings(appContext, newSettings)
+        if (!newSettings.isEnabled) {
+            memcStatus = MemcStatus()
+        }
     }
     var speed: Float by mutableFloatStateOf(1f)
     var muted: Boolean by mutableStateOf(false)
@@ -8359,6 +8415,7 @@ private fun SingleOrFocusedPlayerContent(
     val scope = rememberCoroutineScope()
     var showRing by remember { mutableStateOf(false) }
     var showFiltersPanel by remember { mutableStateOf(false) }
+    val memcMaxDisplayHz = remember(context) { getMaxDisplayRefreshRate(context) }
     var previewRotationDeg by remember(holder.slotId) { mutableFloatStateOf(0f) }
     var pendingResumeCast by remember { mutableStateOf<Triple<Long, Long, (Long) -> Unit>?>(null) }
     var activeCastMediaKey by remember { mutableStateOf<String?>(null) }
@@ -8483,13 +8540,13 @@ private fun SingleOrFocusedPlayerContent(
             // Not: orientationKey KULLANILMAZ; böylece telefonu yan/dik çevirirken SurfaceView
             // yok edilip yeniden oluşturulmaz ve 0 ms'de anında döner!
             var useTextureForSession by remember(holder.slotId) {
-                mutableStateOf(!holder.filters.isDefault || showFiltersPanel)
+                mutableStateOf(!holder.filters.isDefault)
             }
             val isZoomActive by remember(holder) {
                 derivedStateOf { abs(holder.zoom - 1f) > 0.01f }
             }
-            LaunchedEffect(showFiltersPanel, holder.filters.isDefault, isZoomActive) {
-                if (showFiltersPanel || !holder.filters.isDefault || isZoomActive) {
+            LaunchedEffect(holder.filters.isDefault, isZoomActive) {
+                if (!holder.filters.isDefault || isZoomActive) {
                     useTextureForSession = true
                 }
             }
@@ -8514,6 +8571,9 @@ private fun SingleOrFocusedPlayerContent(
                     panYProvider = { holder.panY },
                     allowSurfaceView = !useTextureForSession,
                     filters = holder.filters,
+                    memcSettings = holder.memcSettings,
+                    sourceFps = holder.frameClock.fps,
+                    onMemcStatus = { st -> holder.memcStatus = st },
                     onBaseMetrics = { bw, bh, cw, ch ->
                         holder.updateBaseMetrics(bw, bh, cw, ch)
                     }
@@ -9443,7 +9503,7 @@ private fun SingleOrFocusedPlayerContent(
                             Icon(
                                 Icons.Filled.Tune,
                                 contentDescription = "Filtreler",
-                                tint = if (showFiltersPanel || !holder.filters.isDefault) PlayerTurquoise else Color.White,
+                                tint = if (showFiltersPanel || !holder.filters.isDefault || holder.memcSettings.isEnabled) PlayerTurquoise else Color.White,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -9992,10 +10052,18 @@ private fun SingleOrFocusedPlayerContent(
                 onReset = {
                     onInteraction()
                     holder.updateFilters(VideoFilters())
+                    holder.updateMemcSettings(MemcSettings())
                 },
                 onClose = {
                     holder.commitFilters()
                     showFiltersPanel = false
+                },
+                memcSettings = holder.memcSettings,
+                memcStatus = holder.memcStatus,
+                maxDisplayHz = memcMaxDisplayHz,
+                onMemcChange = { newCfg ->
+                    onInteraction()
+                    holder.updateMemcSettings(newCfg)
                 },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)

@@ -58,6 +58,12 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.FlowRow
+import com.example.muxmaster.memc.MemcQuality
+import com.example.muxmaster.memc.MemcSettings
+import com.example.muxmaster.memc.MemcStatus
+import com.example.muxmaster.memc.availableMemcModes
+import java.util.Locale
 import java.util.WeakHashMap
 import kotlin.math.cos
 import kotlin.math.pow
@@ -376,7 +382,11 @@ internal fun VideoFiltersPanel(
     onChangeFinished: () -> Unit,
     onReset: () -> Unit,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    memcSettings: MemcSettings = MemcSettings(),
+    memcStatus: MemcStatus = MemcStatus(),
+    maxDisplayHz: Float = 60f,
+    onMemcChange: ((MemcSettings) -> Unit)? = null
 ) {
     val accent = Color(0xFFA8C7FA)
     val trackInactive = Color(0x4D9AA5B4)
@@ -406,11 +416,11 @@ internal fun VideoFiltersPanel(
             )
             TextButton(
                 onClick = onReset,
-                enabled = !filters.isDefault
+                enabled = !filters.isDefault || memcSettings.isEnabled
             ) {
                 Text(
                     text = "Sıfırla",
-                    color = if (filters.isDefault) Color(0x66FFFFFF) else accent,
+                    color = if (filters.isDefault && !memcSettings.isEnabled) Color(0x66FFFFFF) else accent,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium
                 )
@@ -484,6 +494,145 @@ internal fun VideoFiltersPanel(
             lineHeight = 14.sp,
             modifier = Modifier.padding(top = 2.dp, bottom = 4.dp)
         )
+
+        if (onMemcChange != null) {
+            Spacer(Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Color(0x26FFFFFF))
+            )
+            Spacer(Modifier.height(10.dp))
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Akıcı Oynatma (MEMC)",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                val badge = if (memcSettings.isEnabled) {
+                    if (memcStatus.active && memcStatus.targetFps > 0) "Aktif · ${memcStatus.targetFps} FPS" else "Açık"
+                } else {
+                    "Kapalı"
+                }
+                Text(
+                    text = badge,
+                    color = if (memcSettings.isEnabled) accent else Color(0x99FFFFFF),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Hedef FPS",
+                color = Color(0xCCFFFFFF),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Spacer(Modifier.height(6.dp))
+
+            val modes = remember(maxDisplayHz) { availableMemcModes(maxDisplayHz) }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                modes.forEach { mode ->
+                    val selected = memcSettings.mode == mode
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (selected) accent else Color(0x2EFFFFFF))
+                            .clickable { onMemcChange(memcSettings.copy(mode = mode)) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = mode.label,
+                            color = if (selected) Color(0xFF0B1220) else Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+
+            if (memcSettings.isEnabled) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "Isı / Kalite Profili",
+                    color = Color(0xCCFFFFFF),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    MemcQuality.values().forEach { q ->
+                        val selected = memcSettings.quality == q
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (selected) accent else Color(0x2EFFFFFF))
+                                .clickable { onMemcChange(memcSettings.copy(quality = q)) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = q.label,
+                                color = if (selected) Color(0xFF0B1220) else Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                val resTxt = if (memcStatus.videoWidth > 0 && memcStatus.videoHeight > 0) {
+                    "${memcStatus.videoWidth}x${memcStatus.videoHeight}"
+                } else "-"
+                val fpsTxt = if (memcStatus.sourceFps > 0f && memcStatus.targetFps > 0) {
+                    "${memcStatus.sourceFps.roundToInt()} → ${memcStatus.targetFps} FPS"
+                } else "-"
+                val gpuMsTxt = if (memcStatus.avgGpuMs > 0f) {
+                    String.format(Locale.US, "%.1f ms", memcStatus.avgGpuMs)
+                } else "-"
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0x1FFFFFFF))
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                ) {
+                    Text(
+                        text = memcStatus.fallbackReason ?: "$resTxt · $fpsTxt · MV 1/${memcStatus.mvDivisor}",
+                        color = if (memcStatus.fallbackReason != null) Color(0xFFFFD166) else accent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = buildString {
+                            if (memcStatus.gpuName.isNotBlank()) append(memcStatus.gpuName).append(" · ")
+                            append("GPU ").append(gpuMsTxt).append(" · Isı: ").append(memcStatus.thermalLabel)
+                        },
+                        color = Color(0xB3FFFFFF),
+                        fontSize = 10.sp
+                    )
+                }
+            }
+        }
     }
 }
 
