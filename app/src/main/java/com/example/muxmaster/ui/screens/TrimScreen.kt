@@ -35,6 +35,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowForward
@@ -8355,6 +8357,7 @@ private fun SingleOrFocusedPlayerContent(
         var doubleTapZone by remember { mutableStateOf<Int?>(null) }
         var doubleTapAccumSec by remember { mutableIntStateOf(0) }
         var doubleTapTick by remember { mutableIntStateOf(0) }
+        var doubleTapTargetMs by remember { mutableStateOf(0L) }
         var centerPlayState by remember { mutableStateOf(false) }
 
         DisposableEffect(holder) {
@@ -8392,6 +8395,9 @@ private fun SingleOrFocusedPlayerContent(
                             when {
                                 offset.x < w / 3f -> {
                                     // Sol 1/3: Geri sar (-10sn / ayarlanan saniye)
+                                    val baseMs = if (doubleTapZone == -1) doubleTapTargetMs else holder.currentAccuratePosition()
+                                    val targetMs = (baseMs - skipSec * 1000L).coerceAtLeast(0L)
+                                    doubleTapTargetMs = targetMs
                                     holder.seekBy(-skipSec * 1000L)
                                     doubleTapAccumSec = if (doubleTapZone == -1) doubleTapAccumSec - skipSec else -skipSec
                                     doubleTapZone = -1
@@ -8399,6 +8405,10 @@ private fun SingleOrFocusedPlayerContent(
                                 }
                                 offset.x > (w * 2f) / 3f -> {
                                     // Sağ 1/3: İleri sar (+10sn / ayarlanan saniye)
+                                    val baseMs = if (doubleTapZone == 1) doubleTapTargetMs else holder.currentAccuratePosition()
+                                    val maxMs = holder.durationMs.coerceAtLeast(baseMs + skipSec * 1000L)
+                                    val targetMs = (baseMs + skipSec * 1000L).coerceAtMost(maxMs)
+                                    doubleTapTargetMs = targetMs
                                     holder.seekBy(skipSec * 1000L)
                                     doubleTapAccumSec = if (doubleTapZone == 1) doubleTapAccumSec + skipSec else skipSec
                                     doubleTapZone = 1
@@ -8671,18 +8681,18 @@ private fun SingleOrFocusedPlayerContent(
             modifier = Modifier.align(Alignment.Center)
         )
 
-        // 4) YouTube tarzı akıcı 3 bölgeli çift tıklama animasyonu (dalga/chevron + yaylanma + yumuşak sönüm)
+        // 4) Minimal YouTube tarzı çift tıklama göstergesi + tereyağı gibi kayan alt ilerleme çubuğu
         val activeZone = doubleTapZone
         LaunchedEffect(doubleTapTick, activeZone) {
             if (activeZone != null) {
-                delay(720)
+                delay(760)
                 doubleTapZone = null
                 doubleTapAccumSec = 0
             }
         }
         val dtAlpha by animateFloatAsState(
             targetValue = if (activeZone != null) 1f else 0f,
-            animationSpec = tween(durationMillis = if (activeZone != null) 120 else 220),
+            animationSpec = tween(durationMillis = if (activeZone != null) 110 else 220),
             label = "dtAlpha"
         )
         val dtPulse = remember { androidx.compose.animation.core.Animatable(0f) }
@@ -8691,104 +8701,70 @@ private fun SingleOrFocusedPlayerContent(
                 dtPulse.snapTo(0f)
                 dtPulse.animateTo(
                     targetValue = 1f,
-                    animationSpec = tween(durationMillis = 480)
+                    animationSpec = tween(durationMillis = 320, easing = androidx.compose.animation.core.FastOutSlowInEasing)
                 )
             }
         }
+        val rawTargetFrac = if (holder.durationMs > 0L) {
+            (doubleTapTargetMs.toFloat() / holder.durationMs.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+        val smoothSeekFrac by animateFloatAsState(
+            targetValue = rawTargetFrac,
+            animationSpec = tween(durationMillis = 260, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+            label = "smoothSeekFrac"
+        )
         if (dtAlpha > 0.01f && activeZone != null) {
             when (activeZone) {
                 -1 -> {
-                    Box(
-                        contentAlignment = Alignment.Center,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .align(Alignment.CenterStart)
-                            .fillMaxHeight()
-                            .fillMaxWidth(0.36f)
-                            .graphicsLayer { alpha = dtAlpha }
+                            .padding(start = 52.dp)
+                            .graphicsLayer {
+                                alpha = dtAlpha
+                                translationX = -dtPulse.value * 8f
+                            }
                     ) {
-                        Canvas(Modifier.fillMaxSize()) {
-                            val r = size.height * (0.48f + dtPulse.value * 0.28f)
-                            drawCircle(
-                                color = Color.White.copy(alpha = 0.14f * (1f - dtPulse.value * 0.45f)),
-                                radius = r,
-                                center = androidx.compose.ui.geometry.Offset(0f, size.height * 0.5f)
-                            )
-                        }
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.graphicsLayer {
-                                val bump = 1f + (1f - dtPulse.value) * 0.12f
-                                scaleX = bump
-                                scaleY = bump
-                            }
-                        ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
-                                for (idx in 2 downTo 0) {
-                                    val phase = ((dtPulse.value * 1.6f) - idx * 0.22f).coerceIn(0f, 1f)
-                                    val chevAlpha = 0.28f + 0.72f * kotlin.math.sin(phase * Math.PI).toFloat()
-                                    Icon(
-                                        Icons.Filled.FastRewind,
-                                        contentDescription = null,
-                                        tint = Color.White.copy(alpha = chevAlpha),
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = "$doubleTapAccumSec",
-                                color = Color.White,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                        Icon(
+                            Icons.Filled.ChevronLeft,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.92f),
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "$doubleTapAccumSec",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
                 1 -> {
-                    Box(
-                        contentAlignment = Alignment.Center,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
-                            .fillMaxHeight()
-                            .fillMaxWidth(0.36f)
-                            .graphicsLayer { alpha = dtAlpha }
+                            .padding(end = 52.dp)
+                            .graphicsLayer {
+                                alpha = dtAlpha
+                                translationX = dtPulse.value * 8f
+                            }
                     ) {
-                        Canvas(Modifier.fillMaxSize()) {
-                            val r = size.height * (0.48f + dtPulse.value * 0.28f)
-                            drawCircle(
-                                color = Color.White.copy(alpha = 0.14f * (1f - dtPulse.value * 0.45f)),
-                                radius = r,
-                                center = androidx.compose.ui.geometry.Offset(size.width, size.height * 0.5f)
-                            )
-                        }
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.graphicsLayer {
-                                val bump = 1f + (1f - dtPulse.value) * 0.12f
-                                scaleX = bump
-                                scaleY = bump
-                            }
-                        ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
-                                for (idx in 0..2) {
-                                    val phase = ((dtPulse.value * 1.6f) - idx * 0.22f).coerceIn(0f, 1f)
-                                    val chevAlpha = 0.28f + 0.72f * kotlin.math.sin(phase * Math.PI).toFloat()
-                                    Icon(
-                                        Icons.Filled.FastForward,
-                                        contentDescription = null,
-                                        tint = Color.White.copy(alpha = chevAlpha),
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = "+$doubleTapAccumSec",
-                                color = Color.White,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                        Text(
+                            text = "+$doubleTapAccumSec",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            Icons.Filled.ChevronRight,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.92f),
+                            modifier = Modifier.size(26.dp)
+                        )
                     }
                 }
                 0 -> {
@@ -8796,23 +8772,44 @@ private fun SingleOrFocusedPlayerContent(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .align(Alignment.Center)
-                            .size(72.dp)
+                            .size(64.dp)
                             .graphicsLayer {
                                 alpha = dtAlpha
-                                val pop = 0.85f + dtPulse.value * 0.22f
+                                val pop = 0.9f + dtPulse.value * 0.14f
                                 scaleX = pop
                                 scaleY = pop
                             }
                             .clip(CircleShape)
-                            .background(Color(0x99000000))
+                            .background(Color(0x88000000))
                     ) {
                         Icon(
                             if (centerPlayState) Icons.Filled.PlayArrow else Icons.Filled.Pause,
                             contentDescription = null,
                             tint = Color.White,
-                            modifier = Modifier.size(40.dp)
+                            modifier = Modifier.size(36.dp)
                         )
                     }
+                }
+            }
+            if (activeZone != 0 && holder.durationMs > 0L) {
+                // Alt kenarda pürüzsüz kayan ince beyaz ilerleme çubuğu (YouTube tarzı)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(bottom = 14.dp, start = 16.dp, end = 16.dp)
+                        .height(3.dp)
+                        .graphicsLayer { alpha = dtAlpha }
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.White.copy(alpha = 0.25f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(smoothSeekFrac.coerceIn(0f, 1f))
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Color.White)
+                    )
                 }
             }
         }

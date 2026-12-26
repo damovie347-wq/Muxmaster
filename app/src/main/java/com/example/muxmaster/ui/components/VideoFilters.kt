@@ -160,57 +160,57 @@ private val fallbackBcMatrix = ColorMatrix()
 private val fallbackHueArray = FloatArray(20)
 private val fallbackBcArray = FloatArray(20)
 private const val AGSL_SHARPEN_SHADER = """
-    uniform shader contents;
-    uniform float uSharpness;
+    uniform shader content;
+    uniform float uStrength;
 
-    float luma(float3 v) {
-        return dot(v, float3(0.2126, 0.7152, 0.0722));
-    }
+    const float3 LUMA_W = float3(0.2126, 0.7152, 0.0722);
+    const float RCAS_LIMIT = 0.1875;
 
-    // GPU Contrast-Adaptive Luminance Sharpening (CAS tarzı çift yarıçaplı netleştirme):
-    // • Sadece parlaklık (luma) kanalında çalışır -> renkli hale/gökkuşağı artefaktı yapmaz.
-    // • Yüksek kontrastlı kenarları koruyarak yumuşak detayları güçlü ve temiz biçimde netleştirir.
     half4 main(float2 coord) {
-        half4 c = contents.eval(coord);
-        if (uSharpness <= 0.001) return c;
+        half4 eColor = content.eval(coord);
+        if (uStrength <= 0.001) {
+            return eColor;
+        }
 
-        float3 rgb = float3(c.rgb);
-        float cL = luma(rgb);
+        float3 b = content.eval(coord + float2( 0.0, -1.0)).rgb;
+        float3 d = content.eval(coord + float2(-1.0,  0.0)).rgb;
+        float3 e = eColor.rgb;
+        float3 f = content.eval(coord + float2( 1.0,  0.0)).rgb;
+        float3 h = content.eval(coord + float2( 0.0,  1.0)).rgb;
 
-        // İnce detay halkası (1.5 px)
-        float3 n1 = float3(contents.eval(coord + float2( 0.0, -1.5)).rgb);
-        float3 s1 = float3(contents.eval(coord + float2( 0.0,  1.5)).rgb);
-        float3 w1 = float3(contents.eval(coord + float2(-1.5,  0.0)).rgb);
-        float3 e1 = float3(contents.eval(coord + float2( 1.5,  0.0)).rgb);
+        float bL = dot(b, LUMA_W);
+        float dL = dot(d, LUMA_W);
+        float eL = dot(e, LUMA_W);
+        float fL = dot(f, LUMA_W);
+        float hL = dot(h, LUMA_W);
 
-        // Orta detay halkası (3.0 px, diyagonal - yüksek DPI ekranlar ve akış videoları için)
-        float3 nw = float3(contents.eval(coord + float2(-2.2, -2.2)).rgb);
-        float3 ne = float3(contents.eval(coord + float2( 2.2, -2.2)).rgb);
-        float3 sw = float3(contents.eval(coord + float2(-2.2,  2.2)).rgb);
-        float3 se = float3(contents.eval(coord + float2( 2.2,  2.2)).rgb);
+        float mn4 = min(min(bL, dL), min(fL, hL));
+        float mx4 = max(max(bL, dL), max(fL, hL));
+        float mn5 = min(mn4, eL);
+        float mx5 = max(mx4, eL);
+        float range = mx5 - mn5;
 
-        float lN = luma(n1);
-        float lS = luma(s1);
-        float lW = luma(w1);
-        float lE = luma(e1);
-        float lNW = luma(nw);
-        float lNE = luma(ne);
-        float lSW = luma(sw);
-        float lSE = luma(se);
+        if (range < 0.008) {
+            return eColor;
+        }
 
-        float mn = min(cL, min(min(lN, lS), min(lW, lE)));
-        float mx = max(cL, max(max(lN, lS), max(lW, lE)));
-        float localContrast = clamp(mx - mn, 0.0, 1.0);
-        // Yumuşak alanları güçlü, aşırı keskin kenarları kontrollü netleştir (CAS ağırlığı)
-        float casWeight = mix(1.0, 0.35, localContrast);
+        float hitMin = mn5 / max(4.0 * mx4, 1e-5);
+        float hitMax = (1.0 - mx5) / min(4.0 * mn4 - 4.0, -1e-5);
+        float lobe = max(-hitMin, hitMax);
+        lobe = max(-RCAS_LIMIT, min(lobe, 0.0));
 
-        float blurFine = (lN + lS + lW + lE) * 0.25;
-        float blurMid = (lNW + lNE + lSW + lSE) * 0.25;
-        float detail = (cL - blurFine) * 0.72 + (cL - blurMid) * 0.28;
+        float nz = 0.25 * (bL + dL + fL + hL) - eL;
+        float noiseWeight = 1.0 - 0.5 * clamp(abs(nz) / max(range, 1e-4), 0.0, 1.0);
+        float coring = smoothstep(0.008, 0.04, range);
 
-        float delta = clamp(detail * uSharpness * casWeight, -0.55, 0.55);
-        float3 outRgb = clamp(rgb + float3(delta), 0.0, 1.0);
-        return half4(half3(outRgb), c.a);
+        lobe *= (uStrength * noiseWeight * coring);
+
+        float rcpL = 1.0 / (4.0 * lobe + 1.0);
+        float outL = (lobe * (bL + dL + fL + hL) + eL) * rcpL;
+        float delta = outL - eL;
+
+        float3 result = clamp(e + float3(delta), 0.0, eColor.a);
+        return half4(result, eColor.a);
     }
 """
 
@@ -231,8 +231,8 @@ internal fun buildSharpenRenderEffect(sharpness: Int): androidx.compose.ui.graph
     if (level == cachedSharpenLevel) return cachedSharpenEffect
     val effect = runCatching {
         val shader = RuntimeShader(AGSL_SHARPEN_SHADER)
-        shader.setFloatUniform("uSharpness", (level / 100f) * 5.2f)
-        RenderEffect.createRuntimeShaderEffect(shader, "contents").asComposeRenderEffect()
+        shader.setFloatUniform("uStrength", level / 100f)
+        RenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
     }.getOrNull()
     cachedSharpenLevel = level
     cachedSharpenEffect = effect
