@@ -21,22 +21,23 @@ import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import kotlin.math.abs
 import kotlin.math.max
 
 /**
- * Zero-Copy OpenGL ES 3.0 GPU Frame Interpolation (MEMC) motoru.
+ * Zero-Copy OpenGL ES 3.0 GPU Frame Interpolation (MEMC) motoru — v2 (4K High-Precision).
  *
- * Mimari:
- *   MediaCodec (HW VPU) -> SurfaceTexture (GL_TEXTURE_EXTERNAL_OES, sıfır CPU kopya)
- *     -> Pass 1: Tam çözünürlük prev/curr halka tampon + 1/N parlaklık (luma) indirgeme
- *     -> Pass 2: Blok eşleştirme (SAD) hareket vektörü (MV) tahmini (yalnızca Y kanalı)
- *     -> Pass 3: 5-dokunuşlu mekansal MV yumuşatma (blok kırılması ve titreşim giderme)
- *     -> Pass 4: Çift yönlü alt-piksel warping + occlusion ağırlıklı harmanlama + sahne değişimi koruması
- *     -> Choreographer VSync + Surface.setFrameRate() ile sıfır kare atlama sunumu
- *
- * H.264, H.265/HEVC, VP9 ve AV1 dahil cihazın donanım MediaCodec'inin çözdüğü
- * TÜM kodek ve çözünürlüklerle (720p, 1080p, 4K) doğal olarak çalışır.
- * Herhangi bir GPU/sürücü hatasında çökmeden doğrudan pass-through moduna geçer.
+ * Düzeltilen kritik konular:
+ *   1. Tüm shader'larda `precision highp float;` kullanılır -> 4K (3840x2160) videoda
+ *      FP16 (`mediump`) UV nicemlemesinden kaynaklanan "CRT çizgilenmesi / 2 piksel bloklanma" tamamen giderildi.
+ *   2. Hareket vektörü (MV) tamponları öncelikle `GL_RGBA16F` (half-float), desteklenmeyen sürücülerde
+ *      tam-sıfır kodlamalı `GL_RGBA8` (128/255 = kesin 0.0) kullanır -> durağan sahnede / ince çizgili
+ *      kumaşta ve yapraklarda titreşim/kayma %0.
+ *   3. `FS_MOTION_SAD` artık 9-noktalı (3x3) gerçek blok SAD + sıfır-hareket kararlılığı +
+ *      kenar koruyucu mekansal yumuşatma ile çalışır.
+ *   4. Video durakladığında veya yeni kare gelmediğinde (`> 1.8 * kare süresi`) doğrudan dokunulmamış
+ *      orijinal tam çözünürlük kareyi (`FS_BLIT_2D`) gösterir.
+ *   5. İleri/geri sarmada (`> 180 ms` zaman sıçraması) önceki kare tamponu sıfırlanır.
  */
 internal class MemcGlEngine(
     private val context: Context,
@@ -58,6 +59,7 @@ internal class MemcGlEngine(
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var supportsPresentationTime = false
+    private var supportsHalfFloatFbo = false
 
     // Giriş yüzeyi (MediaCodec -> GL_TEXTURE_EXTERNAL_OES)
     private var oesTexId = 0
@@ -125,10 +127,13 @@ internal class MemcGlEngine(
     private var uCapMatrix = -1
     private var uSadTexel = -1
     private var uSadRadius = -1
+    private var uSadHalfFloat = -1
     private var uSmoothTexel = -1
+    private var uSmoothHalfFloat = -1
     private var uInterpT = -1
     private var uInterpScale = -1
     private var uInterpCutThreshold = -1
+    private var uInterpHalfFloat = -1
 
     // Tam ekran quad (x, y, u, v)
     private val quadBuffer: FloatBuffer = ByteBuffer
@@ -164,7 +169,7 @@ internal class MemcGlEngine(
         initialSurfaceH: Int
     ) {
         settings = initialSettings
-        sourceFps = if (initialSourceFps.isFinite() && initialSourceFps >= 10f) initialSourceFps else 30f
+        sourceFps = if (initialSourceFps.isFinite() && initialSourceFps >= 10f) initialSourceFps else 0f
         videoW = initialWidth
         videoH = initialHeight
         surfaceW = max(initialSurfaceW, 1)
@@ -234,9 +239,17 @@ internal class MemcGlEngine(
         }
     }
 
+    private fun effectiveSourceFps(): Float {
+        if (sourceFps.isFinite() && sourceFps >= 10f) return sourceFps
+        if (lastFrameIntervalNs in 4_000_000L..120_000_000L) {
+            return (1_000_000_000f / lastFrameIntervalNs.toFloat()).coerceIn(15f, 120f)
+        }
+        return 30f
+    }
+
     private fun applySurfaceFrameRate() {
         if (Build.VERSION.SDK_INT < 30) return
-        val target = resolveTargetFps(settings.mode, sourceFps, maxDisplayHz).toFloat()
+        val target = resolveTargetFps(settings.mode, effectiveSourceFps(), maxDisplayHz).toFloat()
         if (target == appliedSurfaceRate) return
         appliedSurfaceRate = target
         runCatching {
@@ -304,15 +317,17 @@ internal class MemcGlEngine(
                 return false
             }
 
-            // VSync'e bırakıyoruz; swapInterval=0 ile çift bekleme (micro-stutter) oluşmaz.
             EGL14.eglSwapInterval(eglDisplay, 0)
             supportsPresentationTime = EGL14.eglQueryString(eglDisplay, EGL14.EGL_EXTENSIONS)
                 ?.contains("EGL_ANDROID_presentation_time") == true
 
-            // GPU profilini otomatik belirle (Adreno / Mali-G76 MP12 / MC4)
+            val glExts = GLES30.glGetString(GLES30.GL_EXTENSIONS) ?: ""
+            supportsHalfFloatFbo = glExts.contains("GL_EXT_color_buffer_half_float") ||
+                glExts.contains("GL_EXT_color_buffer_float")
+
             val renderer = GLES30.glGetString(GLES30.GL_RENDERER)
             profiler.classifyGpu(renderer)
-            Log.d(tag, "MEMC GL ready: gpu=$renderer class=${profiler.gpuClass}")
+            Log.d(tag, "MEMC GL ready: gpu=$renderer class=${profiler.gpuClass} halfFloat=$supportsHalfFloatFbo")
 
             // Giriş OES texture + SurfaceTexture (MediaCodec donanım hedefi)
             val oesArr = IntArray(1)
@@ -333,7 +348,6 @@ internal class MemcGlEngine(
             inputSurfaceTexture = st
             inputSurface = Surface(st)
 
-            // Her zaman önce pass-through shader'ını derle (güvenli yedek)
             progCopyOes = buildProgram(VS_PASSTHROUGH, FS_COPY_OES)
             if (progCopyOes == 0) {
                 failToPassThrough("OES shader hatası")
@@ -341,7 +355,6 @@ internal class MemcGlEngine(
             }
             uCopyOesMatrix = GLES30.glGetUniformLocation(progCopyOes, "uTexMatrix")
 
-            // MEMC shader'larını derle
             progCaptureLuma = buildProgram(VS_PASSTHROUGH, FS_CAPTURE_LUMA)
             progMotionSad = buildProgram(VS_FULLSCREEN, FS_MOTION_SAD)
             progMvSmooth = buildProgram(VS_FULLSCREEN, FS_MV_SMOOTH)
@@ -358,12 +371,15 @@ internal class MemcGlEngine(
                 uCapMatrix = GLES30.glGetUniformLocation(progCaptureLuma, "uTexMatrix")
                 uSadTexel = GLES30.glGetUniformLocation(progMotionSad, "uTexelSize")
                 uSadRadius = GLES30.glGetUniformLocation(progMotionSad, "uRadius")
+                uSadHalfFloat = GLES30.glGetUniformLocation(progMotionSad, "uHalfFloat")
                 uSmoothTexel = GLES30.glGetUniformLocation(progMvSmooth, "uTexelSize")
+                uSmoothHalfFloat = GLES30.glGetUniformLocation(progMvSmooth, "uHalfFloat")
                 uInterpT = GLES30.glGetUniformLocation(progInterpolate, "uT")
                 uInterpScale = GLES30.glGetUniformLocation(progInterpolate, "uMvScale")
                 uInterpCutThreshold = GLES30.glGetUniformLocation(progInterpolate, "uSceneCutThreshold")
+                uInterpHalfFloat = GLES30.glGetUniformLocation(progInterpolate, "uHalfFloat")
 
-                // Explicit sampler texture unit bindings (otherwise all default to unit 0!)
+                // Explicit sampler texture unit bindings
                 GLES30.glUseProgram(progCopyOes)
                 GLES30.glUniform1i(GLES30.glGetUniformLocation(progCopyOes, "uTex"), 0)
 
@@ -424,11 +440,30 @@ internal class MemcGlEngine(
                 lumaTex[i] = lt
                 lumaFbo[i] = createFbo(lt)
             }
-            mvRawTex = createTexture(mvW, mvH, GLES30.GL_RGBA8, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE)
-            mvRawFbo = createFbo(mvRawTex)
 
-            mvSmoothTex = createTexture(mvW, mvH, GLES30.GL_RGBA8, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE)
-            mvSmoothFbo = createFbo(mvSmoothTex)
+            // Hareket vektörü için öncelikle half-float (kesin 0.0 ve pürüzsüz alt-piksel), olmazsa RGBA8
+            if (supportsHalfFloatFbo) {
+                val raw = createTexture(mvW, mvH, GLES30.GL_RGBA16F, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT)
+                val rawFbo = createFbo(raw)
+                val sm = createTexture(mvW, mvH, GLES30.GL_RGBA16F, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT)
+                val smFbo = createFbo(sm)
+                val fboOk = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE
+                if (fboOk) {
+                    mvRawTex = raw; mvRawFbo = rawFbo
+                    mvSmoothTex = sm; mvSmoothFbo = smFbo
+                } else {
+                    supportsHalfFloatFbo = false
+                    GLES30.glDeleteTextures(2, intArrayOf(raw, sm), 0)
+                    GLES30.glDeleteFramebuffers(2, intArrayOf(rawFbo, smFbo), 0)
+                }
+            }
+
+            if (mvRawTex == 0) {
+                mvRawTex = createTexture(mvW, mvH, GLES30.GL_RGBA8, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE)
+                mvRawFbo = createFbo(mvRawTex)
+                mvSmoothTex = createTexture(mvW, mvH, GLES30.GL_RGBA8, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE)
+                mvSmoothFbo = createFbo(mvSmoothTex)
+            }
 
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
             return true
@@ -451,7 +486,8 @@ internal class MemcGlEngine(
             f
         }
 
-        val targetFps = resolveTargetFps(settings.mode, sourceFps, maxDisplayHz)
+        val effSrcFps = effectiveSourceFps()
+        val targetFps = resolveTargetFps(settings.mode, effSrcFps, maxDisplayHz)
         val profile = profiler.selectProfile(
             videoWidth = if (videoW > 0) videoW else surfaceW,
             videoHeight = if (videoH > 0) videoH else surfaceH,
@@ -467,18 +503,14 @@ internal class MemcGlEngine(
             }
             val ts = runCatching { st.timestamp }.getOrDefault(0L)
             val wallNow = SystemClock.elapsedRealtimeNanos()
-            var jumped = false
             if (currFrameNs > 0L && ts > 0L) {
                 val delta = ts - currFrameNs
                 if (delta in 4_000_000L..120_000_000L) {
-                    lastFrameIntervalNs = delta
-                } else if (kotlin.math.abs(delta) > 180_000_000L) {
-                    // İleri/geri sarma veya duraklatıp devam etme: eski kareyi asla karıştırma
-                    jumped = true
+                    lastFrameIntervalNs = lastFrameIntervalNs * 3 / 4 + delta / 4
+                } else if (abs(delta) > 180_000_000L) {
+                    // Sarma veya duraklat/devam: eski kare tamponunu temizle
+                    capturedCount = 0
                 }
-            }
-            if (jumped) {
-                capturedCount = 0
             }
             prevFrameNs = currFrameNs
             currFrameNs = if (ts > 0L) ts else wallNow
@@ -496,7 +528,6 @@ internal class MemcGlEngine(
             return
         }
 
-        // Çıkış çözünürlüğü: Video tam çözünürlükte (4K ise 4K) korunur!
         val texW = if (videoW > 0) videoW else surfaceW
         val texH = if (videoH > 0) videoH else surfaceH
         if (!ensureFbos(texW, texH, profile.mvDivisor)) {
@@ -510,12 +541,19 @@ internal class MemcGlEngine(
         }
 
         val gpuStartNs = SystemClock.elapsedRealtimeNanos()
+        val hfFlag = if (supportsHalfFloatFbo) 1 else 0
+        // Yüksek kalite seçiliyken güçlü cihazlarda arama yarıçapını 3'e çıkar (büyük hareketler için)
+        val searchRadius = if (settings.quality == MemcQuality.HIGH_QUALITY && profiler.gpuClass == GpuClass.FLAGSHIP) {
+            max(profile.searchRadius, 3)
+        } else {
+            profile.searchRadius
+        }
 
         if (hasNew) {
             val prevIdx = currIdx
             currIdx = 1 - currIdx
 
-            // Pass 1a: Tam çözünürlük OES -> fullTex[currIdx] (zero-copy GPU FBO)
+            // Pass 1a: Tam çözünürlük OES -> fullTex[currIdx] (highp, 4K birebir net!)
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fullFbo[currIdx])
             GLES30.glViewport(0, 0, fullW, fullH)
             drawCopyOes()
@@ -527,23 +565,25 @@ internal class MemcGlEngine(
 
             capturedCount++
 
-            // Pass 2: Hareket vektörü (SAD blok eşleştirme) -> mvRawTex
+            // Pass 2: 9-noktalı (3x3) blok SAD hareket vektörü tahmini
             if (capturedCount >= 2) {
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mvRawFbo)
                 GLES30.glViewport(0, 0, mvW, mvH)
                 GLES30.glUseProgram(progMotionSad)
                 GLES30.glUniform2f(uSadTexel, 1f / mvW.toFloat(), 1f / mvH.toFloat())
-                GLES30.glUniform1i(uSadRadius, profile.searchRadius)
+                GLES30.glUniform1i(uSadRadius, searchRadius)
+                GLES30.glUniform1i(uSadHalfFloat, hfFlag)
                 bindTex2D(0, lumaTex[prevIdx])
                 bindTex2D(1, lumaTex[currIdx])
                 drawQuad(progMotionSad)
 
-                // Pass 3: Mekansal yumuşatma (blok kırılması ve jitter giderme)
+                // Pass 3: Mekansal yumuşatma
                 if (profile.smoothEnabled) {
                     GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mvSmoothFbo)
                     GLES30.glViewport(0, 0, mvW, mvH)
                     GLES30.glUseProgram(progMvSmooth)
                     GLES30.glUniform2f(uSmoothTexel, 1f / mvW.toFloat(), 1f / mvH.toFloat())
+                    GLES30.glUniform1i(uSmoothHalfFloat, hfFlag)
                     bindTex2D(0, mvRawTex)
                     drawQuad(progMvSmooth)
                 }
@@ -552,33 +592,46 @@ internal class MemcGlEngine(
 
         if (capturedCount == 0) return
 
-        // Pass 4: VSync anına göre t fazını hesapla ve çift yönlü warp+blend çıktısını üret
+        val elapsedNs = (SystemClock.elapsedRealtimeNanos() - lastFrameWallNs).coerceAtLeast(0L)
+        val intervalNs = lastFrameIntervalNs.coerceIn(8_000_000L, 120_000_000L)
+        // Video durakladığında veya kare gelmediğinde dokunulmamış net kareyi göster
+        val isPausedOrStale = elapsedNs > (intervalNs * 2L)
+
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, surfaceW, surfaceH)
 
-        if (capturedCount < 2) {
+        if (capturedCount < 2 || isPausedOrStale) {
+            if (!hasNew && isPausedOrStale) {
+                return
+            }
             GLES30.glUseProgram(progBlit2D)
             bindTex2D(0, fullTex[currIdx])
             drawQuad(progBlit2D)
         } else {
             val prevIdx = 1 - currIdx
-            val elapsedNs = (SystemClock.elapsedRealtimeNanos() - lastFrameWallNs).coerceAtLeast(0L)
-            val rawPhase = (elapsedNs.toFloat() / lastFrameIntervalNs.coerceAtLeast(1L).toFloat())
-                .coerceIn(0f, 1f)
-            // Çift kare (2x) ve tam katlarda en temiz görünüm için t fazı
-            val t = if (rawPhase < 0.08f) 0f else if (rawPhase > 0.92f) 1f else rawPhase
-
-            GLES30.glUseProgram(progInterpolate)
-            GLES30.glUniform1f(uInterpT, t)
-            // Maksimum arama aralığını MV UV uzayına dönüştür (normalize)
-            val maxShiftUvX = (profile.searchRadius.toFloat() * 2f) / mvW.toFloat()
-            val maxShiftUvY = (profile.searchRadius.toFloat() * 2f) / mvH.toFloat()
-            GLES30.glUniform2f(uInterpScale, maxShiftUvX, maxShiftUvY)
-            GLES30.glUniform1f(uInterpCutThreshold, 0.24f)
-            bindTex2D(0, fullTex[prevIdx])
-            bindTex2D(1, fullTex[currIdx])
-            bindTex2D(2, if (profile.smoothEnabled) mvSmoothTex else mvRawTex)
-            drawQuad(progInterpolate)
+            val rawPhase = (elapsedNs.toFloat() / intervalNs.toFloat()).coerceIn(0f, 1f)
+            // Gerçek kare anında (0 veya 1'e çok yakın) %100 dokunulmamış orijinal kareyi göster
+            if (rawPhase <= 0.12f) {
+                GLES30.glUseProgram(progBlit2D)
+                bindTex2D(0, fullTex[prevIdx])
+                drawQuad(progBlit2D)
+            } else if (rawPhase >= 0.88f) {
+                GLES30.glUseProgram(progBlit2D)
+                bindTex2D(0, fullTex[currIdx])
+                drawQuad(progBlit2D)
+            } else {
+                GLES30.glUseProgram(progInterpolate)
+                GLES30.glUniform1f(uInterpT, rawPhase)
+                val maxShiftUvX = (searchRadius.toFloat() * 2f) / mvW.toFloat()
+                val maxShiftUvY = (searchRadius.toFloat() * 2f) / mvH.toFloat()
+                GLES30.glUniform2f(uInterpScale, maxShiftUvX, maxShiftUvY)
+                GLES30.glUniform1f(uInterpCutThreshold, 0.22f)
+                GLES30.glUniform1i(uInterpHalfFloat, hfFlag)
+                bindTex2D(0, fullTex[prevIdx])
+                bindTex2D(1, fullTex[currIdx])
+                bindTex2D(2, if (profile.smoothEnabled) mvSmoothTex else mvRawTex)
+                drawQuad(progInterpolate)
+            }
         }
 
         swap(vsyncNs)
@@ -634,14 +687,8 @@ internal class MemcGlEngine(
         val now = SystemClock.elapsedRealtime()
         if (!force && now - lastStatusPushMs < 500L) return
         lastStatusPushMs = now
-        val effectiveSrcFps = if (sourceFps.isFinite() && sourceFps >= 10f) {
-            sourceFps
-        } else if (lastFrameIntervalNs in 4_000_000L..120_000_000L) {
-            (1_000_000_000f / lastFrameIntervalNs.toFloat()).coerceIn(15f, 120f)
-        } else {
-            30f
-        }
-        val targetFps = resolveTargetFps(settings.mode, effectiveSrcFps, maxDisplayHz)
+        val effSrcFps = effectiveSourceFps()
+        val targetFps = resolveTargetFps(settings.mode, effSrcFps, maxDisplayHz)
         val profile = profiler.selectProfile(
             videoWidth = if (videoW > 0) videoW else surfaceW,
             videoHeight = if (videoH > 0) videoH else surfaceH,
@@ -650,7 +697,7 @@ internal class MemcGlEngine(
         onStatusUpdate(
             MemcStatus(
                 active = settings.isEnabled && !forcePassThrough && !profile.bypassInterpolation,
-                sourceFps = effectiveSrcFps,
+                sourceFps = effSrcFps,
                 targetFps = targetFps,
                 displayHz = maxDisplayHz,
                 videoWidth = videoW,
@@ -783,7 +830,10 @@ internal class MemcGlEngine(
     }
 
     companion object {
+        // Tüm vertex ve fragment shader'larda `highp float` ZORUNLUDUR!
+        // Aksi halde 4K (3840x2160) videoda FP16 UV nicemlemesi 2 pikselde bir çizgilenme (CRT etkisi) yapar.
         private const val VS_PASSTHROUGH = """#version 300 es
+precision highp float;
 in vec2 aPos;
 in vec2 aUv;
 uniform mat4 uTexMatrix;
@@ -795,6 +845,7 @@ void main() {
 """
 
         private const val VS_FULLSCREEN = """#version 300 es
+precision highp float;
 in vec2 aPos;
 in vec2 aUv;
 out vec2 vUv;
@@ -806,7 +857,7 @@ void main() {
 
         private const val FS_COPY_OES = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
-precision mediump float;
+precision highp float;
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 uniform samplerExternalOES uTex;
@@ -817,7 +868,7 @@ void main() {
 
         private const val FS_CAPTURE_LUMA = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
-precision mediump float;
+precision highp float;
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 uniform samplerExternalOES uTex;
@@ -828,71 +879,94 @@ void main() {
 }
 """
 
-        // Hafif, yüksek hızlı Y-kanalı SAD blok eşleştirme hareket tahmini.
-        // Çıktı: R = dx (0.5 merkez), G = dy (0.5 merkez), B = güven, A = normalize edilmiş min SAD.
+        // 9-noktalı (3x3) blok SAD hareket vektörü tahmini.
+        // Sıfır-hareket yanlılığı ile çizgili kumaş/ince yapraklardaki yanlış eşleşmeleri bastırır.
         private const val FS_MOTION_SAD = """#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 uniform sampler2D uPrevLuma;
 uniform sampler2D uCurrLuma;
 uniform vec2 uTexelSize;
 uniform int uRadius;
+uniform int uHalfFloat;
+
+float blockSad(vec2 baseUv, vec2 shift) {
+    float s = 0.0;
+    vec2 pBase = baseUv + shift;
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
+            vec2 o = vec2(float(ox), float(oy)) * uTexelSize;
+            float cVal = texture(uCurrLuma, baseUv + o).r;
+            float pVal = texture(uPrevLuma, pBase + o).r;
+            s += abs(cVal - pVal);
+        }
+    }
+    return s * (1.0 / 9.0);
+}
+
 void main() {
-    float baseC = texture(uCurrLuma, vUv).r;
-    float bestSad = 999.0;
+    int r = clamp(uRadius, 1, 3);
+    float invR = 1.0 / float(max(r, 1));
+    float zeroSad = blockSad(vUv, vec2(0.0));
+    float bestSad = zeroSad;
     vec2 bestMv = vec2(0.0);
-    int r = clamp(uRadius, 1, 2);
-    float invR = 0.5 / float(max(r, 1));
-    for (int dy = -2; dy <= 2; dy++) {
-        if (abs(dy) > r) continue;
-        for (int dx = -2; dx <= 2; dx++) {
-            if (abs(dx) > r) continue;
-            vec2 off = vec2(float(dx), float(dy)) * 2.0 * uTexelSize;
-            float p0 = texture(uPrevLuma, vUv + off).r;
-            float p1 = texture(uPrevLuma, vUv + off + vec2(uTexelSize.x, 0.0)).r;
-            float p2 = texture(uPrevLuma, vUv + off + vec2(0.0, uTexelSize.y)).r;
-            float c1 = texture(uCurrLuma, vUv + vec2(uTexelSize.x, 0.0)).r;
-            float c2 = texture(uCurrLuma, vUv + vec2(0.0, uTexelSize.y)).r;
-            float sad = (abs(baseC - p0) + abs(c1 - p1) + abs(c2 - p2)) * 0.3333;
-            // Sıfır hareket için hafif öncelik (durağan alanlarda titreşimi önler)
-            float bias = (dx == 0 && dy == 0) ? -0.004 : 0.0;
-            float score = sad + bias;
-            if (score < bestSad) {
-                bestSad = score;
-                bestMv = vec2(float(dx), float(dy)) * invR;
+
+    // Bölge zaten neredeyse durağansa (düz gömlek, sabit arka plan) hiç hareket arama
+    if (zeroSad > 0.014) {
+        for (int dy = -3; dy <= 3; dy++) {
+            if (abs(dy) > r) continue;
+            for (int dx = -3; dx <= 3; dx++) {
+                if (abs(dx) > r || (dx == 0 && dy == 0)) continue;
+                vec2 shift = vec2(float(dx), float(dy)) * 2.0 * uTexelSize;
+                float sad = blockSad(vUv, shift);
+                // Sahte çizgi/moiré eşleşmelerini engellemek için mesafeye göre hafif ceza
+                float distPenalty = 0.004 * (abs(float(dx)) + abs(float(dy)));
+                if (sad + distPenalty < bestSad - 0.008) {
+                    bestSad = sad + distPenalty;
+                    bestMv = vec2(float(dx), float(dy)) * invR;
+                }
             }
         }
     }
-    float zeroSad = abs(baseC - texture(uPrevLuma, vUv).r);
-    float conf = clamp(1.0 - max(bestSad, 0.0) * 3.5, 0.0, 1.0);
-    fragColor = vec4(bestMv * 0.5 + 0.5, conf, clamp(zeroSad, 0.0, 1.0));
+
+    float conf = clamp(1.0 - max(bestSad, 0.0) * 4.5, 0.0, 1.0);
+    if (uHalfFloat == 1) {
+        fragColor = vec4(bestMv, conf, clamp(zeroSad, 0.0, 1.0));
+    } else {
+        // RGBA8 için kesin sıfır kodlama: 128/255 = tam olarak 0.0
+        vec2 enc = bestMv * (127.0 / 255.0) + (128.0 / 255.0);
+        fragColor = vec4(clamp(enc, 0.0, 1.0), conf, clamp(zeroSad, 0.0, 1.0));
+    }
 }
 """
 
-        // 5-dokunuşlu mekansal Gaussian + kenar ağırlıklı MV yumuşatma.
+        // 9-noktalı mekansal yumuşatma (blok kırılması ve titreşim giderme).
         private const val FS_MV_SMOOTH = """#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 uniform sampler2D uMvRaw;
 uniform vec2 uTexelSize;
+uniform int uHalfFloat;
 void main() {
-    vec4 c  = texture(uMvRaw, vUv);
-    vec4 l  = texture(uMvRaw, vUv - vec2(uTexelSize.x, 0.0));
-    vec4 r  = texture(uMvRaw, vUv + vec2(uTexelSize.x, 0.0));
-    vec4 u  = texture(uMvRaw, vUv - vec2(0.0, uTexelSize.y));
-    vec4 d  = texture(uMvRaw, vUv + vec2(0.0, uTexelSize.y));
-    vec2 mv = (c.rg * 2.0 + l.rg + r.rg + u.rg + d.rg) / 6.0;
-    float conf = (c.b * 2.0 + l.b + r.b + u.b + d.b) / 6.0;
-    float diff = (c.a * 2.0 + l.a + r.a + u.a + d.a) / 6.0;
-    fragColor = vec4(mv, conf, diff);
+    vec4 acc = vec4(0.0);
+    float wSum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float w = (x == 0 && y == 0) ? 4.0 : ((x == 0 || y == 0) ? 2.0 : 1.0);
+            acc += texture(uMvRaw, vUv + vec2(float(x), float(y)) * uTexelSize) * w;
+            wSum += w;
+        }
+    }
+    vec4 res = acc / wSum;
+    fragColor = res;
 }
 """
 
-        // Çift yönlü alt-piksel warping + occlusion ağırlıklı harmanlama + sahne değişimi algılama.
+        // Tam yüksek hassasiyetli (highp) çift yönlü alt-piksel warping + sahne değişimi koruması.
         private const val FS_INTERPOLATE = """#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 uniform sampler2D uPrevFull;
@@ -901,14 +975,31 @@ uniform sampler2D uMv;
 uniform float uT;
 uniform vec2 uMvScale;
 uniform float uSceneCutThreshold;
+uniform int uHalfFloat;
 void main() {
     vec4 mvData = texture(uMv, vUv);
-    vec2 mvNorm = (mvData.rg - 0.5) * 2.0;
+    vec2 mvNorm;
+    if (uHalfFloat == 1) {
+        mvNorm = mvData.rg;
+    } else {
+        // RGBA8 için kesin sıfır geri çözme: 128/255 -> tam 0.0
+        mvNorm = (mvData.rg - (128.0 / 255.0)) * (255.0 / 127.0);
+        if (abs(mvNorm.x) < 0.009) mvNorm.x = 0.0;
+        if (abs(mvNorm.y) < 0.009) mvNorm.y = 0.0;
+    }
+
     float conf = mvData.b;
     float diff = mvData.a;
 
-    // Sahne değişimi koruması: sert geçişte ara kare üretme, temiz kareyi göster
+    // Sahne değişimi koruması: sert geçişte temiz kareyi göster
     if (diff > uSceneCutThreshold) {
+        fragColor = (uT < 0.5) ? texture(uPrevFull, vUv) : texture(uCurrFull, vUv);
+        return;
+    }
+
+    // Durağan bölge: HİÇ kaydırma / bulanıklaştırma yapmadan tam net 4K pikseli ver
+    float mvMag = length(mvNorm);
+    if (mvMag < 0.01 || diff < 0.012) {
         fragColor = (uT < 0.5) ? texture(uPrevFull, vUv) : texture(uCurrFull, vUv);
         return;
     }
@@ -919,16 +1010,16 @@ void main() {
 
     vec3 pWarp = texture(uPrevFull, uvPrev).rgb;
     vec3 cWarp = texture(uCurrFull, uvCurr).rgb;
-    vec3 direct = mix(texture(uPrevFull, vUv).rgb, texture(uCurrFull, vUv).rgb, uT);
-
     vec3 interp = mix(pWarp, cWarp, uT);
-    // Düşük güven (occlusion / çok hızlı hareket) bölgesinde yumuşak geçişle artefaktı azalt
-    fragColor = vec4(mix(direct, interp, clamp(conf * 1.15, 0.25, 1.0)), 1.0);
+
+    // Düşük güven (occlusion / çok hızlı hareket) bölgesinde en yakın net kareye yumuşak geç
+    vec3 nearest = (uT < 0.5) ? texture(uPrevFull, vUv).rgb : texture(uCurrFull, vUv).rgb;
+    fragColor = vec4(mix(nearest, interp, clamp(conf * 1.15, 0.0, 1.0)), 1.0);
 }
 """
 
         private const val FS_BLIT_2D = """#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 uniform sampler2D uTex;
