@@ -52,6 +52,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
@@ -207,7 +208,7 @@ private const val AGSL_SHARPEN_SHADER = """
         float blurMid = (lNW + lNE + lSW + lSE) * 0.25;
         float detail = (cL - blurFine) * 0.72 + (cL - blurMid) * 0.28;
 
-        float delta = clamp(detail * uSharpness * casWeight, -0.35, 0.35);
+        float delta = clamp(detail * uSharpness * casWeight, -0.55, 0.55);
         float3 outRgb = clamp(rgb + float3(delta), 0.0, 1.0);
         return half4(half3(outRgb), c.a);
     }
@@ -216,8 +217,27 @@ private const val AGSL_SHARPEN_SHADER = """
 private val fallbackPaintA = Paint()
 private val fallbackPaintB = Paint()
 private var usePaintA = true
-private var sharpenShader: Any? = null
-private val hasRenderEffect = WeakHashMap<TextureView, Boolean>()
+private var cachedSharpenLevel: Int = -1
+private var cachedSharpenEffect: androidx.compose.ui.graphics.RenderEffect? = null
+
+/**
+ * Keskinlik (0..100) değerine göre GPU RenderEffect üretir.
+ * Not: TextureView üzerine doğrudan setRenderEffect() bazı Samsung/Adreno sürücülerinde
+ * atlandığı için bu efekt Compose graphicsLayer { renderEffect = ... } katmanına uygulanır.
+ */
+internal fun buildSharpenRenderEffect(sharpness: Int): androidx.compose.ui.graphics.RenderEffect? {
+    val level = sharpness.coerceIn(0, 100)
+    if (level <= 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+    if (level == cachedSharpenLevel) return cachedSharpenEffect
+    val effect = runCatching {
+        val shader = RuntimeShader(AGSL_SHARPEN_SHADER)
+        shader.setFloatUniform("uSharpness", (level / 100f) * 5.2f)
+        RenderEffect.createRuntimeShaderEffect(shader, "contents").asComposeRenderEffect()
+    }.getOrNull()
+    cachedSharpenLevel = level
+    cachedSharpenEffect = effect
+    return effect
+}
 
 internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilters) {
     val previous = lastAppliedFilters[tv]
@@ -227,24 +247,10 @@ internal fun applyVideoFiltersToTextureView(tv: TextureView, filters: VideoFilte
         return
     }
     lastAppliedFilters[tv] = filters
-
-    // Keskinlik == 0 iken RenderEffect kapalı tutulur (sıfır donma / sıfır siyah ekran).
-    if (filters.sharpness > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        val ok = runCatching {
-            val shader = (sharpenShader as? RuntimeShader)
-                ?: RuntimeShader(AGSL_SHARPEN_SHADER).also { sharpenShader = it }
-            shader.setFloatUniform("uSharpness", (filters.sharpness / 100f) * 3.8f)
-            tv.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "contents"))
-            hasRenderEffect[tv] = true
-            true
-        }.getOrDefault(false)
-        if (!ok && hasRenderEffect[tv] == true && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching { tv.setRenderEffect(null) }
-            hasRenderEffect[tv] = false
-        }
-    } else if (hasRenderEffect[tv] == true && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    // Renk matrisi (parlaklık/kontrast/doygunluk/gama/ton) donanım LayerPaint ile uygulanır;
+    // keskinlik ise Compose graphicsLayer RenderEffect üzerinden uygulanır.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         runCatching { tv.setRenderEffect(null) }
-        hasRenderEffect[tv] = false
     }
 
     val colorDefault = filters.brightness == 0 && filters.saturation == 0 &&

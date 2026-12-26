@@ -54,7 +54,7 @@ data class RecentMedia(
 object RecentFiles {
     private const val PREFS_NAME = "muxmaster_recent_files"
     private const val KEY_ITEMS = "items"
-    private const val MAX_ITEMS = 12
+    private const val MAX_ITEMS = 100
     private const val WRITE_DEBOUNCE_MS = 450L
     private const val DUPLICATE_ADD_WINDOW_MS = 2_000L
 

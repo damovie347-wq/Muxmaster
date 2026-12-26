@@ -30,7 +30,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowForward
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Link
@@ -201,6 +208,7 @@ fun HomeScreen(
     var recents by remember { mutableStateOf<List<RecentMedia>>(emptyList()) }
     var thumbs by remember { mutableStateOf<Map<String, Bitmap>>(emptyMap()) }
     var durations by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var showAllHistory by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) { RecentFiles.load(context) }
@@ -523,7 +531,7 @@ fun HomeScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .clip(SHAPE_8)
-                                .clickable(onClick = onShowAllFiles)
+                                .clickable { showAllHistory = true }
                                 .padding(horizontal = 6.dp, vertical = 4.dp)
                         ) {
                             Text(
@@ -616,6 +624,85 @@ fun HomeScreen(
                                     color = DANGER_RED,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAllHistory) {
+        var historyQuery by remember { mutableStateOf("") }
+        val filtered = remember(recents, historyQuery) {
+            val q = historyQuery.trim().lowercase()
+            if (q.isEmpty()) recents else recents.filter { it.name.lowercase().contains(q) }
+        }
+        Dialog(
+            onDismissRequest = { showAllHistory = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = pal.bgTop
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .systemBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        IconButton(onClick = { showAllHistory = false }) {
+                            Icon(Icons.Filled.Close, contentDescription = "Kapat", tint = pal.title)
+                        }
+                        Text(
+                            text = "Tüm Geçmiş (${recents.size})",
+                            color = pal.title,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (recents.isNotEmpty()) {
+                            TextButton(onClick = onClearAll) {
+                                Text("Temizle", color = DANGER_RED, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = historyQuery,
+                        onValueChange = { historyQuery = it },
+                        singleLine = true,
+                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = pal.accentText) },
+                        placeholder = { Text("Geçmişte ara…", color = pal.accentText) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    if (filtered.isEmpty()) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text("Kayıt bulunamadı", color = pal.accentText, fontSize = 14.sp)
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(items = filtered, key = { it.uriString }) { item ->
+                                RecentRow(
+                                    pal = pal,
+                                    item = item,
+                                    thumbnail = thumbs[item.uriString],
+                                    durationMs = durations[item.uriString] ?: item.durationMs,
+                                    onOpen = {
+                                        showAllHistory = false
+                                        onOpenFile(it)
+                                    },
+                                    onRemove = onRemoveItem
                                 )
                             }
                         }

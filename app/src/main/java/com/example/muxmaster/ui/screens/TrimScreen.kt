@@ -105,6 +105,9 @@ import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.*
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -216,6 +219,7 @@ import com.example.muxmaster.ui.components.VideoCard
 import com.example.muxmaster.ui.components.VideoFilters
 import com.example.muxmaster.ui.components.VideoFiltersPanel
 import com.example.muxmaster.ui.components.applyVideoFiltersToTextureView
+import com.example.muxmaster.ui.components.buildSharpenRenderEffect
 import com.example.muxmaster.ui.components.loadSavedVideoFilters
 import com.example.muxmaster.ui.components.saveVideoFilters
 import com.example.muxmaster.ui.theme.*
@@ -8270,7 +8274,10 @@ private fun SingleOrFocusedPlayerContent(
                     videoWpx = holder.videoWpx,
                     videoHpx = holder.videoHpx,
                     mode = holder.scaleMode,
-                    modifier = Modifier.fillMaxSize().graphicsLayer { rotationZ = previewRotationDeg },
+                    modifier = Modifier.fillMaxSize().graphicsLayer {
+                        rotationZ = previewRotationDeg
+                        renderEffect = buildSharpenRenderEffect(holder.filters.sharpness)
+                    },
                     zoomProvider = { holder.zoom },
                     panXProvider = { holder.panX },
                     panYProvider = { holder.panY },
@@ -8664,53 +8671,124 @@ private fun SingleOrFocusedPlayerContent(
             modifier = Modifier.align(Alignment.Center)
         )
 
-        // 4) 3 Bölgeli Çift Tıklama Göstergesi (Sol: -10sn, Orta: Duraklat/Oynat, Sağ: +10sn)
+        // 4) YouTube tarzı akıcı 3 bölgeli çift tıklama animasyonu (dalga/chevron + yaylanma + yumuşak sönüm)
         val activeZone = doubleTapZone
-        if (activeZone != null) {
-            LaunchedEffect(doubleTapTick) {
-                delay(750)
+        LaunchedEffect(doubleTapTick, activeZone) {
+            if (activeZone != null) {
+                delay(720)
                 doubleTapZone = null
                 doubleTapAccumSec = 0
             }
+        }
+        val dtAlpha by animateFloatAsState(
+            targetValue = if (activeZone != null) 1f else 0f,
+            animationSpec = tween(durationMillis = if (activeZone != null) 120 else 220),
+            label = "dtAlpha"
+        )
+        val dtPulse = remember { androidx.compose.animation.core.Animatable(0f) }
+        LaunchedEffect(doubleTapTick) {
+            if (doubleTapZone != null) {
+                dtPulse.snapTo(0f)
+                dtPulse.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 480)
+                )
+            }
+        }
+        if (dtAlpha > 0.01f && activeZone != null) {
             when (activeZone) {
                 -1 -> {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .align(Alignment.CenterStart)
-                            .padding(start = 42.dp)
-                            .clip(RoundedCornerShape(28.dp))
-                            .background(Color(0xCC000000))
-                            .padding(horizontal = 20.dp, vertical = 12.dp)
+                            .fillMaxHeight()
+                            .fillMaxWidth(0.36f)
+                            .graphicsLayer { alpha = dtAlpha }
                     ) {
-                        Icon(Icons.Filled.FastRewind, null, tint = PlayerTurquoise, modifier = Modifier.size(28.dp))
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = "${doubleTapAccumSec} sn",
-                            color = Color.White,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Canvas(Modifier.fillMaxSize()) {
+                            val r = size.height * (0.48f + dtPulse.value * 0.28f)
+                            drawCircle(
+                                color = Color.White.copy(alpha = 0.14f * (1f - dtPulse.value * 0.45f)),
+                                radius = r,
+                                center = androidx.compose.ui.geometry.Offset(0f, size.height * 0.5f)
+                            )
+                        }
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.graphicsLayer {
+                                val bump = 1f + (1f - dtPulse.value) * 0.12f
+                                scaleX = bump
+                                scaleY = bump
+                            }
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
+                                for (idx in 2 downTo 0) {
+                                    val phase = ((dtPulse.value * 1.6f) - idx * 0.22f).coerceIn(0f, 1f)
+                                    val chevAlpha = 0.28f + 0.72f * kotlin.math.sin(phase * Math.PI).toFloat()
+                                    Icon(
+                                        Icons.Filled.FastRewind,
+                                        contentDescription = null,
+                                        tint = Color.White.copy(alpha = chevAlpha),
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "$doubleTapAccumSec",
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
                 1 -> {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
-                            .padding(end = 42.dp)
-                            .clip(RoundedCornerShape(28.dp))
-                            .background(Color(0xCC000000))
-                            .padding(horizontal = 20.dp, vertical = 12.dp)
+                            .fillMaxHeight()
+                            .fillMaxWidth(0.36f)
+                            .graphicsLayer { alpha = dtAlpha }
                     ) {
-                        Icon(Icons.Filled.FastForward, null, tint = PlayerTurquoise, modifier = Modifier.size(28.dp))
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = "+${doubleTapAccumSec} sn",
-                            color = Color.White,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Canvas(Modifier.fillMaxSize()) {
+                            val r = size.height * (0.48f + dtPulse.value * 0.28f)
+                            drawCircle(
+                                color = Color.White.copy(alpha = 0.14f * (1f - dtPulse.value * 0.45f)),
+                                radius = r,
+                                center = androidx.compose.ui.geometry.Offset(size.width, size.height * 0.5f)
+                            )
+                        }
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.graphicsLayer {
+                                val bump = 1f + (1f - dtPulse.value) * 0.12f
+                                scaleX = bump
+                                scaleY = bump
+                            }
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
+                                for (idx in 0..2) {
+                                    val phase = ((dtPulse.value * 1.6f) - idx * 0.22f).coerceIn(0f, 1f)
+                                    val chevAlpha = 0.28f + 0.72f * kotlin.math.sin(phase * Math.PI).toFloat()
+                                    Icon(
+                                        Icons.Filled.FastForward,
+                                        contentDescription = null,
+                                        tint = Color.White.copy(alpha = chevAlpha),
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "+$doubleTapAccumSec",
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
                 0 -> {
@@ -8718,15 +8796,21 @@ private fun SingleOrFocusedPlayerContent(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .align(Alignment.Center)
-                            .size(68.dp)
+                            .size(72.dp)
+                            .graphicsLayer {
+                                alpha = dtAlpha
+                                val pop = 0.85f + dtPulse.value * 0.22f
+                                scaleX = pop
+                                scaleY = pop
+                            }
                             .clip(CircleShape)
-                            .background(Color(0xCC000000))
+                            .background(Color(0x99000000))
                     ) {
                         Icon(
                             if (centerPlayState) Icons.Filled.PlayArrow else Icons.Filled.Pause,
                             contentDescription = null,
-                            tint = PlayerTurquoise,
-                            modifier = Modifier.size(38.dp)
+                            tint = Color.White,
+                            modifier = Modifier.size(40.dp)
                         )
                     }
                 }
