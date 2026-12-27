@@ -134,6 +134,7 @@ internal class DeviceCapabilityProfiler(private val context: Context) {
     fun getAvgGpuMs(): Float = emaGpuMs
 
     fun resetAdaptation() {
+        emaGpuMs = 0f
         adaptiveStep = 0
         consecutiveOverBudget = 0
         consecutiveUnderBudget = 0
