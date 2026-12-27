@@ -114,7 +114,7 @@ internal class DeviceCapabilityProfiler(private val context: Context) {
         if (emaGpuMs > highThreshold) {
             consecutiveOverBudget++
             consecutiveUnderBudget = 0
-            if (consecutiveOverBudget >= 8 && adaptiveStep < 3) {
+            if (consecutiveOverBudget >= 24 && adaptiveStep < 3) {
                 adaptiveStep++
                 consecutiveOverBudget = 0
             }

@@ -5679,6 +5679,7 @@ internal fun VideoSurface(
                             mv.bind(
                                 exoPlayer = player,
                                 settings = memcSettings,
+                                filters = filters,
                                 sourceFps = sourceFps,
                                 videoW = videoWpx,
                                 videoH = videoHpx,
@@ -5690,6 +5691,7 @@ internal fun VideoSurface(
                         mv.bind(
                             exoPlayer = player,
                             settings = memcSettings,
+                            filters = filters,
                             sourceFps = sourceFps,
                             videoW = videoWpx,
                             videoH = videoHpx,

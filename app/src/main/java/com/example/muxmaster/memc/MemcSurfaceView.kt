@@ -6,6 +6,7 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.media3.exoplayer.ExoPlayer
+import com.example.muxmaster.ui.components.VideoFilters
 
 /**
  * [ExoPlayer] donanım dekoderini [MemcGlEngine]'e sıfır-kopya (zero-copy) bağlayan
@@ -19,6 +20,7 @@ internal class MemcSurfaceView(context: Context) : SurfaceView(context), Surface
     private var engine: MemcGlEngine? = null
     private var attachedInputSurface: Surface? = null
     private var currentSettings: MemcSettings = MemcSettings()
+    private var currentFilters: VideoFilters = VideoFilters()
     private var currentSourceFps: Float = 30f
     private var currentVideoW: Int = 0
     private var currentVideoH: Int = 0
@@ -34,6 +36,7 @@ internal class MemcSurfaceView(context: Context) : SurfaceView(context), Surface
     fun bind(
         exoPlayer: ExoPlayer,
         settings: MemcSettings,
+        filters: VideoFilters = VideoFilters(),
         sourceFps: Float,
         videoW: Int,
         videoH: Int,
@@ -42,12 +45,14 @@ internal class MemcSurfaceView(context: Context) : SurfaceView(context), Surface
         val playerChanged = player !== exoPlayer
         player = exoPlayer
         currentSettings = settings
+        currentFilters = filters
         if (sourceFps.isFinite() && sourceFps >= 10f) currentSourceFps = sourceFps
         if (videoW > 0) currentVideoW = videoW
         if (videoH > 0) currentVideoH = videoH
         statusCallback = onStatus
 
         engine?.updateSettings(currentSettings)
+        engine?.updateFilters(currentFilters)
         engine?.updateSourceFps(currentSourceFps)
         engine?.updateVideoSize(currentVideoW, currentVideoH)
 
@@ -105,6 +110,7 @@ internal class MemcSurfaceView(context: Context) : SurfaceView(context), Surface
             }
         )
         engine = newEngine
+        newEngine.updateFilters(currentFilters)
         newEngine.start(
             initialSettings = currentSettings,
             initialSourceFps = currentSourceFps,
