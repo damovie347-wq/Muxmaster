@@ -3,6 +3,7 @@ package com.example.muxmaster.memc
 import android.content.Context
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import java.util.Locale
 import kotlin.math.max
 
@@ -14,9 +15,9 @@ import kotlin.math.max
  * Yalnızca görünmez hareket vektörü (MV) hesaplama ızgarası ölçeklenir.
  */
 internal data class MemcTierProfile(
-    val mvDivisor: Int,         // 4 = 1/4 ölçek, 6 = 1/6, 8 = 1/8, 12 = 1/12
-    val searchRadius: Int,      // 1 = 3x3, 2 = 5x5 (kaba/ince kademeli)
-    val smoothEnabled: Boolean, // MV mekansal yumuşatma geçişi
+    val motionLongSide: Int,    // hareket analizi ızgarasının uzun kenarı (piksel)
+    val coarseRadius: Int,      // kaba kademe arama yarıçapı (büyük hareket menzili)
+    val sharpSampling: Boolean, // kaydırılan piksellerde Catmull-Rom netlik koruması
     val bypassInterpolation: Boolean = false
 )
 
@@ -41,9 +42,9 @@ internal class DeviceCapabilityProfiler(private val context: Context) {
     }
 
     private var emaGpuMs: Float = 0f
-    private var adaptiveStep: Int = 0 // 0 = ideal, +1/+2/+3 = daha hafif moda kademeli iniş
-    private var consecutiveOverBudget: Int = 0
-    private var consecutiveUnderBudget: Int = 0
+    private var adaptiveStep: Int = 0 // 0 = ideal, +1/+2 = daha hafif moda kademeli iniş
+    private var calmWindows: Int = 0
+    private var lastPacingMs: Long = 0L
 
     fun classifyGpu(glRenderer: String?) {
         val raw = (glRenderer ?: "GPU").trim()
@@ -100,34 +101,30 @@ internal class DeviceCapabilityProfiler(private val context: Context) {
         }
     }
 
-    /**
-     * Canlı GPU kare süresini takip eder. Bütçe aşılırsa takılma/donma yaşatmadan
-     * otomatik olarak daha hafif MV ızgarasına geçer; cihaz rahatladığında geri yükselir.
-     */
-    fun recordFrameGpuTimeMs(gpuMs: Float, targetFps: Int) {
+    /** Yalnızca durum panelinde gösterilen kare işleme süresi. */
+    fun recordFrameGpuTimeMs(gpuMs: Float) {
         if (!gpuMs.isFinite() || gpuMs < 0f) return
-        emaGpuMs = if (emaGpuMs <= 0f) gpuMs else emaGpuMs * 0.85f + gpuMs * 0.15f
-        val budgetMs = (1000f / targetFps.coerceAtLeast(30)).coerceIn(6f, 22f)
-        val highThreshold = budgetMs * 0.78f
-        val lowThreshold = budgetMs * 0.42f
+        emaGpuMs = if (emaGpuMs <= 0f) gpuMs else emaGpuMs * 0.9f + gpuMs * 0.1f
+    }
 
-        if (emaGpuMs > highThreshold) {
-            consecutiveOverBudget++
-            consecutiveUnderBudget = 0
-            if (consecutiveOverBudget >= 24 && adaptiveStep < 3) {
-                adaptiveStep++
-                consecutiveOverBudget = 0
-            }
-        } else if (emaGpuMs < lowThreshold) {
-            consecutiveUnderBudget++
-            consecutiveOverBudget = 0
-            if (consecutiveUnderBudget >= 90 && adaptiveStep > 0) {
+    /**
+     * Gerçek yük ölçüsü: kaçırılan VSync oranı. Sürekli kaçırılıyorsa hareket analizi hafifletilir,
+     * uzun süre sorunsuz giderse geri yükseltilir.
+     */
+    fun recordPacing(missed: Int, total: Int) {
+        if (total <= 0) return
+        lastPacingMs = SystemClock.elapsedRealtime()
+        val ratio = missed.toFloat() / total
+        if (ratio > 0.12f) {
+            calmWindows = 0
+            if (adaptiveStep < 2) adaptiveStep++
+        } else if (ratio < 0.02f) {
+            if (++calmWindows >= 8 && adaptiveStep > 0) {
                 adaptiveStep--
-                consecutiveUnderBudget = 0
+                calmWindows = 0
             }
         } else {
-            consecutiveOverBudget = 0
-            consecutiveUnderBudget = 0
+            calmWindows = 0
         }
     }
 
@@ -136,26 +133,23 @@ internal class DeviceCapabilityProfiler(private val context: Context) {
     fun resetAdaptation() {
         emaGpuMs = 0f
         adaptiveStep = 0
-        consecutiveOverBudget = 0
-        consecutiveUnderBudget = 0
+        calmWindows = 0
     }
 
     /**
-     * Mevcut video çözünürlüğü, kalite tercihi ve ısı durumuna göre en iyi profili üretir.
-     * 4K'da çıktı çözünürlüğü daima tam 4K kalır; sadece MV arama ızgarası ayarlanır.
+     * Video çözünürlüğü, kalite tercihi ve ısı durumuna göre profil üretir.
+     * Profil YALNIZCA görünmez hareket analizini etkiler; görüntü çözünürlüğü düşürülmez.
      */
     fun selectProfile(
         videoWidth: Int,
         videoHeight: Int,
         quality: MemcQuality
     ): MemcTierProfile {
-        val pixels = max(videoWidth, 1) * max(videoHeight, 1)
-        val is4k = pixels >= 3000 * 1700
-        val is1080p = pixels >= 1600 * 900 && !is4k
+        val is4k = max(videoWidth, 1) * max(videoHeight, 1) >= 3000 * 1700
 
         val thermal = getThermalStatusCode()
         val thermalPenalty = when {
-            Build.VERSION.SDK_INT >= 29 && thermal >= PowerManager.THERMAL_STATUS_CRITICAL -> 3
+            Build.VERSION.SDK_INT >= 29 && thermal >= PowerManager.THERMAL_STATUS_CRITICAL -> 4
             Build.VERSION.SDK_INT >= 29 && thermal >= PowerManager.THERMAL_STATUS_SEVERE -> 2
             Build.VERSION.SDK_INT >= 29 && thermal >= PowerManager.THERMAL_STATUS_MODERATE -> 1
             else -> 0
@@ -167,34 +161,24 @@ internal class DeviceCapabilityProfiler(private val context: Context) {
             MemcQuality.LOW_HEAT -> 1
         }
 
-        // Taban kademe (0 = en yüksek kalite, 3 = ultra hafif, 4 = pasif bypass)
         val baseStep = when (gpuClass) {
-            GpuClass.FLAGSHIP -> if (is4k) 1 else 0
-            GpuClass.UPPER_MID -> when {
-                is4k -> 2       // Galaxy S10+ (Mali-G76 MP12): tam 4K çıktı + 1/8 luma-only SAD
-                is1080p -> 0    // 1080p'de 1/4 MV
-                else -> 0
-            }
-            GpuClass.MID_ENTRY -> when {
-                is4k -> 3       // Redmi Note 8 Pro (Mali-G76 MC4): 4K'da ultra hafif / güvenli geçiş
-                is1080p -> 2    // 1080p'de 1/8 luma-only SAD
-                else -> 1
-            }
+            GpuClass.FLAGSHIP -> 1
+            GpuClass.UPPER_MID -> 2
+            GpuClass.MID_ENTRY -> if (is4k) 3 else 2
         }
 
-        val step = (baseStep + qualityOffset + thermalPenalty + adaptiveStep).coerceIn(0, 4)
+        // Pasifteyken ölçüm yapılamaz: bir dakika sonra yeniden denenir
+        if (adaptiveStep > 0 && SystemClock.elapsedRealtime() - lastPacingMs > 60_000L) adaptiveStep = 0
 
-        return when (step) {
-            0 -> MemcTierProfile(mvDivisor = 4, searchRadius = 2, smoothEnabled = true)
-            1 -> MemcTierProfile(mvDivisor = 6, searchRadius = 2, smoothEnabled = true)
-            2 -> MemcTierProfile(mvDivisor = 8, searchRadius = 1, smoothEnabled = true)
-            3 -> MemcTierProfile(mvDivisor = 12, searchRadius = 1, smoothEnabled = false)
-            else -> MemcTierProfile(
-                mvDivisor = 12,
-                searchRadius = 1,
-                smoothEnabled = false,
-                bypassInterpolation = true
-            )
+        val raw = baseStep + qualityOffset + thermalPenalty + adaptiveStep
+        // Pasife geçiş yalnızca gerçek ısınma veya gerçek kare kaçırma varsa
+        val bypass = raw >= 4 && (thermalPenalty >= 2 || adaptiveStep > 0)
+
+        return when (raw.coerceIn(0, 3)) {
+            0 -> MemcTierProfile(640, 4, sharpSampling = true, bypassInterpolation = bypass)
+            1 -> MemcTierProfile(480, 4, sharpSampling = true, bypassInterpolation = bypass)
+            2 -> MemcTierProfile(384, 4, sharpSampling = true, bypassInterpolation = bypass)
+            else -> MemcTierProfile(320, 3, sharpSampling = false, bypassInterpolation = bypass)
         }
     }
 }

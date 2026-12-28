@@ -24,6 +24,8 @@ internal class MemcSurfaceView(context: Context) : SurfaceView(context), Surface
     private var currentSourceFps: Float = 30f
     private var currentVideoW: Int = 0
     private var currentVideoH: Int = 0
+    private var bufferW: Int = 0
+    private var bufferH: Int = 0
     private var statusCallback: ((MemcStatus) -> Unit)? = null
 
     init {
@@ -55,6 +57,7 @@ internal class MemcSurfaceView(context: Context) : SurfaceView(context), Surface
         engine?.updateFilters(currentFilters)
         engine?.updateSourceFps(currentSourceFps)
         engine?.updateVideoSize(currentVideoW, currentVideoH)
+        applyBufferSize()
 
         if (playerChanged) {
             attachedInputSurface?.let { s ->
@@ -71,6 +74,28 @@ internal class MemcSurfaceView(context: Context) : SurfaceView(context), Surface
             player = null
         }
         stopEngine()
+    }
+
+    /**
+     * Çıkış tamponu görünüm boyutunda değil videonun kendi çözünürlüğünde tutulur (ekran
+     * çözünürlüğüyle sınırlı). Ölçekleme, MEMC kapalıyken olduğu gibi donanım birleştiricisine
+     * bırakılır; yakınlaştırma / kırpma modlarında görüntü yumuşamaz.
+     */
+    private fun applyBufferSize() {
+        val w = currentVideoW
+        val h = currentVideoH
+        if (w <= 0 || h <= 0) return
+        val dm = resources.displayMetrics
+        val screenLong = maxOf(dm.widthPixels, dm.heightPixels).toFloat()
+        val screenShort = minOf(dm.widthPixels, dm.heightPixels).toFloat()
+        val scale = minOf(1f, screenLong / maxOf(w, h), screenShort / minOf(w, h))
+        val bw = (w * scale).toInt().coerceAtLeast(16)
+        val bh = (h * scale).toInt().coerceAtLeast(16)
+        if (bw != bufferW || bh != bufferH) {
+            bufferW = bw
+            bufferH = bh
+            holder.setFixedSize(bw, bh)
+        }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {

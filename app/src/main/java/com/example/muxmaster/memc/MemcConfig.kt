@@ -147,14 +147,8 @@ internal fun resolveTargetFps(
         MemcMode.OFF -> src.roundToInt()
         MemcMode.AUTO -> {
             when {
-                // 23.976 / 24 FPS: 120 Hz varsa 5x (120) yerine ısınma dengesi için 48 veya 60;
-                // 120 Hz ekranda 48 Hz (2x) / 72 Hz / 120 Hz tam kattır.
-                abs(src - 24f) < 1.5f || abs(src - 23.976f) < 1.5f -> {
-                    when {
-                        maxHz >= 115 -> 48
-                        else -> 60
-                    }
-                }
+                // 23.976 / 24 FPS -> 60: 120 Hz ekranda her kare tam 2 VSync kalır (48 eşit bölünmez)
+                abs(src - 24f) < 1.5f -> 60.coerceAtMost(maxHz)
                 // 25 FPS (PAL)
                 abs(src - 25f) < 1.0f -> 50
                 // 29.97 / 30 FPS -> 60 FPS (tam 2x)
