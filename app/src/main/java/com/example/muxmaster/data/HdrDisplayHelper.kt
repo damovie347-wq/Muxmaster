@@ -116,7 +116,8 @@ object HdrDisplayHelper {
             if (ci.colorTransfer == C.COLOR_TRANSFER_ST2084 || ci.colorTransfer == C.COLOR_TRANSFER_HLG) {
                 return true
             }
-            if (ci.hdrStaticInfo != null && ci.hdrStaticInfo!!.isNotEmpty()) {
+            val staticInfo = ci.hdrStaticInfo
+            if (staticInfo != null && staticInfo.isNotEmpty()) {
                 return true
             }
         }

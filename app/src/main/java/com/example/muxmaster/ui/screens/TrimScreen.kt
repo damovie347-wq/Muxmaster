@@ -6788,7 +6788,7 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
             // Cihazda donanımsal Dolby Vision desteği yoksa (ör. Samsung Galaxy S10+ / Tab S9),
             // Profile 7/8 gibi HDR10 geriye uyumlu akışlar için doğrudan HEVC Main10 donanım
             // dekoderine düşülür (siyah/mor ekran ve yazılım CPU yükü önlenir).
-            val hevcHw = orderedDecoderInfos(MimeTypes.VIDEO_HEVC, requiresSecure, requiresTunneling)
+            val hevcHw = orderedDecoderInfos(MimeTypes.VIDEO_H265, requiresSecure, requiresTunneling)
             if (hevcHw.isNotEmpty()) {
                 val dvInfos = orderedDecoderInfos(mimeType, requiresSecure, requiresTunneling)
                     .filter { info ->
