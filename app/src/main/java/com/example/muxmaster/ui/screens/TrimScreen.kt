@@ -2420,7 +2420,7 @@ internal object TrackDownloadManager {
                         .replace(invalidChars, "_")
                         .take(32)
                     val fileName = "${rawBase}_${safeTrack}.$ext"
-                    val tempDir = File(appCtx.cacheDir, "track_export").apply { mkdirs() }
+                    val tempDir = getPermanentWorkDir(appCtx)
                     val tempOut = File(tempDir, "export_${id}.$ext")
                     try {
                         if (!isSubtitle && !youtubeAudioUrl.isNullOrBlank()) {
@@ -2566,7 +2566,7 @@ internal object TrackDownloadManager {
                     val opusSupported = YouTubeResolver.isOpusSupported()
                     val candidates = quality.downloadCandidatePairs(audioPref, opusSupported)
 
-                    val tempDir = File(appCtx.cacheDir, "track_export").apply { mkdirs() }
+                    val tempDir = getPermanentWorkDir(appCtx)
                     var finalFileName = "${rawBase}_${safeQual}.mp4"
                     var finalMime = "video/mp4"
                     var rawVideo: File? = null
@@ -2761,9 +2761,14 @@ internal object TrackDownloadManager {
             .ifBlank { "MuxMaster_Video" }
             .take(64)
 
-        val tempDir = File(appCtx.cacheDir, "track_export").apply { mkdirs() }
-        val tempOut = File(tempDir, "export_${id}.$ext")
-        val metaFile = File(tempDir, "export_${id}.segments")
+        val directDir = getDirectDownloadsDirIfWritable()
+        val tempDir = directDir ?: getPermanentWorkDir(appCtx)
+        val tempOut = if (directDir != null) {
+            File(directDir, "${finalBase}.${ext}.part")
+        } else {
+            File(tempDir, "export_${id}.$ext")
+        }
+        val metaFile = File(getPermanentWorkDir(appCtx), "export_${id}.segments")
 
         if (isHttp) {
             launchGenericHttpJob(
@@ -2881,6 +2886,58 @@ internal object TrackDownloadManager {
         }
     }
 
+    private fun getPermanentWorkDir(appCtx: Context): File {
+        val extDir = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.let { File(it, "MuxMaster_tmp") }
+        val chosen = if (extDir != null && (extDir.exists() || extDir.mkdirs())) extDir
+        else File(appCtx.filesDir, "MuxMaster_tmp").apply { mkdirs() }
+        return chosen
+    }
+
+    private fun getDirectDownloadsDirIfWritable(): File? {
+        return runCatching {
+            @Suppress("DEPRECATION")
+            val dlDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "MuxMaster"
+            )
+            if (!dlDir.exists()) dlDir.mkdirs()
+            if (dlDir.exists() && dlDir.isDirectory && dlDir.canWrite()) {
+                val probe = File(dlDir, ".mx_write_test_${System.currentTimeMillis()}")
+                val ok = runCatching {
+                    probe.createNewFile() && probe.delete()
+                }.getOrDefault(false)
+                if (ok) dlDir else null
+            } else null
+        }.getOrNull()
+    }
+
+    private fun finalizeDownloadedFile(appCtx: Context, sourceFile: File, finalFileName: String, mimeType: String): String {
+        val dlDir = getDirectDownloadsDirIfWritable()
+        if (dlDir != null && sourceFile.parentFile?.absolutePath == dlDir.absolutePath) {
+            var target = File(dlDir, finalFileName)
+            if (target.exists() && target.absolutePath != sourceFile.absolutePath) {
+                val base = finalFileName.substringBeforeLast('.')
+                val extPart = finalFileName.substringAfterLast('.', "")
+                target = if (extPart.isNotEmpty()) File(dlDir, "${base}_${System.currentTimeMillis() % 10000}.$extPart")
+                else File(dlDir, "${base}_${System.currentTimeMillis() % 10000}")
+            }
+            if (sourceFile.renameTo(target)) {
+                runCatching {
+                    android.media.MediaScannerConnection.scanFile(
+                        appCtx,
+                        arrayOf(target.absolutePath),
+                        arrayOf(mimeType),
+                        null
+                    )
+                }
+                return "İndirilenler/MuxMaster/${target.name}"
+            }
+        }
+        saveToDownloads(appCtx, sourceFile, finalFileName, mimeType)
+        runCatching { sourceFile.delete() }
+        return "İndirilenler/MuxMaster/$finalFileName"
+    }
+
     private fun mimeForExt(ext: String): String = when (ext.lowercase(Locale.US)) {
         "mkv" -> "video/x-matroska"
         "webm" -> "video/webm"
@@ -2989,7 +3046,7 @@ internal object TrackDownloadManager {
                             cancelFlag = cancelFlag,
                             pauseFlag = pauseFlag,
                             extraHeaders = extraHeaders,
-                            maxWorkers = 6, // Serin & verimli tavan: 3–6 adaptif kalıcı bağlantı
+                            maxWorkers = 4, // Ultra-serin & stabil tavan: 2–4 adaptif kalıcı bağlantı
                             reportProgress = { done, total, speed, eta ->
                                 lastSavedDone = done
                                 if (total > 0L) lastSavedTotal = total
@@ -3041,13 +3098,16 @@ internal object TrackDownloadManager {
                     if (cancelFlag.get()) error("İptal edildi")
                     if (pauseFlag.get()) error("Duraklatıldı")
                     if (!activeOut.exists() || activeOut.length() == 0L) {
-                        error("Video dosyası oluşturulamadı (boş)")
+                        if (lastSavedDone > 0L) {
+                            error("İndirme tamamlandı ancak geçici dosya bulunamadı (depolama alanını kontrol edin)")
+                        } else {
+                            error("Video dosyası oluşturulamadı (boş)")
+                        }
                     }
                     val finalFileName = "${finalBase}.${ext}"
-                    saveToDownloads(appCtx, activeOut, finalFileName, mimeForExt(ext))
-                    runCatching { activeOut.delete() }
+                    val savedLoc = finalizeDownloadedFile(appCtx, activeOut, finalFileName, mimeForExt(ext))
                     runCatching { metaFile.delete() }
-                    "İndirilenler/MuxMaster/$finalFileName"
+                    savedLoc
                 }
 
                 jobs.remove(id)
@@ -3444,7 +3504,7 @@ internal object TrackDownloadManager {
             val doneFlag = java.util.concurrent.atomic.AtomicBoolean(false)
 
             // Adaptif ve termal dostu bağlantı kontrolü: 3 ile başla, yalnızca hız artıyorsa maxWorkers'a (6) çık
-            val startWorkers = minOf(3, maxWorkers).coerceAtLeast(1)
+            val startWorkers = minOf(2, maxWorkers).coerceAtLeast(1)
             val allowedWorkers = java.util.concurrent.atomic.AtomicInteger(startWorkers)
 
             coroutineScope {
@@ -3488,7 +3548,7 @@ internal object TrackDownloadManager {
                             if (stopped() || firstError.get() != null || queue.isEmpty()) return@async
 
                             java.io.RandomAccessFile(outFile, "rw").channel.use { channel ->
-                                val readBuf = ByteArray(512 * 1024)
+                                val readBuf = ByteArray(1024 * 1024)
                                 val byteBuf = java.nio.ByteBuffer.wrap(readBuf)
                                 while (!stopped() && firstError.get() == null) {
                                     val segIdx = queue.poll() ?: break
@@ -3540,7 +3600,7 @@ internal object TrackDownloadManager {
                                                         localPending += n
                                                         segProgress[segIdx] = written
                                                         // 512 KB yığın halinde atomik güncelleme: CPU önbellek çekişmesi & ısınma azalır
-                                                        if (localPending >= (512L * 1024L)) {
+                                                        if (localPending >= (1024L * 1024L)) {
                                                             downloadedBytes.addAndGet(localPending)
                                                             NetworkThroughputMeter.recordBytes(localPending)
                                                             localPending = 0L
@@ -3580,6 +3640,7 @@ internal object TrackDownloadManager {
                                         break
                                     }
                                 }
+                                runCatching { channel.force(false) }
                             }
                         }
                     }
@@ -3669,7 +3730,7 @@ internal object TrackDownloadManager {
             outFile = outFile,
             startedAt = startedAt,
             cancelFlag = cancelFlag,
-            maxWorkers = 3, // Çift video+ses indirmede toplam en fazla 6 serin bağlantı
+            maxWorkers = 2, // Çift video+ses indirmede toplam en fazla 4 ultra-serin bağlantı
             reportProgress = { done, total, _, _ ->
                 val prev = reported.getAndSet(done)
                 val delta = (done - prev).coerceAtLeast(0L)
@@ -3693,7 +3754,7 @@ internal object TrackDownloadManager {
             outFile = outFile,
             startedAt = startedAt,
             cancelFlag = cancelFlag,
-            maxWorkers = 6,
+            maxWorkers = 4,
             reportProgress = { done, total, speed, eta ->
                 val pct = if (total > 0L) ((done * 100f) / total.toFloat()).coerceIn(0f, 99.9f) else null
                 updateItem(id) {
@@ -3779,7 +3840,7 @@ internal object TrackDownloadManager {
             val outUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: error("İndirilenler klasörüne yazılamadı")
             resolver.openOutputStream(outUri)?.use { os ->
-                tempOut.inputStream().use { it.copyTo(os, bufferSize = 512 * 1024) }
+                tempOut.inputStream().use { it.copyTo(os, bufferSize = 1024 * 1024) }
             } ?: error("Çıkış akışı açılamadı")
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
