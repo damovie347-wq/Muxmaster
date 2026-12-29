@@ -18,6 +18,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Choreographer
 import android.view.Surface
+import androidx.media3.common.C
 import com.example.muxmaster.ui.components.VideoFilters
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -55,6 +56,9 @@ internal class MemcGlEngine(
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var supportsPresentationTime = false
     private var supportsHalfFloatFbo = false
+    private var hdrTransfer = 0
+    private var activeHdrEgl = false
+    private var useRgb10A2Frames = false
 
     // Giriş yüzeyi (MediaCodec -> GL_TEXTURE_EXTERNAL_OES)
     private var oesTexId = 0
@@ -177,9 +181,11 @@ internal class MemcGlEngine(
         initialWidth: Int,
         initialHeight: Int,
         initialSurfaceW: Int,
-        initialSurfaceH: Int
+        initialSurfaceH: Int,
+        initialHdrTransfer: Int = 0
     ) {
         settings = initialSettings
+        hdrTransfer = initialHdrTransfer
         sourceFps = if (initialSourceFps.isFinite() && initialSourceFps >= 10f) initialSourceFps else 0f
         videoW = initialWidth
         videoH = initialHeight
@@ -303,25 +309,56 @@ internal class MemcGlEngine(
                 return false
             }
 
-            val configAttribs = intArrayOf(
-                EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
-                EGL14.EGL_RED_SIZE, 8,
-                EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_ALPHA_SIZE, 0,
-                EGL14.EGL_DEPTH_SIZE, 0,
-                EGL14.EGL_STENCIL_SIZE, 0,
-                EGL14.EGL_NONE
-            )
+            val eglExts = EGL14.eglQueryString(eglDisplay, EGL14.EGL_EXTENSIONS) ?: ""
+            val wantPq = hdrTransfer == C.COLOR_TRANSFER_ST2084 &&
+                eglExts.contains("EGL_KHR_gl_colorspace") &&
+                eglExts.contains("EGL_EXT_gl_colorspace_bt2020_pq")
+            val wantHlg = hdrTransfer == C.COLOR_TRANSFER_HLG &&
+                eglExts.contains("EGL_KHR_gl_colorspace") &&
+                eglExts.contains("EGL_EXT_gl_colorspace_bt2020_hlg")
+            val wantHdr = wantPq || wantHlg
+
             val configs = arrayOfNulls<EGLConfig>(1)
             val numConfigs = IntArray(1)
-            if (!EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0) ||
-                numConfigs[0] == null
-            ) {
-                failToPassThrough("GLES 3.0 config yok")
-                return false
+            var eglConfig: EGLConfig? = null
+            var chosen10Bit = false
+            if (wantHdr) {
+                val hdrConfigAttribs = intArrayOf(
+                    EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
+                    EGL14.EGL_RED_SIZE, 10,
+                    EGL14.EGL_GREEN_SIZE, 10,
+                    EGL14.EGL_BLUE_SIZE, 10,
+                    EGL14.EGL_ALPHA_SIZE, 2,
+                    EGL14.EGL_DEPTH_SIZE, 0,
+                    EGL14.EGL_STENCIL_SIZE, 0,
+                    EGL14.EGL_NONE
+                )
+                if (EGL14.eglChooseConfig(eglDisplay, hdrConfigAttribs, 0, configs, 0, 1, numConfigs, 0) &&
+                    numConfigs[0] != null
+                ) {
+                    eglConfig = configs[0]
+                    chosen10Bit = true
+                }
             }
-            val eglConfig = configs[0]!!
+            if (eglConfig == null) {
+                val configAttribs = intArrayOf(
+                    EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
+                    EGL14.EGL_RED_SIZE, 8,
+                    EGL14.EGL_GREEN_SIZE, 8,
+                    EGL14.EGL_BLUE_SIZE, 8,
+                    EGL14.EGL_ALPHA_SIZE, 0,
+                    EGL14.EGL_DEPTH_SIZE, 0,
+                    EGL14.EGL_STENCIL_SIZE, 0,
+                    EGL14.EGL_NONE
+                )
+                if (!EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0) ||
+                    numConfigs[0] == null
+                ) {
+                    failToPassThrough("GLES 3.0 config yok")
+                    return false
+                }
+                eglConfig = configs[0]
+            }
 
             val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
             eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
@@ -330,8 +367,30 @@ internal class MemcGlEngine(
                 return false
             }
 
-            val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
-            eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, outputSurface, surfaceAttribs, 0)
+            val hdrColorspace = when {
+                wantPq -> EGL_GL_COLORSPACE_BT2020_PQ_EXT
+                wantHlg -> EGL_GL_COLORSPACE_BT2020_HLG_EXT
+                else -> 0
+            }
+            if (hdrColorspace != 0) {
+                val hdrSurfaceAttribs = intArrayOf(
+                    EGL_GL_COLORSPACE_KHR, hdrColorspace,
+                    EGL14.EGL_NONE
+                )
+                eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, outputSurface, hdrSurfaceAttribs, 0)
+                if (eglSurface != EGL14.EGL_NO_SURFACE) {
+                    activeHdrEgl = true
+                    useRgb10A2Frames = chosen10Bit
+                } else {
+                    Log.w(tag, "HDR EGL colorspace failed, falling back to default surface")
+                }
+            }
+            if (eglSurface == EGL14.EGL_NO_SURFACE) {
+                val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
+                eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, outputSurface, surfaceAttribs, 0)
+                activeHdrEgl = false
+                useRgb10A2Frames = false
+            }
             if (eglSurface == EGL14.EGL_NO_SURFACE) {
                 failToPassThrough("EGL surface oluşturulamadı")
                 return false
@@ -352,7 +411,7 @@ internal class MemcGlEngine(
 
             val renderer = GLES30.glGetString(GLES30.GL_RENDERER)
             profiler.classifyGpu(renderer)
-            Log.d(tag, "MEMC GL ready: gpu=$renderer class=${profiler.gpuClass} halfFloat=$supportsHalfFloatFbo")
+            Log.d(tag, "MEMC GL ready: gpu=$renderer class=${profiler.gpuClass} halfFloat=$supportsHalfFloatFbo hdr=$activeHdrEgl rgb10a2=$useRgb10A2Frames transfer=$hdrTransfer")
 
             // Giriş OES texture + SurfaceTexture (MediaCodec donanım hedefi)
             val oesArr = IntArray(1)
@@ -853,16 +912,32 @@ internal class MemcGlEngine(
         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
     }
 
-    private fun createTex(w: Int, h: Int, halfFloat: Boolean = false, mipmap: Boolean = false): Tex {
+    private fun createTex(
+        w: Int,
+        h: Int,
+        halfFloat: Boolean = false,
+        mipmap: Boolean = false,
+        rgb10a2: Boolean = false
+    ): Tex {
         val arr = IntArray(1)
         GLES30.glGenTextures(1, arr, 0)
         val id = arr[0]
         bindTex2D(0, id)
+        val internalFmt = when {
+            halfFloat -> GLES30.GL_RGBA16F
+            rgb10a2 -> GLES30.GL_RGB10_A2
+            else -> GLES30.GL_RGBA8
+        }
+        val type = when {
+            halfFloat -> GLES30.GL_HALF_FLOAT
+            rgb10a2 -> GLES30.GL_UNSIGNED_INT_2_10_10_10_REV
+            else -> GLES30.GL_UNSIGNED_BYTE
+        }
         GLES30.glTexImage2D(
             GLES30.GL_TEXTURE_2D, 0,
-            if (halfFloat) GLES30.GL_RGBA16F else GLES30.GL_RGBA8,
+            internalFmt,
             w, h, 0, GLES30.GL_RGBA,
-            if (halfFloat) GLES30.GL_HALF_FLOAT else GLES30.GL_UNSIGNED_BYTE,
+            type,
             null
         )
         GLES30.glTexParameteri(
@@ -899,7 +974,18 @@ internal class MemcGlEngine(
             if (old == null || old.w != w || old.h != h) {
                 deleteFrameResources()
             }
-            while (slots.size < ringSize) slots.add(Slot(createTex(w, h)))
+            while (slots.size < ringSize) {
+                val fullTex = if (activeHdrEgl && useRgb10A2Frames) {
+                    runCatching { createTex(w, h, rgb10a2 = true) }
+                        .getOrElse {
+                            useRgb10A2Frames = false
+                            createTex(w, h, halfFloat = supportsHalfFloatFbo)
+                        }
+                } else {
+                    createTex(w, h)
+                }
+                slots.add(Slot(fullTex))
+            }
 
             val long = profile.motionLongSide
             val mw = ((if (w >= h) long else long * w / h) / 4 * 4).coerceAtLeast(64)
@@ -1064,6 +1150,9 @@ internal class MemcGlEngine(
 
     private companion object {
         const val IDLE_STOP_NS = 500_000_000L
+        const val EGL_GL_COLORSPACE_KHR = 0x309D
+        const val EGL_GL_COLORSPACE_BT2020_PQ_EXT = 0x3340
+        const val EGL_GL_COLORSPACE_BT2020_HLG_EXT = 0x3540
         const val GLOBAL_GRID = 33 // MemcShaders.GLOBAL_COST / GLOBAL_PICK ile aynı olmalı
         val REGULARIZE_STEPS = floatArrayOf(8f, 4f, 2f, 1f)
     }

@@ -168,6 +168,25 @@ object HdrDisplayHelper {
     }
 
     /**
+     * EGL / MediaCodec için etkili HDR transfer fonksiyonunu döndürür:
+     * - [C.COLOR_TRANSFER_ST2084] (HDR10, HDR10+, DV P7/P8/P4/P9)
+     * - [C.COLOR_TRANSFER_HLG] (HLG)
+     * - 0 (SDR veya geriye uyumlu olmayan DV P5)
+     */
+    fun resolveHdrTransfer(format: Format?): Int {
+        if (format == null) return 0
+        val ci = format.colorInfo
+        if (ci != null) {
+            if (ci.colorTransfer == C.COLOR_TRANSFER_ST2084) return C.COLOR_TRANSFER_ST2084
+            if (ci.colorTransfer == C.COLOR_TRANSFER_HLG) return C.COLOR_TRANSFER_HLG
+            val staticInfo = ci.hdrStaticInfo
+            if (staticInfo != null && staticInfo.isNotEmpty()) return C.COLOR_TRANSFER_ST2084
+        }
+        if (isBackwardCompatibleDolbyVisionHevc(format)) return C.COLOR_TRANSFER_ST2084
+        return 0
+    }
+
+    /**
      * Verilen video içeriği ve cihaz ekran yeteneklerine göre en doğru pencere renk modunu döner.
      * - HDR video + HDR destekli ekran -> ActivityInfo.COLOR_MODE_HDR
      * - SDR video veya SDR ekran -> ActivityInfo.COLOR_MODE_DEFAULT

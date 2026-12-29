@@ -24,6 +24,7 @@ internal class MemcSurfaceView(context: Context) : SurfaceView(context), Surface
     private var currentSourceFps: Float = 30f
     private var currentVideoW: Int = 0
     private var currentVideoH: Int = 0
+    private var currentHdrTransfer: Int = 0
     private var bufferW: Int = 0
     private var bufferH: Int = 0
     private var statusCallback: ((MemcStatus) -> Unit)? = null
@@ -42,16 +43,24 @@ internal class MemcSurfaceView(context: Context) : SurfaceView(context), Surface
         sourceFps: Float,
         videoW: Int,
         videoH: Int,
+        hdrTransfer: Int = 0,
         onStatus: ((MemcStatus) -> Unit)?
     ) {
         val playerChanged = player !== exoPlayer
+        val hdrChanged = hdrTransfer != currentHdrTransfer
         player = exoPlayer
         currentSettings = settings
         currentFilters = filters
         if (sourceFps.isFinite() && sourceFps >= 10f) currentSourceFps = sourceFps
         if (videoW > 0) currentVideoW = videoW
         if (videoH > 0) currentVideoH = videoH
+        currentHdrTransfer = hdrTransfer
         statusCallback = onStatus
+
+        if (hdrChanged && engine != null && holder.surface.isValid) {
+            startEngine(holder.surface, holder.surfaceFrame.width(), holder.surfaceFrame.height())
+            return
+        }
 
         engine?.updateSettings(currentSettings)
         engine?.updateFilters(currentFilters)
@@ -142,7 +151,8 @@ internal class MemcSurfaceView(context: Context) : SurfaceView(context), Surface
             initialWidth = currentVideoW,
             initialHeight = currentVideoH,
             initialSurfaceW = width,
-            initialSurfaceH = height
+            initialSurfaceH = height,
+            initialHdrTransfer = currentHdrTransfer
         )
     }
 

@@ -6833,14 +6833,47 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
             return MediaCodecAdapter.Factory { configuration ->
                 if (MimeTypes.isVideo(configuration.format.sampleMimeType)) {
                     runCatching {
-                        // Qualcomm / MediaTek / Xiaomi OEM yapay keskinleştirme ve PQ filtrelerini kapat
-                        configuration.mediaFormat.setInteger("vendor.qti-ext-dec-image-enhancement.enable", 0)
-                        configuration.mediaFormat.setInteger("vendor.mtk-ext-vdec-pq.enable", 0)
-                        configuration.mediaFormat.setInteger("vendor.mtk.pq.enable", 0)
-                        configuration.mediaFormat.setInteger("vendor.xiaomi.video.enhance", 0)
-                        configuration.mediaFormat.setInteger("vendor.miui.video.pq", 0)
                         val isFormatHdr = HdrDisplayHelper.isFormatHdr(configuration.format) ||
                             HdrDisplayHelper.isMediaFormatHdr(configuration.mediaFormat)
+                        // Yalnızca SDR içerikte OEM yapay keskinleştirme filtrelerini kapat;
+                        // HDR içerikte Qualcomm/Exynos/MTK donanım PQ & HDR10+ metaveri hattına dokunma.
+                        if (!isFormatHdr) {
+                            configuration.mediaFormat.setInteger("vendor.qti-ext-dec-image-enhancement.enable", 0)
+                            configuration.mediaFormat.setInteger("vendor.mtk-ext-vdec-pq.enable", 0)
+                            configuration.mediaFormat.setInteger("vendor.mtk.pq.enable", 0)
+                            configuration.mediaFormat.setInteger("vendor.xiaomi.video.enhance", 0)
+                            configuration.mediaFormat.setInteger("vendor.miui.video.pq", 0)
+                        } else {
+                            // Eksik BT.2020 / Limited range / PQ(ST2084) etiketleri bazı MKV remux'larda
+                            // SurfaceFlinger'ın siyahları ezmesine ve görüntüyü solgunlaştırmasına yol açar.
+                            // Mevcut etiketler ASLA ezilmez, yalnızca eksikse tamamlanır.
+                            val mf = configuration.mediaFormat
+                            val effTransfer = HdrDisplayHelper.resolveHdrTransfer(configuration.format)
+                            if (effTransfer == C.COLOR_TRANSFER_ST2084 || effTransfer == C.COLOR_TRANSFER_HLG) {
+                                if (!mf.containsKey(android.media.MediaFormat.KEY_COLOR_STANDARD)) {
+                                    mf.setInteger(
+                                        android.media.MediaFormat.KEY_COLOR_STANDARD,
+                                        android.media.MediaFormat.COLOR_STANDARD_BT2020
+                                    )
+                                }
+                                if (!mf.containsKey(android.media.MediaFormat.KEY_COLOR_TRANSFER)) {
+                                    mf.setInteger(
+                                        android.media.MediaFormat.KEY_COLOR_TRANSFER,
+                                        if (effTransfer == C.COLOR_TRANSFER_HLG) {
+                                            android.media.MediaFormat.COLOR_TRANSFER_HLG
+                                        } else {
+                                            android.media.MediaFormat.COLOR_TRANSFER_ST2084
+                                        }
+                                    )
+                                }
+                                if (!mf.containsKey(android.media.MediaFormat.KEY_COLOR_RANGE)) {
+                                    mf.setInteger(
+                                        android.media.MediaFormat.KEY_COLOR_RANGE,
+                                        android.media.MediaFormat.COLOR_RANGE_LIMITED
+                                    )
+                                }
+                            }
+                        }
                         // Cihazda donanımsal Dolby Vision desteği yoksa ve akış geriye uyumlu olmayan
                         // DV Profile 5 (IPTPQc2) ise API 31+ üzerinde donanımsal SDR ton eşleme talep et.
                         if (Build.VERSION.SDK_INT >= 31 &&
@@ -6985,6 +7018,7 @@ internal fun VideoSurface(
     allowSurfaceView: Boolean = true,
     filters: VideoFilters = VideoFilters(),
     isHdrContent: Boolean = false,
+    hdrTransfer: Int = 0,
     memcSettings: MemcSettings = MemcSettings(),
     sourceFps: Float = 0f,
     onMemcStatus: ((MemcStatus) -> Unit)? = null,
@@ -7077,20 +7111,7 @@ internal fun VideoSurface(
             }
         }
 
-        if (memcSettings.isEnabled && isHdrContent && onMemcStatus != null) {
-            SideEffect {
-                onMemcStatus(
-                    MemcStatus(
-                        active = false,
-                        fallbackReason = "HDR renk koruması (doğrudan donanım)"
-                    )
-                )
-            }
-        }
-        // MemcGlEngine 8-bit RGB888 EGL yüzeyi kullandığı için HDR içerikte devreye girerse
-        // 10-bit PQ/HLG renk hacmini 8-bit SDR'ye düşürür. HDR içerikte doğrudan donanım
-        // SurfaceView overlay yolu korunur.
-        if (memcSettings.isEnabled && !isHdrContent) {
+        if (memcSettings.isEnabled) {
             key("memc_gpu_surface") {
                 AndroidView(
                     factory = { ctx ->
@@ -7102,6 +7123,7 @@ internal fun VideoSurface(
                                 sourceFps = sourceFps,
                                 videoW = videoWpx,
                                 videoH = videoHpx,
+                                hdrTransfer = hdrTransfer,
                                 onStatus = onMemcStatus
                             )
                         }
@@ -7114,6 +7136,7 @@ internal fun VideoSurface(
                             sourceFps = sourceFps,
                             videoW = videoWpx,
                             videoH = videoHpx,
+                            hdrTransfer = hdrTransfer,
                             onStatus = onMemcStatus
                         )
                     },
@@ -7146,6 +7169,12 @@ internal fun VideoSurface(
                         if (sv.tag !== player) {
                             sv.tag = player
                             player.setVideoSurfaceView(sv)
+                        }
+                        if (Build.VERSION.SDK_INT >= 35) {
+                            runCatching {
+                                val method = sv.javaClass.getMethod("setDesiredHdrHeadroom", java.lang.Float.TYPE)
+                                method.invoke(sv, if (isHdrContent) 5.0f else 1.0f)
+                            }
                         }
                     },
                     onRelease = { sv ->
@@ -8274,6 +8303,7 @@ internal class SlotPlayerHolder(
     var buffering: Boolean by mutableStateOf(true)
     var errorText: String? by mutableStateOf(null)
     var isHdrContent: Boolean by mutableStateOf(false)
+    var hdrTransfer: Int by mutableIntStateOf(0)
     private var retriedOnceOnError: Boolean = false
     private var remoteRetryCount: Int = 0
     private var remoteFallbackStage: Int = 0
@@ -8402,8 +8432,10 @@ internal class SlotPlayerHolder(
                     (0 until g.length).firstOrNull { g.isTrackSelected(it) }?.let { g.getTrackFormat(it) }
                 }
                 ?: player.videoFormat
+            val effFmt = selectedVideoFormat ?: player.videoFormat
             isHdrContent = HdrDisplayHelper.isFormatHdr(selectedVideoFormat) ||
                 HdrDisplayHelper.isFormatHdr(player.videoFormat)
+            hdrTransfer = HdrDisplayHelper.resolveHdrTransfer(effFmt)
             // Ölçüm (yalnızca logcat): hangi kodek ve HDR profili geldi.
             runCatching {
                 val v = selectedVideoFormat ?: player.videoFormat
@@ -8713,8 +8745,12 @@ internal class SlotPlayerHolder(
             decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?
         ) {
             val hdr = HdrDisplayHelper.isFormatHdr(format)
+            val tr = HdrDisplayHelper.resolveHdrTransfer(format)
             if (hdr != isHdrContent) {
                 isHdrContent = hdr
+            }
+            if (tr != hdrTransfer) {
+                hdrTransfer = tr
             }
             PlayerPerf.log(
                 "videoInput=" + format.sampleMimeType +
@@ -8765,6 +8801,7 @@ internal class SlotPlayerHolder(
             player.clearMediaItems()
         }
         isHdrContent = false
+        hdrTransfer = 0
         retriedOnceOnError = false
         remoteRetryCount = 0
         remoteFallbackStage = 0
@@ -10033,6 +10070,7 @@ private fun SingleOrFocusedPlayerContent(
                     allowSurfaceView = allowSurface,
                     filters = holder.filters,
                     isHdrContent = holder.isHdrContent,
+                    hdrTransfer = holder.hdrTransfer,
                     memcSettings = holder.memcSettings,
                     sourceFps = holder.frameClock.fps,
                     onMemcStatus = { st -> holder.memcStatus = st },
@@ -11729,6 +11767,7 @@ private fun MultiGridVideoCell(
             allowSurfaceView = ((holder.scaleMode == ScaleMode.FIT || holder.scaleMode == ScaleMode.STRETCH) && holder.filters.isDefault) || holder.isHdrContent,
             filters = holder.filters,
             isHdrContent = holder.isHdrContent,
+            hdrTransfer = holder.hdrTransfer,
             modifier = Modifier.fillMaxSize()
         )
 
