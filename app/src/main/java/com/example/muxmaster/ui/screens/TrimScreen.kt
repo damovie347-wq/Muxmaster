@@ -188,6 +188,7 @@ import com.example.muxmaster.data.DriveStreamResolver
 import com.example.muxmaster.data.InputAccess
 import com.example.muxmaster.data.LoopbackStreamProxy
 import com.example.muxmaster.data.FrameClock
+import com.example.muxmaster.data.HdrDisplayHelper
 import com.example.muxmaster.data.MediaCache
 import com.example.muxmaster.data.PlayerPerf
 import com.example.muxmaster.data.ScrubSeeker
@@ -6781,8 +6782,26 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
     // Donanım (VPU) dekoderlerini her zaman yazılım (CPU) dekoderlerinin önüne al:
     // c2.android.* / OMX.google.* yazılım dekoderleri CPU'yu yakar ve cihazı ısıtır.
     // Sıralama ve listeleme [orderedDecoderInfos] içinde ÖNBELLEKLENİR (binder çağrısı yok).
+    val displaySupportsDv = HdrDisplayHelper.deviceSupportsDolbyVision(context)
     val hwFirstSelector = MediaCodecSelector { mimeType, requiresSecure, requiresTunneling ->
-        orderedDecoderInfos(mimeType, requiresSecure, requiresTunneling)
+        if (mimeType == MimeTypes.VIDEO_DOLBY_VISION && !displaySupportsDv) {
+            // Cihazda donanımsal Dolby Vision desteği yoksa (ör. Samsung Galaxy S10+ / Tab S9),
+            // Profile 7/8 gibi HDR10 geriye uyumlu akışlar için doğrudan HEVC Main10 donanım
+            // dekoderine düşülür (siyah/mor ekran ve yazılım CPU yükü önlenir).
+            val hevcHw = orderedDecoderInfos(MimeTypes.VIDEO_HEVC, requiresSecure, requiresTunneling)
+            if (hevcHw.isNotEmpty()) {
+                val dvInfos = orderedDecoderInfos(mimeType, requiresSecure, requiresTunneling)
+                    .filter { info ->
+                        val n = info.name.lowercase(Locale.US)
+                        info.hardwareAccelerated && !info.softwareOnly && !PlayerPerf.isSoftwareDecoderName(n)
+                    }
+                hevcHw + dvInfos
+            } else {
+                orderedDecoderInfos(mimeType, requiresSecure, requiresTunneling)
+            }
+        } else {
+            orderedDecoderInfos(mimeType, requiresSecure, requiresTunneling)
+        }
     }
     val syncState = PlayerSyncState(context)
     val renderers = object : DefaultRenderersFactory(context) {
@@ -6820,10 +6839,30 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
                         configuration.mediaFormat.setInteger("vendor.mtk.pq.enable", 0)
                         configuration.mediaFormat.setInteger("vendor.xiaomi.video.enhance", 0)
                         configuration.mediaFormat.setInteger("vendor.miui.video.pq", 0)
+                        val isFormatHdr = HdrDisplayHelper.isFormatHdr(configuration.format) ||
+                            HdrDisplayHelper.isMediaFormatHdr(configuration.mediaFormat)
+                        // Cihazda donanımsal Dolby Vision desteği yoksa ve akış geriye uyumlu olmayan
+                        // DV Profile 5 (IPTPQc2) ise API 31+ üzerinde donanımsal SDR ton eşleme talep et.
+                        if (Build.VERSION.SDK_INT >= 31 &&
+                            !displaySupportsDv &&
+                            HdrDisplayHelper.isDolbyVisionProfile5(configuration.format)
+                        ) {
+                            configuration.mediaFormat.setInteger(
+                                android.media.MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                                android.media.MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                            )
+                        }
                         if (!isMultiView) {
-                            // Yüksek hızda (4x/6x/8x) kare atlamasını önlemek için gerçek zamanlı VPU önceliği ve yüksek saat hızı.
                             configuration.mediaFormat.setInteger(android.media.MediaFormat.KEY_PRIORITY, 0)
-                            configuration.mediaFormat.setInteger(android.media.MediaFormat.KEY_OPERATING_RATE, 240)
+                            // Normal 1x 4K HDR oynatmada VPU'yu 240 Hz saat hızına kilitlemek gereksiz
+                            // ısı ve pil tüketimi üretir; sadece gerçek kare hızını veya makul bir tavanı kullan.
+                            val fr = configuration.format.frameRate
+                            val opRate = when {
+                                isFormatHdr && fr.isFinite() && fr > 0f -> fr.roundToInt().coerceIn(30, 120)
+                                isFormatHdr -> 60
+                                else -> 240
+                            }
+                            configuration.mediaFormat.setInteger(android.media.MediaFormat.KEY_OPERATING_RATE, opRate)
                         }
                     }
                 }
@@ -6945,6 +6984,7 @@ internal fun VideoSurface(
     panYProvider: () -> Float = { 0f },
     allowSurfaceView: Boolean = true,
     filters: VideoFilters = VideoFilters(),
+    isHdrContent: Boolean = false,
     memcSettings: MemcSettings = MemcSettings(),
     sourceFps: Float = 0f,
     onMemcStatus: ((MemcStatus) -> Unit)? = null,
@@ -7037,7 +7077,20 @@ internal fun VideoSurface(
             }
         }
 
-        if (memcSettings.isEnabled) {
+        if (memcSettings.isEnabled && isHdrContent && onMemcStatus != null) {
+            SideEffect {
+                onMemcStatus(
+                    MemcStatus(
+                        active = false,
+                        fallbackReason = "HDR renk koruması (doğrudan donanım)"
+                    )
+                )
+            }
+        }
+        // MemcGlEngine 8-bit RGB888 EGL yüzeyi kullandığı için HDR içerikte devreye girerse
+        // 10-bit PQ/HLG renk hacmini 8-bit SDR'ye düşürür. HDR içerikte doğrudan donanım
+        // SurfaceView overlay yolu korunur.
+        if (memcSettings.isEnabled && !isHdrContent) {
             key("memc_gpu_surface") {
                 AndroidView(
                     factory = { ctx ->
@@ -8343,11 +8396,24 @@ internal class SlotPlayerHolder(
         }
         override fun onTracksChanged(t: Tracks) {
             tracks = t
-            isHdrContent = ColorInfo.isTransferHdr(player.videoFormat?.colorInfo)
-            // Ölçüm (yalnızca logcat): hangi kodek geldi.
+            val selectedVideoFormat = t.groups
+                .firstOrNull { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }
+                ?.let { g ->
+                    (0 until g.length).firstOrNull { g.isTrackSelected(it) }?.let { g.getTrackFormat(it) }
+                }
+                ?: player.videoFormat
+            isHdrContent = HdrDisplayHelper.isFormatHdr(selectedVideoFormat) ||
+                HdrDisplayHelper.isFormatHdr(player.videoFormat)
+            // Ölçüm (yalnızca logcat): hangi kodek ve HDR profili geldi.
             runCatching {
-                val v = player.videoFormat
-                if (v != null) PlayerPerf.log("video=" + v.sampleMimeType + " codecs=" + v.codecs)
+                val v = selectedVideoFormat ?: player.videoFormat
+                if (v != null) {
+                    PlayerPerf.log(
+                        "video=" + v.sampleMimeType +
+                            " codecs=" + v.codecs +
+                            " hdr=" + HdrDisplayHelper.describeFormatHdr(v)
+                    )
+                }
             }
             // Kare hızı konteynerden gelir (Format.frameRate): ücretsiz bilgi.
             // Kare çözme, thumbnail üretme veya ek okuma gerekmez.
@@ -8641,6 +8707,22 @@ internal class SlotPlayerHolder(
     }
 
     private val analyticsListener = object : AnalyticsListener {
+        override fun onVideoInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime,
+            format: Format,
+            decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?
+        ) {
+            val hdr = HdrDisplayHelper.isFormatHdr(format)
+            if (hdr != isHdrContent) {
+                isHdrContent = hdr
+            }
+            PlayerPerf.log(
+                "videoInput=" + format.sampleMimeType +
+                    " codecs=" + format.codecs +
+                    " hdr=" + HdrDisplayHelper.describeFormatHdr(format)
+            )
+        }
+
         override fun onVideoDecoderInitialized(
             eventTime: AnalyticsListener.EventTime,
             decoderName: String,
@@ -9392,11 +9474,19 @@ fun StreamPlayerScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
+    // Video gerçekten HDR (HDR10 / HDR10+ / HLG / Dolby Vision) ise ve cihaz ekranı HDR
+    // destekliyorsa pencereyi COLOR_MODE_HDR moduna al; SDR videoda COLOR_MODE_DEFAULT koru.
+    // Böylece HDR videolar solgunlaşmadan ve siyahlar ezilmeden gerçek dinamik aralığıyla
+    // oynarken, SDR videoların rengi ve güç tüketimi değişmez.
+    val anyHdrActive = holders.values.any { it.isHdrContent }
+    LaunchedEffect(anyHdrActive) {
         if (Build.VERSION.SDK_INT >= 26) {
-            // Varsayılan renk modunu koru: COLOR_MODE_HDR zorlaması birçok tablet/OLED ekranda
-            // düşük parlaklıkta HDR -> SDR ton eşlemesini devre dışı bırakıp karanlık sahneleri karartır.
-            context.findActivity()?.window?.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
+            val targetColorMode = HdrDisplayHelper.resolveWindowColorMode(context, anyHdrActive)
+            context.findActivity()?.window?.let { w ->
+                if (w.colorMode != targetColorMode) {
+                    w.colorMode = targetColorMode
+                }
+            }
         }
     }
 
@@ -9908,17 +9998,15 @@ private fun SingleOrFocusedPlayerContent(
         if (!isCastingActive) {
             // Not: orientationKey KULLANILMAZ; böylece telefonu yan/dik çevirirken SurfaceView
             // yok edilip yeniden oluşturulmaz ve 0 ms'de anında döner!
-            var useTextureForSession by remember(holder.slotId) {
-                mutableStateOf(!holder.filters.isDefault)
-            }
-            val isZoomActive by remember(holder) {
-                derivedStateOf { abs(holder.zoom - 1f) > 0.01f }
-            }
-            LaunchedEffect(holder.filters.isDefault, isZoomActive) {
-                if (!holder.filters.isDefault || isZoomActive) {
-                    useTextureForSession = true
-                }
-            }
+            val hasColorMatrixFilter = holder.filters.brightness != 0 ||
+                holder.filters.saturation != 0 ||
+                holder.filters.contrast != 0 ||
+                holder.filters.gamma != 0 ||
+                holder.filters.hue != 0
+            // TextureView yalnızca gerçekten renk matrisi filtresi aktifken kullanılır.
+            // Zoom/pan zaten graphicsLayer ile SurfaceView üzerinde donanımsal çalıştığı için
+            // TextureView'a geçilmez; HDR videolarda da Hardware Composer overlay yolu korunur.
+            val allowSurface = !hasColorMatrixFilter || holder.isHdrContent
             key(holder.slotId) {
                 VideoSurface(
                     player = holder.player,
@@ -9928,18 +10016,23 @@ private fun SingleOrFocusedPlayerContent(
                     mode = holder.scaleMode,
                     modifier = Modifier.fillMaxSize().graphicsLayer {
                         rotationZ = previewRotationDeg
-                        renderEffect = buildSharpenRenderEffect(
-                            sharpness = holder.filters.sharpness,
-                            viewWidth = size.width,
-                            videoWidth = holder.videoWpx.toFloat(),
-                            density = density
-                        )
+                        renderEffect = if (holder.isHdrContent) {
+                            null
+                        } else {
+                            buildSharpenRenderEffect(
+                                sharpness = holder.filters.sharpness,
+                                viewWidth = size.width,
+                                videoWidth = holder.videoWpx.toFloat(),
+                                density = density
+                            )
+                        }
                     },
                     zoomProvider = { holder.zoom },
                     panXProvider = { holder.panX },
                     panYProvider = { holder.panY },
-                    allowSurfaceView = !useTextureForSession,
+                    allowSurfaceView = allowSurface,
                     filters = holder.filters,
+                    isHdrContent = holder.isHdrContent,
                     memcSettings = holder.memcSettings,
                     sourceFps = holder.frameClock.fps,
                     onMemcStatus = { st -> holder.memcStatus = st },
@@ -11633,8 +11726,9 @@ private fun MultiGridVideoCell(
             videoWpx = holder.videoWpx,
             videoHpx = holder.videoHpx,
             mode = holder.scaleMode,
-            allowSurfaceView = (holder.scaleMode == ScaleMode.FIT || holder.scaleMode == ScaleMode.STRETCH) && holder.filters.isDefault,
+            allowSurfaceView = ((holder.scaleMode == ScaleMode.FIT || holder.scaleMode == ScaleMode.STRETCH) && holder.filters.isDefault) || holder.isHdrContent,
             filters = holder.filters,
+            isHdrContent = holder.isHdrContent,
             modifier = Modifier.fillMaxSize()
         )
 
