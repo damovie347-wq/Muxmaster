@@ -2423,40 +2423,286 @@ internal object TrackDownloadManager {
         jobs[id] = job
     }
 
+    fun startGenericVideoDownload(
+        ctx: Context,
+        sourceUri: Uri,
+        sourceTitle: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+        totalDurationMs: Long = 0L
+    ) {
+        val appCtx = ctx.applicationContext
+        ensureNotifSetup(appCtx)
+        val id = "vid_${System.currentTimeMillis()}_${sourceUri.hashCode().and(0xFFFF)}"
+        val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        cancelledIds[id] = cancelFlag
+
+        val rawTitle = sourceTitle?.takeIf { it.isNotBlank() && it != "Video" }
+            ?: runCatching { resolveDisplayName(appCtx, sourceUri) }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: sourceUri.lastPathSegment?.substringAfterLast('/')?.substringBefore('?')?.takeIf { it.isNotBlank() }
+            ?: "Video"
+        val displayTitle = rawTitle.take(40)
+
+        val initState = TrackDownloadState(id = id, title = "Video: $displayTitle")
+        downloads.add(initState)
+        postProgressNotif(initState, force = true)
+
+        val job = scope.launch {
+            val startedAt = System.currentTimeMillis()
+            val result = runCatching {
+                val invalidChars = Regex("[\\\\/:*?\"<>|]+")
+                val origUrl = sourceUri.toString()
+                val scheme = sourceUri.scheme?.lowercase(Locale.US) ?: ""
+                val isHttp = scheme == "http" || scheme == "https"
+
+                val resolvedDownloadUrl = if (isHttp &&
+                    DriveStreamResolver.isGoogleDriveUrl(origUrl) &&
+                    !origUrl.contains("googleusercontent.com", ignoreCase = true)
+                ) {
+                    val driveId = DriveStreamResolver.extractDriveFileId(origUrl)
+                    if (driveId != null) {
+                        "https://drive.usercontent.google.com/download?id=$driveId&export=download&confirm=t"
+                    } else origUrl
+                } else origUrl
+
+                val knownExts = setOf("mp4", "mkv", "avi", "webm", "mov", "flv", "ts", "m4v", "wmv", "3gp", "mpg", "mpeg")
+                val urlExt = resolvedDownloadUrl.substringBefore('?').substringBefore('#')
+                    .substringAfterLast('.', "").lowercase(Locale.US)
+                    .takeIf { it in knownExts }
+                val titleExt = rawTitle.substringAfterLast('.', "").lowercase(Locale.US)
+                    .takeIf { it in knownExts }
+                var ext = titleExt ?: urlExt ?: "mp4"
+
+                val tempDir = File(appCtx.cacheDir, "track_export").apply { mkdirs() }
+                var tempOut = File(tempDir, "export_${id}.$ext")
+                var finalBase = rawTitle.substringBeforeLast('.')
+                    .replace(invalidChars, "_")
+                    .trim()
+                    .ifBlank { "MuxMaster_Video" }
+                    .take(64)
+
+                try {
+                    if (isHttp) {
+                        val isHls = detectHlsSource(resolvedDownloadUrl, extraHeaders)
+                        val isDash = resolvedDownloadUrl.contains(".mpd", ignoreCase = true)
+                        if (isHls || isDash) {
+                            ext = "mp4"
+                            val hlsOut = File(tempDir, "export_${id}.mp4")
+                            tempOut = hlsOut
+                            val args = mutableListOf("-nostdin", "-y", "-threads", "1")
+                            if (extraHeaders.isNotEmpty()) {
+                                val hdrStr = extraHeaders.entries.joinToString("\r\n") { "${it.key}: ${it.value}" } + "\r\n"
+                                args += listOf("-headers", hdrStr)
+                            }
+                            args += listOf(
+                                "-i", resolvedDownloadUrl,
+                                "-c:v", "copy", "-c:a", "copy",
+                                "-movflags", "+faststart",
+                                hlsOut.absolutePath
+                            )
+                            runFfmpegAsync(id, args.toTypedArray(), totalDurationMs, startedAt, cancelFlag, null)
+                        } else {
+                            val meta = downloadDirectHttpFast(
+                                id = id,
+                                urlStr = resolvedDownloadUrl,
+                                outFile = tempOut,
+                                startedAt = startedAt,
+                                cancelFlag = cancelFlag,
+                                extraHeaders = extraHeaders,
+                                maxWorkers = 12,
+                                reportProgress = { done, total, speed, eta ->
+                                    val pct = if (total > 0L) ((done * 100f) / total.toFloat()).coerceIn(0f, 99.9f) else null
+                                    updateItem(id) {
+                                        it.copy(
+                                            progressPct = pct,
+                                            downloadedBytes = done,
+                                            networkBytes = done,
+                                            speedBytesPerSec = speed,
+                                            etaSeconds = eta
+                                        )
+                                    }
+                                }
+                            )
+                            if (!meta.suggestedFileName.isNullOrBlank()) {
+                                val dispExt = meta.suggestedFileName.substringAfterLast('.', "")
+                                    .lowercase(Locale.US)
+                                    .takeIf { it in knownExts }
+                                if (dispExt != null) ext = dispExt
+                                val dispBase = meta.suggestedFileName.substringBeforeLast('.')
+                                    .replace(invalidChars, "_")
+                                    .trim()
+                                    .take(64)
+                                if (dispBase.isNotBlank()) finalBase = dispBase
+                            } else if (meta.contentType != null) {
+                                val ct = meta.contentType.lowercase(Locale.US)
+                                when {
+                                    ct.contains("matroska") -> ext = "mkv"
+                                    ct.contains("webm") -> ext = "webm"
+                                    ct.contains("x-msvideo") || ct.contains("avi") -> ext = "avi"
+                                    ct.contains("quicktime") -> ext = "mov"
+                                    ct.contains("mp4") -> ext = "mp4"
+                                }
+                            }
+                        }
+                    } else {
+                        val real = InputAccess.realPath(appCtx, sourceUri)
+                        val inputStream = if (real != null && File(real).exists()) {
+                            File(real).inputStream()
+                        } else {
+                            appCtx.contentResolver.openInputStream(sourceUri)
+                                ?: error("Video dosyası okunamadı")
+                        }
+                        val totalBytes = if (real != null && File(real).exists()) {
+                            File(real).length()
+                        } else {
+                            runCatching {
+                                appCtx.contentResolver.openAssetFileDescriptor(sourceUri, "r")?.use { it.length } ?: -1L
+                            }.getOrDefault(-1L)
+                        }
+                        val tracker = SpeedTracker(startedAt)
+                        inputStream.use { inp ->
+                            java.io.BufferedOutputStream(tempOut.outputStream(), 512 * 1024).use { out ->
+                                val buf = ByteArray(512 * 1024)
+                                var done = 0L
+                                var lastUi = 0L
+                                while (!cancelFlag.get()) {
+                                    val n = inp.read(buf)
+                                    if (n <= 0) break
+                                    out.write(buf, 0, n)
+                                    done += n
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastUi >= 250L) {
+                                        lastUi = now
+                                        val speed = tracker.sample(now, done)
+                                        val pct = if (totalBytes > 0L) ((done * 100f) / totalBytes.toFloat()).coerceIn(0f, 99.9f) else null
+                                        val eta = if (totalBytes > done && speed > 1024L) ((totalBytes - done) / speed).coerceAtLeast(1L) else null
+                                        updateItem(id) {
+                                            it.copy(
+                                                progressPct = pct,
+                                                downloadedBytes = done,
+                                                networkBytes = done,
+                                                speedBytesPerSec = speed,
+                                                etaSeconds = eta
+                                            )
+                                        }
+                                    }
+                                }
+                                out.flush()
+                            }
+                        }
+                    }
+
+                    if (cancelFlag.get()) error("İptal edildi")
+                    if (!tempOut.exists() || tempOut.length() == 0L) {
+                        error("Video dosyası oluşturulamadı (boş)")
+                    }
+                    val finalMime = when (ext.lowercase(Locale.US)) {
+                        "mkv" -> "video/x-matroska"
+                        "webm" -> "video/webm"
+                        "avi" -> "video/x-msvideo"
+                        "mov" -> "video/quicktime"
+                        "ts" -> "video/mp2t"
+                        else -> "video/mp4"
+                    }
+                    val finalFileName = "${finalBase}.${ext}"
+                    saveToDownloads(appCtx, tempOut, finalFileName, finalMime)
+                    "İndirilenler/MuxMaster/$finalFileName"
+                } finally {
+                    runCatching { tempOut.delete() }
+                }
+            }
+
+            jobs.remove(id)
+            sessionIds.remove(id)
+            if (cancelFlag.get()) {
+                cancelledIds.remove(id)
+                return@launch
+            }
+            cancelledIds.remove(id)
+
+            result.onSuccess { savedLoc ->
+                withContext(Dispatchers.Main) {
+                    updateItem(id) {
+                        it.copy(progressPct = 100f, isFinished = true, savedLocation = savedLoc)
+                    }
+                    Toast.makeText(appCtx, "Kaydedildi: $savedLoc", Toast.LENGTH_LONG).show()
+                }
+                delay(7_000L)
+                withContext(Dispatchers.Main) {
+                    downloads.removeAll { it.id == id && it.isFinished }
+                }
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Video indirilemedi"
+                withContext(Dispatchers.Main) {
+                    updateItem(id) {
+                        it.copy(isFinished = true, errorText = msg)
+                    }
+                    Toast.makeText(appCtx, "İndirme hatası: $msg", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        jobs[id] = job
+    }
+
+    private class SpeedTracker(private val startedAt: Long, private val windowMs: Long = 3_000L) {
+        private val samples = java.util.ArrayDeque<Pair<Long, Long>>()
+        private var emaSpeed = 0.0
+
+        @Synchronized
+        fun sample(now: Long, totalBytes: Long): Long {
+            samples.addLast(now to totalBytes)
+            while (samples.size > 2 && now - samples.first().first > windowMs) {
+                samples.removeFirst()
+            }
+            val oldest = samples.firstOrNull()
+            val instant = if (oldest != null && now - oldest.first >= 300L) {
+                ((totalBytes - oldest.second).coerceAtLeast(0L) * 1000.0) / (now - oldest.first).toDouble()
+            } else {
+                val elapsed = (now - startedAt).coerceAtLeast(300L).toDouble()
+                (totalBytes * 1000.0) / elapsed
+            }
+            emaSpeed = if (emaSpeed <= 0.0 || instant <= 0.0) {
+                instant
+            } else if (instant > emaSpeed * 1.4 || instant < emaSpeed * 0.4) {
+                // Hızlı yükselişte çabuk yakala, anlık mikro düşüşlerde yumuşat
+                emaSpeed * 0.50 + instant * 0.50
+            } else {
+                emaSpeed * 0.65 + instant * 0.35
+            }
+            return emaSpeed.toLong().coerceAtLeast(0L)
+        }
+    }
+
+    private data class HttpDownloadMeta(
+        val suggestedFileName: String? = null,
+        val contentType: String? = null
+    )
+
     private class CombinedCounter {
         val bytes = java.util.concurrent.atomic.AtomicLong(0L)
         val totalExpected = java.util.concurrent.atomic.AtomicLong(0L)
         val knownSources = java.util.concurrent.ConcurrentHashMap<Int, Long>()
-        val windowSamples = java.util.ArrayDeque<Pair<Long, Long>>()
+        @Volatile var tracker: SpeedTracker? = null
     }
 
     private val combinedCounters = java.util.concurrent.ConcurrentHashMap<String, CombinedCounter>()
 
     private fun reportCombinedBytes(id: String, startedAt: Long, delta: Long, sourceExpected: Pair<Int, Long>) {
         val cc = combinedCounters.getOrPut(id) { CombinedCounter() }
+        if (cc.tracker == null) {
+            synchronized(cc) {
+                if (cc.tracker == null) cc.tracker = SpeedTracker(startedAt)
+            }
+        }
         if (sourceExpected.second > 0L) {
             cc.knownSources[sourceExpected.first] = sourceExpected.second
             cc.totalExpected.set(cc.knownSources.values.sum())
         }
         val totalDone = cc.bytes.addAndGet(delta)
         val now = System.currentTimeMillis()
-        val speed: Long
-        synchronized(cc.windowSamples) {
-            cc.windowSamples.addLast(now to totalDone)
-            while (cc.windowSamples.size > 2 && now - cc.windowSamples.first().first > 2000L) {
-                cc.windowSamples.removeFirst()
-            }
-            val oldest = cc.windowSamples.firstOrNull()
-            speed = if (oldest != null && now - oldest.first >= 250L) {
-                ((totalDone - oldest.second).coerceAtLeast(0L) * 1000L) / (now - oldest.first)
-            } else {
-                val elapsed = (now - startedAt).coerceAtLeast(500L)
-                (totalDone * 1000L) / elapsed
-            }
-        }
+        val speed = cc.tracker?.sample(now, totalDone) ?: 0L
         val exp = cc.totalExpected.get()
         val pct = if (exp > 0L) ((totalDone * 100f) / exp.toFloat()).coerceIn(0f, 99.9f) else null
-        val eta = if (exp > totalDone && speed > 1024L) (exp - totalDone) / speed else null
+        val eta = if (exp > totalDone && speed > 1024L) ((exp - totalDone) / speed).coerceAtLeast(1L) else null
         updateItem(id) {
             it.copy(
                 progressPct = pct,
@@ -2468,140 +2714,384 @@ internal object TrackDownloadManager {
         }
     }
 
-    private fun downloadDirectHttpRaw(
+    private fun openHttpConnectionWithRedirects(
+        urlStr: String,
+        userAgent: String,
+        sendYoutubeReferer: Boolean,
+        extraHeaders: Map<String, String> = emptyMap(),
+        rangeHeader: String? = null,
+        maxRedirects: Int = 8
+    ): Pair<java.net.HttpURLConnection, String> {
+        var currentUrl = urlStr
+        for (hop in 0..maxRedirects) {
+            val conn = (java.net.URL(currentUrl).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 12_000
+                readTimeout = 25_000
+                instanceFollowRedirects = false
+                useCaches = false
+                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("Connection", "keep-alive")
+                if (sendYoutubeReferer) {
+                    setRequestProperty("Referer", "https://www.youtube.com/")
+                    setRequestProperty("Origin", "https://www.youtube.com")
+                }
+                extraHeaders.forEach { (k, v) ->
+                    val lk = k.lowercase(Locale.US)
+                    if (lk != "range" && lk != "host" && lk != "accept-encoding" && lk != "connection") {
+                        setRequestProperty(k, v)
+                    }
+                }
+                if (rangeHeader != null) setRequestProperty("Range", rangeHeader)
+            }
+            val code = conn.responseCode
+            if (code == java.net.HttpURLConnection.HTTP_MOVED_PERM ||
+                code == java.net.HttpURLConnection.HTTP_MOVED_TEMP ||
+                code == java.net.HttpURLConnection.HTTP_SEE_OTHER ||
+                code == 307 || code == 308
+            ) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) error("Yönlendirme adresi boş (HTTP $code)")
+                currentUrl = java.net.URL(java.net.URL(currentUrl), loc).toString()
+                continue
+            }
+            return conn to currentUrl
+        }
+        error("Çok fazla yönlendirme")
+    }
+
+    private fun parseContentDispositionFilename(header: String?): String? {
+        if (header.isNullOrBlank()) return null
+        val utf8Match = Regex("""filename\*\s*=\s*UTF-8''([^;\r\n]+)""", RegexOption.IGNORE_CASE).find(header)
+        if (utf8Match != null) {
+            return runCatching { java.net.URLDecoder.decode(utf8Match.groupValues[1].trim(), "UTF-8") }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+        }
+        val plainMatch = Regex("""filename\s*=\s*"?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE).find(header)
+        return plainMatch?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
+    }
+
+    private fun extractDriveConfirmUrl(html: String, baseUrl: String): String? {
+        val actionMatch = Regex("""action="([^"]+)"""").find(html)
+        if (actionMatch != null) {
+            val action = actionMatch.groupValues[1].replace("&amp;", "&")
+            val inputs = Regex("""<input[^>]+name="([^"]+)"[^>]+value="([^"]*)"""").findAll(html)
+                .map { "${java.net.URLEncoder.encode(it.groupValues[1], "UTF-8")}=${java.net.URLEncoder.encode(it.groupValues[2], "UTF-8")}" }
+                .joinToString("&")
+            if (inputs.isNotBlank()) {
+                val sep = if (action.contains('?')) '&' else '?'
+                return "$action$sep$inputs"
+            }
+        }
+        val confirmMatch = Regex("""confirm=([0-9A-Za-z_-]+)""").find(html)
+        if (confirmMatch != null) {
+            val sep = if (baseUrl.contains('?')) '&' else '?'
+            return "${baseUrl}${sep}confirm=${confirmMatch.groupValues[1]}"
+        }
+        return null
+    }
+
+    private suspend fun downloadDirectHttpFast(
+        id: String,
+        urlStr: String,
+        outFile: File,
+        startedAt: Long,
+        cancelFlag: java.util.concurrent.atomic.AtomicBoolean,
+        extraHeaders: Map<String, String> = emptyMap(),
+        maxWorkers: Int = 12,
+        reportProgress: (done: Long, total: Long, speed: Long, eta: Long?) -> Unit
+    ): HttpDownloadMeta {
+        System.setProperty("http.keepAlive", "true")
+        System.setProperty("http.maxConnections", "32")
+
+        val ua = extraHeaders.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+            ?: if (DriveStreamResolver.isGoogleDriveUrl(urlStr)) DriveStreamResolver.DEFAULT_USER_AGENT
+            else YouTubeResolver.userAgentForStreamUrl(urlStr)
+        val needRef = YouTubeResolver.needsYoutubeReferer(urlStr)
+
+        var resolvedUrl = urlStr
+        var total = -1L
+        var supportsRange = false
+        var suggestedName: String? = null
+        var contentType: String? = null
+
+        // Probe once to resolve redirects, file size, Range support, and Drive confirm HTML
+        for (probeAttempt in 0 until 2) {
+            val (probeConn, finalUrl) = openHttpConnectionWithRedirects(
+                urlStr = resolvedUrl,
+                userAgent = ua,
+                sendYoutubeReferer = needRef,
+                extraHeaders = extraHeaders,
+                rangeHeader = "bytes=0-0"
+            )
+            resolvedUrl = finalUrl
+            try {
+                val rc = probeConn.responseCode
+                contentType = probeConn.contentType
+                suggestedName = parseContentDispositionFilename(probeConn.getHeaderField("Content-Disposition"))
+                if (rc == 206) {
+                    supportsRange = true
+                    val cr = probeConn.getHeaderField("Content-Range")
+                    total = cr?.substringAfterLast('/')?.trim()?.toLongOrNull() ?: -1L
+                    break
+                } else if (rc in 200..299) {
+                    if (probeAttempt == 0 &&
+                        contentType?.contains("text/html", ignoreCase = true) == true &&
+                        DriveStreamResolver.isGoogleDriveUrl(resolvedUrl)
+                    ) {
+                        val html = probeConn.inputStream.bufferedReader().use { it.readText().take(64_000) }
+                        val confirmUrl = extractDriveConfirmUrl(html, resolvedUrl)
+                        if (!confirmUrl.isNullOrBlank()) {
+                            resolvedUrl = confirmUrl
+                            continue
+                        }
+                    }
+                    total = probeConn.contentLengthLong
+                    val acceptRanges = probeConn.getHeaderField("Accept-Ranges")
+                    supportsRange = acceptRanges?.contains("bytes", ignoreCase = true) == true && total > 0L
+                    break
+                } else {
+                    error("HTTP $rc")
+                }
+            } finally {
+                probeConn.disconnect()
+            }
+        }
+
+        val minParallelSize = 4L shl 20 // 4 MB
+        if (supportsRange && total >= minParallelSize) {
+            val workers = when {
+                total < (16L shl 20) -> minOf(4, maxWorkers)
+                total < (64L shl 20) -> minOf(6, maxWorkers)
+                total < (256L shl 20) -> minOf(8, maxWorkers)
+                else -> maxWorkers
+            }.coerceAtLeast(1)
+
+            // Large work-stealing segments (8–32 MB) keep TCP windows saturated without stop-and-go resets
+            val segSize = (total / (workers * 3L)).coerceIn(8L shl 20, 32L shl 20)
+
+            java.io.RandomAccessFile(outFile, "rw").use { raf ->
+                raf.setLength(total)
+            }
+
+            val nextStart = java.util.concurrent.atomic.AtomicLong(0L)
+            val downloadedBytes = java.util.concurrent.atomic.AtomicLong(0L)
+            val firstError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+            val tracker = SpeedTracker(startedAt)
+            val doneFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+
+            coroutineScope {
+                val reporter = launch(Dispatchers.IO) {
+                    while (!doneFlag.get() && !cancelFlag.get()) {
+                        val done = downloadedBytes.get()
+                        val now = System.currentTimeMillis()
+                        val speed = tracker.sample(now, done)
+                        val eta = if (total > done && speed > 1024L) {
+                            ((total - done) / speed).coerceAtLeast(1L)
+                        } else null
+                        reportProgress(done, total, speed, eta)
+                        delay(250L)
+                    }
+                }
+
+                try {
+                    val workerJobs = (0 until workers).map {
+                        async(Dispatchers.IO) {
+                            java.io.RandomAccessFile(outFile, "rw").channel.use { channel ->
+                                val readBuf = ByteArray(512 * 1024)
+                                val byteBuf = java.nio.ByteBuffer.wrap(readBuf)
+                                while (!cancelFlag.get() && firstError.get() == null) {
+                                    val segStart = nextStart.getAndAdd(segSize)
+                                    if (segStart >= total) break
+                                    val segEnd = minOf(segStart + segSize - 1L, total - 1L)
+                                    var written = 0L
+                                    val segTotal = segEnd - segStart + 1L
+                                    var lastErr: Throwable? = null
+
+                                    for (attempt in 0 until 5) {
+                                        if (cancelFlag.get() || firstError.get() != null) break
+                                        val reqStart = segStart + written
+                                        if (reqStart > segEnd) {
+                                            lastErr = null
+                                            break
+                                        }
+                                        try {
+                                            val (conn, _) = openHttpConnectionWithRedirects(
+                                                urlStr = resolvedUrl,
+                                                userAgent = ua,
+                                                sendYoutubeReferer = needRef,
+                                                extraHeaders = extraHeaders,
+                                                rangeHeader = "bytes=$reqStart-$segEnd"
+                                            )
+                                            try {
+                                                val rc = conn.responseCode
+                                                if (rc != 206 && rc != 200) error("HTTP $rc")
+                                                // Sunucu Range'i yok sayıp 200 döndürdüyse bu segmentte baştan atlamamız gerekir
+                                                if (rc == 200 && reqStart > 0L) error("Sunucu Range isteğini desteklemedi")
+                                                conn.inputStream.use { inp ->
+                                                    while (written < segTotal && !cancelFlag.get() && firstError.get() == null) {
+                                                        val toRead = minOf(readBuf.size.toLong(), segTotal - written).toInt()
+                                                        val n = inp.read(readBuf, 0, toRead)
+                                                        if (n <= 0) break
+                                                        var off = 0
+                                                        val targetPos = segStart + written
+                                                        byteBuf.limit(n)
+                                                        byteBuf.position(0)
+                                                        while (off < n) {
+                                                            val w = channel.write(byteBuf, targetPos + off)
+                                                            if (w <= 0) break
+                                                            off += w
+                                                        }
+                                                        written += n
+                                                        downloadedBytes.addAndGet(n.toLong())
+                                                        NetworkThroughputMeter.recordBytes(n.toLong())
+                                                    }
+                                                }
+                                                if (written >= segTotal) {
+                                                    lastErr = null
+                                                    break
+                                                } else if (!cancelFlag.get()) {
+                                                    lastErr = java.io.IOException("Eksik segment (${written}/${segTotal})")
+                                                }
+                                            } finally {
+                                                conn.disconnect()
+                                            }
+                                        } catch (t: Throwable) {
+                                            lastErr = t
+                                            if (!cancelFlag.get() && attempt < 4) {
+                                                val backoff = when (attempt) {
+                                                    0 -> 200L
+                                                    1 -> 400L
+                                                    2 -> 800L
+                                                    else -> 1500L
+                                                }
+                                                delay(backoff)
+                                            }
+                                        }
+                                    }
+
+                                    if (lastErr != null && !cancelFlag.get()) {
+                                        firstError.compareAndSet(null, lastErr)
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    workerJobs.awaitAll()
+                } finally {
+                    doneFlag.set(true)
+                    reporter.cancel()
+                }
+            }
+
+            if (cancelFlag.get()) error("İptal edildi")
+            firstError.get()?.let { throw it }
+            val finalDone = downloadedBytes.get()
+            reportProgress(finalDone, total, tracker.sample(System.currentTimeMillis(), finalDone), 0L)
+            return HttpDownloadMeta(suggestedFileName = suggestedName, contentType = contentType)
+        }
+
+        // Single-stream direct fallback (no loopback proxy hop, 512 KB buffered I/O)
+        val (conn, _) = openHttpConnectionWithRedirects(
+            urlStr = resolvedUrl,
+            userAgent = ua,
+            sendYoutubeReferer = needRef,
+            extraHeaders = extraHeaders
+        )
+        val tracker = SpeedTracker(startedAt)
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) error("HTTP $code")
+            val streamTotal = conn.contentLengthLong.takeIf { it > 0L } ?: total
+            val dispName = parseContentDispositionFilename(conn.getHeaderField("Content-Disposition")) ?: suggestedName
+            val respCt = conn.contentType ?: contentType
+            val buf = ByteArray(512 * 1024)
+            var readTotal = 0L
+            var lastUi = 0L
+            conn.inputStream.use { inp ->
+                java.io.BufferedOutputStream(outFile.outputStream(), 512 * 1024).use { out ->
+                    while (!cancelFlag.get()) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        NetworkThroughputMeter.recordBytes(n.toLong())
+                        readTotal += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastUi >= 250L) {
+                            lastUi = now
+                            val speed = tracker.sample(now, readTotal)
+                            val eta = if (streamTotal > readTotal && speed > 1024L) {
+                                ((streamTotal - readTotal) / speed).coerceAtLeast(1L)
+                            } else null
+                            reportProgress(readTotal, streamTotal, speed, eta)
+                        }
+                    }
+                    out.flush()
+                }
+            }
+            if (cancelFlag.get()) error("İptal edildi")
+            reportProgress(readTotal, streamTotal, tracker.sample(System.currentTimeMillis(), readTotal), 0L)
+            return HttpDownloadMeta(suggestedFileName = dispName, contentType = respCt)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private suspend fun downloadDirectHttpRaw(
         urlStr: String,
         outFile: File,
         cancelFlag: java.util.concurrent.atomic.AtomicBoolean,
         onDelta: (Long, Pair<Int, Long>) -> Unit
     ) {
-        val ua = YouTubeResolver.userAgentForStreamUrl(urlStr)
-        val needRef = YouTubeResolver.needsYoutubeReferer(urlStr)
         val streamId = urlStr.hashCode()
-        val proxy = LoopbackStreamProxy.forHttpUrl(urlStr, ua, needRef)
-        val targetUrl = proxy?.localUrl ?: urlStr
-        try {
-            val conn = (java.net.URL(targetUrl).openConnection() as java.net.HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 20_000
-                instanceFollowRedirects = true
-                if (proxy == null) {
-                    setRequestProperty("User-Agent", ua)
-                    if (needRef) {
-                        setRequestProperty("Referer", "https://www.youtube.com/")
-                        setRequestProperty("Origin", "https://www.youtube.com")
-                    }
+        val reported = java.util.concurrent.atomic.AtomicLong(0L)
+        val startedAt = System.currentTimeMillis()
+        downloadDirectHttpFast(
+            id = "raw_$streamId",
+            urlStr = urlStr,
+            outFile = outFile,
+            startedAt = startedAt,
+            cancelFlag = cancelFlag,
+            maxWorkers = 6,
+            reportProgress = { done, total, _, _ ->
+                val prev = reported.getAndSet(done)
+                val delta = (done - prev).coerceAtLeast(0L)
+                if (delta > 0L || total > 0L) {
+                    onDelta(delta, streamId to total)
                 }
             }
-            try {
-                val code = conn.responseCode
-                if (code !in 200..299) error("HTTP $code")
-                val total = conn.contentLengthLong
-                val buf = ByteArray(128 * 1024)
-                conn.inputStream.use { inp ->
-                    outFile.outputStream().use { out ->
-                        var lastUi = 0L
-                        var acc = 0L
-                        while (!cancelFlag.get()) {
-                            val n = inp.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                            if (proxy == null) NetworkThroughputMeter.recordBytes(n.toLong())
-                            acc += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastUi >= 150L) {
-                                lastUi = now
-                                onDelta(acc, streamId to total)
-                                acc = 0L
-                            }
-                        }
-                        if (acc > 0L) onDelta(acc, streamId to total)
-                    }
-                }
-            } finally {
-                conn.disconnect()
-            }
-        } finally {
-            proxy?.close()
-        }
+        )
     }
 
-    private fun downloadDirectHttpParallel(
+    private suspend fun downloadDirectHttpParallel(
         id: String,
         urlStr: String,
         outFile: File,
         startedAt: Long,
         cancelFlag: java.util.concurrent.atomic.AtomicBoolean
     ) {
-        val ua = YouTubeResolver.userAgentForStreamUrl(urlStr)
-        val needRef = YouTubeResolver.needsYoutubeReferer(urlStr)
-        val proxy = LoopbackStreamProxy.forHttpUrl(urlStr, ua, needRef)
-        val targetUrl = proxy?.localUrl ?: urlStr
-        try {
-            val conn = (java.net.URL(targetUrl).openConnection() as java.net.HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 20_000
-                instanceFollowRedirects = true
-                if (proxy == null) {
-                    setRequestProperty("User-Agent", ua)
-                    if (needRef) {
-                        setRequestProperty("Referer", "https://www.youtube.com/")
-                        setRequestProperty("Origin", "https://www.youtube.com")
-                    }
+        downloadDirectHttpFast(
+            id = id,
+            urlStr = urlStr,
+            outFile = outFile,
+            startedAt = startedAt,
+            cancelFlag = cancelFlag,
+            maxWorkers = 12,
+            reportProgress = { done, total, speed, eta ->
+                val pct = if (total > 0L) ((done * 100f) / total.toFloat()).coerceIn(0f, 99.9f) else null
+                updateItem(id) {
+                    it.copy(
+                        progressPct = pct,
+                        downloadedBytes = done,
+                        networkBytes = done,
+                        speedBytesPerSec = speed,
+                        etaSeconds = eta
+                    )
                 }
             }
-            try {
-                val code = conn.responseCode
-                if (code !in 200..299) error("HTTP $code")
-                val total = conn.contentLengthLong
-                var readTotal = 0L
-                var lastUi = 0L
-                var winStart = startedAt
-                var winBytes = 0L
-                var curSpeed = 0L
-                conn.inputStream.use { input ->
-                    outFile.outputStream().use { output ->
-                        val buf = ByteArray(128 * 1024)
-                        while (!cancelFlag.get()) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            if (proxy == null) NetworkThroughputMeter.recordBytes(n.toLong())
-                            readTotal += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastUi >= 250L) {
-                                lastUi = now
-                                val winMs = now - winStart
-                                if (winMs >= 1_500L || curSpeed == 0L) {
-                                    val delta = (readTotal - winBytes).coerceAtLeast(0L)
-                                    curSpeed = ((delta * 1000.0) / winMs.coerceAtLeast(250L)).toLong()
-                                    if (winMs >= 2_000L) {
-                                        winStart = now
-                                        winBytes = readTotal
-                                    }
-                                }
-                                val speed = curSpeed
-                                val pct = if (total > 0L) ((readTotal * 100f) / total.toFloat()).coerceIn(0f, 99.9f) else null
-                                val eta = if (total > 0L && speed > 0L) {
-                                    ((total - readTotal).coerceAtLeast(0L) / speed).coerceAtLeast(1L)
-                                } else null
-                                updateItem(id) {
-                                    it.copy(
-                                        progressPct = pct,
-                                        downloadedBytes = readTotal,
-                                        speedBytesPerSec = speed,
-                                        etaSeconds = eta
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            } finally {
-                conn.disconnect()
-            }
-        } finally {
-            proxy?.close()
-        }
+        )
     }
 
     private suspend fun runFfmpegAsync(
@@ -2612,9 +3102,7 @@ internal object TrackDownloadManager {
         cancelFlag: java.util.concurrent.atomic.AtomicBoolean,
         proxy: LoopbackStreamProxy? = null
     ) = kotlinx.coroutines.suspendCancellableCoroutine<Unit> { cont ->
-        var winStart = startedAt
-        var winBytes = 0L
-        var curSpeed = 0L
+        val tracker = SpeedTracker(startedAt)
         val session = FFmpegKit.executeWithArgumentsAsync(
             args,
             { s ->
@@ -2642,16 +3130,7 @@ internal object TrackDownloadManager {
                 val elapsedSec = ((now - startedAt) / 1000.0).coerceAtLeast(0.5)
                 val netBytes = proxy?.networkBytesDownloaded?.get() ?: 0L
                 val totalTransferred = if (netBytes > stats.size) netBytes else stats.size
-                val winMs = now - winStart
-                if (winMs >= 1_500L || curSpeed == 0L) {
-                    val delta = (totalTransferred - winBytes).coerceAtLeast(0L)
-                    curSpeed = ((delta * 1000.0) / winMs.coerceAtLeast(250L)).toLong()
-                    if (winMs >= 2_000L) {
-                        winStart = now
-                        winBytes = totalTransferred
-                    }
-                }
-                val speed = curSpeed
+                val speed = tracker.sample(now, totalTransferred)
                 val eta = if (pct != null && pct > 1f) {
                     ((elapsedSec * (100f - pct)) / pct).toLong().coerceAtLeast(1L)
                 } else null
@@ -6860,6 +7339,7 @@ internal class SlotPlayerHolder(
     private var remoteFallbackStage: Int = 0
     private var remoteUseOriginHeaders: Boolean = false
     private var currentHeaders: Map<String, String> = emptyMap()
+    val requestHeaders: Map<String, String> get() = currentHeaders
     private var loadJob: Job? = null
     private var youtubeReResolvedOnError: Boolean = false
     private var youtubeFallbackCount: Int = 0
@@ -9364,6 +9844,33 @@ private fun SingleOrFocusedPlayerContent(
                         }
                     }
                 }
+                }
+                if (!holder.isYouTube && holder.loadedUri != null) {
+                    val activeDownloadUri = holder.loadedUri
+                    IconButton(
+                        onClick = {
+                            onInteraction()
+                            if (activeDownloadUri != null) {
+                                TrackDownloadManager.startGenericVideoDownload(
+                                    ctx = context,
+                                    sourceUri = activeDownloadUri,
+                                    sourceTitle = holder.youtubeTitle,
+                                    extraHeaders = holder.requestHeaders,
+                                    totalDurationMs = holder.durationMs
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .size(38.dp)
+                            .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Download,
+                            contentDescription = "Videoyu İndir",
+                            tint = PlayerTurquoise,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
                 val isCastingNow = castPlayback.connectionState == CastConnectionState.CONNECTED ||
                     castPlayback.connectionState == CastConnectionState.CONNECTING
