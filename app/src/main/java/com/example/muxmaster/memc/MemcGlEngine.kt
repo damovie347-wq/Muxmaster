@@ -85,6 +85,7 @@ internal class MemcGlEngine(
         var luma: Array<Tex>? = null
         var mv: Tex? = null
         var stat: Tex? = null
+        var mask: Tex? = null    // kapanma haritası
         var seq = -1L       // -1 = boş
         var timeNs = 0L
         var motionFromSeq = -1L
@@ -95,6 +96,10 @@ internal class MemcGlEngine(
     private var coarseMv: Tex? = null
     private var midMv: Tex? = null
     private var rawMv: Tex? = null
+    private var swapMv: Tex? = null      // düzenlileştirme için ikinci tampon
+    private var medianMv: Tex? = null
+    private var globalCost: Tex? = null
+    private var globalMv: Tex? = null
     private var meW = 0
     private var meH = 0
     private var activeMvDivisor = 4
@@ -128,6 +133,11 @@ internal class MemcGlEngine(
     private var progMedian = 0
     private var progStat = 0
     private var progInterpolate = 0
+    private var progGlobalCost = 0
+    private var progGlobalPick = 0
+    private var progRegularize = 0
+    private var progRefine = 0
+    private var progMask = 0
     private val uniforms = HashMap<Long, Int>()
 
     // Tam ekran quad (x, y, u, v)
@@ -374,8 +384,15 @@ internal class MemcGlEngine(
             progStat = buildProgram(MemcShaders.VERTEX, MemcShaders.STAT)
             progInterpolate = buildProgram(MemcShaders.VERTEX, MemcShaders.INTERPOLATE)
 
+            progGlobalCost = buildProgram(MemcShaders.VERTEX, MemcShaders.GLOBAL_COST)
+            progGlobalPick = buildProgram(MemcShaders.VERTEX, MemcShaders.GLOBAL_PICK)
+            progRegularize = buildProgram(MemcShaders.VERTEX, MemcShaders.REGULARIZE)
+            progRefine = buildProgram(MemcShaders.VERTEX, MemcShaders.REFINE)
+            progMask = buildProgram(MemcShaders.VERTEX, MemcShaders.MASK)
+
             if (progBlit == 0 || progLuma == 0 || progMotion == 0 || progMedian == 0 ||
-                progStat == 0 || progInterpolate == 0
+                progStat == 0 || progInterpolate == 0 || progGlobalCost == 0 ||
+                progGlobalPick == 0 || progRegularize == 0 || progRefine == 0 || progMask == 0
             ) {
                 forcePassThrough = true
                 fallbackReason = "Shader derlenemedi (pass-through)"
@@ -383,10 +400,15 @@ internal class MemcGlEngine(
             } else {
                 bindSamplers(progBlit, "uTex")
                 bindSamplers(progLuma, "uTex")
-                bindSamplers(progMotion, "uPrev", "uCurr", "uPred", "uTemporal")
+                bindSamplers(progMotion, "uPrev", "uCurr", "uPred", "uTemporal", "uGlobal")
+                bindSamplers(progGlobalCost, "uPrev", "uCurr")
+                bindSamplers(progGlobalPick, "uCost")
+                bindSamplers(progRegularize, "uPrev", "uCurr", "uMv")
+                bindSamplers(progRefine, "uPrev", "uCurr", "uMv")
+                bindSamplers(progMask, "uPrev", "uCurr", "uMv")
                 bindSamplers(progMedian, "uMv")
                 bindSamplers(progStat, "uPrev", "uCurr", "uMv")
-                bindSamplers(progInterpolate, "uPrevFull", "uCurrFull", "uMv", "uStat")
+                bindSamplers(progInterpolate, "uPrevFull", "uCurrFull", "uMv", "uStat", "uMask")
             }
 
             onInputSurfaceReady(inputSurface!!)
@@ -500,42 +522,82 @@ internal class MemcGlEngine(
         val coarse = coarseMv ?: return
         val mid = midMv ?: return
         val raw = rawMv ?: return
+        val spare = swapMv ?: return
+        val median = medianMv ?: return
+        val gCost = globalCost ?: return
+        val global = globalMv ?: return
         val out = curr.mv ?: return
         val stat = curr.stat ?: return
+        val mask = curr.mask ?: return
         val temporal = if (prev.motionFromSeq >= 0L) prev.mv else null
 
-        fun pass(target: Tex, level: Int, stage: Int, radius: Int, pred: Tex?) {
+        // Hedefi bağlar, programı seçer, önceki/sonraki luma kademesini 0-1 birimlerine koyar
+        fun begin(target: Tex, program: Int, level: Int) {
             bindTarget(target)
-            GLES30.glUseProgram(progMotion)
-            GLES30.glUniform2f(loc(progMotion, "uTexel"), 1f / a[level].w, 1f / a[level].h)
+            GLES30.glUseProgram(program)
+            GLES30.glUniform2f(loc(program, "uTexel"), 1f / a[level].w, 1f / a[level].h)
+            GLES30.glUniform1i(loc(program, "uHalfFloat"), if (supportsHalfFloatFbo) 1 else 0)
+            bindTex2D(0, a[level].id)
+            bindTex2D(1, b[level].id)
+        }
+
+        // 1) Genel (kamera) hareketi
+        begin(gCost, progGlobalCost, 2)
+        drawQuad()
+        bindTarget(global)
+        GLES30.glUseProgram(progGlobalPick)
+        GLES30.glUniform2f(loc(progGlobalPick, "uTexel"), 1f / a[2].w, 1f / a[2].h)
+        GLES30.glUniform1i(loc(progGlobalPick, "uHalfFloat"), if (supportsHalfFloatFbo) 1 else 0)
+        bindTex2D(0, gCost.id)
+        drawQuad()
+
+        // 2) Kademeli blok eşleştirme
+        fun pass(target: Tex, level: Int, stage: Int, radius: Int, pred: Tex?) {
+            begin(target, progMotion, level)
             GLES30.glUniform2f(loc(progMotion, "uPredTexel"), 1f / (pred?.w ?: 1), 1f / (pred?.h ?: 1))
             GLES30.glUniform1i(loc(progMotion, "uStage"), stage)
             GLES30.glUniform1i(loc(progMotion, "uRadius"), radius)
             GLES30.glUniform1i(loc(progMotion, "uHasTemporal"), if (temporal != null) 1 else 0)
-            GLES30.glUniform1i(loc(progMotion, "uHalfFloat"), if (supportsHalfFloatFbo) 1 else 0)
-            bindTex2D(0, a[level].id)
-            bindTex2D(1, b[level].id)
             bindTex2D(2, pred?.id ?: 0)
             bindTex2D(3, temporal?.id ?: 0)
+            bindTex2D(4, global.id)
             drawQuad()
         }
 
         pass(coarse, level = 2, stage = 0, radius = profile.coarseRadius, pred = null)
-        pass(mid, level = 1, stage = 1, radius = 2, pred = coarse)
+        pass(mid, level = 1, stage = 1, radius = 1, pred = coarse)
         pass(raw, level = 0, stage = 2, radius = 1, pred = mid)
 
-        bindTarget(out)
+        // 3) Vektör alanını düzenlileştir (geniş adımdan dara)
+        var src = raw
+        var dst = spare
+        for (step in REGULARIZE_STEPS) {
+            begin(dst, progRegularize, 1)
+            GLES30.glUniform2f(loc(progRegularize, "uMvTexel"), 1f / src.w, 1f / src.h)
+            GLES30.glUniform1f(loc(progRegularize, "uStep"), step)
+            bindTex2D(2, src.id)
+            drawQuad()
+            src = dst.also { dst = src }
+        }
+
+        bindTarget(median)
         GLES30.glUseProgram(progMedian)
-        GLES30.glUniform2f(loc(progMedian, "uTexel"), 1f / raw.w, 1f / raw.h)
+        GLES30.glUniform2f(loc(progMedian, "uTexel"), 1f / src.w, 1f / src.h)
         GLES30.glUniform1i(loc(progMedian, "uHalfFloat"), if (supportsHalfFloatFbo) 1 else 0)
-        bindTex2D(0, raw.id)
+        bindTex2D(0, src.id)
         drawQuad()
 
-        bindTarget(stat)
-        GLES30.glUseProgram(progStat)
-        GLES30.glUniform1i(loc(progStat, "uHalfFloat"), if (supportsHalfFloatFbo) 1 else 0)
-        bindTex2D(0, a[1].id)
-        bindTex2D(1, b[1].id)
+        // 4) Nesne sınırlarında 2x yoğun alan
+        begin(out, progRefine, 0)
+        GLES30.glUniform2f(loc(progRefine, "uMvSize"), median.w.toFloat(), median.h.toFloat())
+        bindTex2D(2, median.id)
+        drawQuad()
+
+        // 5) Kapanma haritası ve sahne kesmesi istatistiği
+        begin(mask, progMask, 1)
+        bindTex2D(2, out.id)
+        drawQuad()
+        begin(stat, progStat, 1)
         bindTex2D(2, out.id)
         drawQuad()
         bindTex2D(0, stat.id)
@@ -672,6 +734,7 @@ internal class MemcGlEngine(
     private fun drawInterpolated(a: Slot, b: Slot, t: Float, presentNs: Long) {
         val mv = b.mv ?: return
         val stat = b.stat ?: return
+        val mask = b.mask ?: return
         if (alreadyShown(a.seq, b.seq, t)) return
         bindScreen()
         GLES30.glUseProgram(progInterpolate)
@@ -684,6 +747,7 @@ internal class MemcGlEngine(
         bindTex2D(1, b.full.id)
         bindTex2D(2, mv.id)
         bindTex2D(3, stat.id)
+        bindTex2D(4, mask.id)
         drawQuad()
         swap(presentNs)
     }
@@ -849,9 +913,14 @@ internal class MemcGlEngine(
             if (coarseMv == null) coarseMv = createMvTex(meW / 4, meH / 4)
             if (midMv == null) midMv = createMvTex(meW / 2, meH / 2)
             if (rawMv == null) rawMv = createMvTex(meW / 2, meH / 2)
+            if (swapMv == null) swapMv = createMvTex(meW / 2, meH / 2)
+            if (medianMv == null) medianMv = createMvTex(meW / 2, meH / 2)
+            if (globalCost == null) globalCost = createTex(GLOBAL_GRID, GLOBAL_GRID)
+            if (globalMv == null) globalMv = createMvTex(1, 1)
             for (s in slots) {
                 if (s.mv == null) {
-                    s.mv = createMvTex(meW / 2, meH / 2)
+                    s.mv = createMvTex(meW, meH)
+                    s.mask = createTex(meW / 2, meH / 2)
                     s.luma = arrayOf(createTex(meW, meH), createTex(meW / 2, meH / 2), createTex(meW / 4, meH / 4))
                     s.stat = createTex(64, 64, mipmap = true).also {
                         bindTex2D(0, it.id)
@@ -880,9 +949,14 @@ internal class MemcGlEngine(
         deleteTex(coarseMv); coarseMv = null
         deleteTex(midMv); midMv = null
         deleteTex(rawMv); rawMv = null
+        deleteTex(swapMv); swapMv = null
+        deleteTex(medianMv); medianMv = null
+        deleteTex(globalCost); globalCost = null
+        deleteTex(globalMv); globalMv = null
         for (s in slots) {
             deleteTex(s.mv); s.mv = null
             deleteTex(s.stat); s.stat = null
+            deleteTex(s.mask); s.mask = null
             s.luma?.forEach { deleteTex(it) }
             s.luma = null
             s.motionFromSeq = -1L
@@ -928,7 +1002,10 @@ internal class MemcGlEngine(
     private fun cleanupGl() {
         runCatching {
             deleteFrameResources()
-            listOf(progCopyOes, progBlit, progLuma, progMotion, progMedian, progStat, progInterpolate)
+            listOf(
+                progCopyOes, progBlit, progLuma, progMotion, progMedian, progStat, progInterpolate,
+                progGlobalCost, progGlobalPick, progRegularize, progRefine, progMask
+            )
                 .forEach { if (it != 0) GLES30.glDeleteProgram(it) }
             if (oesTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(oesTexId), 0)
             inputSurface?.release()
@@ -987,5 +1064,7 @@ internal class MemcGlEngine(
 
     private companion object {
         const val IDLE_STOP_NS = 500_000_000L
+        const val GLOBAL_GRID = 33 // MemcShaders.GLOBAL_COST / GLOBAL_PICK ile aynı olmalı
+        val REGULARIZE_STEPS = floatArrayOf(8f, 4f, 2f, 1f)
     }
 }
