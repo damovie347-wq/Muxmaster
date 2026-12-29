@@ -2009,7 +2009,7 @@ internal object TrackDownloadManager {
         val appCtx = appContextRef ?: return
         runCatching {
             val arr = org.json.JSONArray()
-            persistedMap.values.takeLast(50).forEach { p ->
+            persistedMap.values.toList().takeLast(50).forEach { p ->
                 val obj = org.json.JSONObject().apply {
                     put("id", p.id)
                     put("title", p.title)
@@ -4142,6 +4142,53 @@ internal fun DownloadsDialog(onDismiss: () -> Unit) {
             }
         }
     }
+}
+
+private val VTT_CUE_TIME_RE = Regex("(\\d+:)?(\\d+):(\\d+)[.,](\\d+)\\s*-->\\s*(\\d+:)?(\\d+):(\\d+)[.,](\\d+)")
+
+private fun parseVttTimeMs(h: String, m: String, s: String, ms: String): Long {
+    val hv = h.trimEnd(':').toLongOrNull() ?: 0L
+    val mv = m.toLongOrNull() ?: 0L
+    val sv = s.toLongOrNull() ?: 0L
+    val msv = ms.take(3).padEnd(3, '0').toLongOrNull() ?: 0L
+    return ((hv * 60L + mv) * 60L + sv) * 1000L + msv
+}
+
+private fun parseAutoTranslateVtt(vtt: String): List<Triple<Long, Long, String>> {
+    val out = ArrayList<Triple<Long, Long, String>>()
+    val blocks = vtt.replace("\r\n", "\n").replace('\r', '\n').split(Regex("\n{2,}"))
+    for (block in blocks) {
+        val lines = block.split('\n')
+        val idx = lines.indexOfFirst { it.contains("-->") }
+        if (idx < 0) continue
+        val m = VTT_CUE_TIME_RE.find(lines[idx]) ?: continue
+        val start = parseVttTimeMs(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
+        val end = parseVttTimeMs(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8])
+        val body = lines.drop(idx + 1)
+            .joinToString("\n")
+            .replace(Regex("<[^>]*>"), "")
+            .trim()
+        if (body.isNotEmpty() && end > start) {
+            out.add(Triple(start, end, body))
+        }
+    }
+    return out
+}
+
+private fun lookupAutoTranslateCue(cues: List<Triple<Long, Long, String>>, posMs: Long): String {
+    if (cues.isEmpty()) return ""
+    var lo = 0
+    var hi = cues.lastIndex
+    while (lo <= hi) {
+        val mid = (lo + hi) ushr 1
+        val c = cues[mid]
+        when {
+            posMs < c.first -> hi = mid - 1
+            posMs > c.second -> lo = mid + 1
+            else -> return c.third
+        }
+    }
+    return ""
 }
 
 @Composable
