@@ -1,3 +1,15 @@
+# MuxMaster — Güncelleme 15 / MEMC v4: hale azaltma ve netlik
+
+Değişen/eklenen dosyalar: `memc/MemcShaders.kt`, `memc/MemcGlEngine.kt`, `memc/MemcCrop.kt` (yeni),
+`MEMC_V4_RAPOR.md` (yeni), `DEGISIKLIKLER.md`. Yeni bağımlılık ve izin YOK.
+
+- İleri/geri iki hareket alanı, tutarlılık denetimi, ara ana yansıtma.
+- Sabit altyazı/logo koruması, renk kılavuzlu vektör doldurma.
+- MEMC açıkken dolgulu dekoder tamponundan gelen yumuşama için matris düzeltmesi.
+- Ayrıntılar, ölçümler ve kalan sorunlar: `MEMC_V4_RAPOR.md`.
+
+---
+
 # MuxMaster — Güncelleme 14 / Boyuta Göre Bölme + Ölçülen Hız Artışı
 
 Değişen/eklenen dosyalar: `data/FastCopy.kt` (yeni), `data/PerfLab.kt` (yeni),

@@ -188,7 +188,6 @@ import com.example.muxmaster.data.DriveStreamResolver
 import com.example.muxmaster.data.InputAccess
 import com.example.muxmaster.data.LoopbackStreamProxy
 import com.example.muxmaster.data.FrameClock
-import com.example.muxmaster.data.HdrDisplayHelper
 import com.example.muxmaster.data.MediaCache
 import com.example.muxmaster.data.PlayerPerf
 import com.example.muxmaster.data.ScrubSeeker
@@ -1921,12 +1920,9 @@ internal data class TrackDownloadState(
     val title: String,
     val progressPct: Float? = null,
     val downloadedBytes: Long = 0L,
-    val totalBytes: Long = 0L,
     val networkBytes: Long = 0L,
     val speedBytesPerSec: Long = 0L,
     val etaSeconds: Long? = null,
-    val isPaused: Boolean = false,
-    val canResume: Boolean = false,
     val isFinished: Boolean = false,
     val savedLocation: String? = null,
     val errorText: String? = null
@@ -1935,29 +1931,7 @@ internal data class TrackDownloadState(
 internal object TrackDownloadManager {
     private const val NOTIF_CHANNEL_ID = "track_downloads"
     private const val ACTION_CANCEL_NOTIF = "com.example.muxmaster.ACTION_CANCEL_TRACK_DL"
-    private const val ACTION_PAUSE_NOTIF = "com.example.muxmaster.ACTION_PAUSE_TRACK_DL"
-    private const val ACTION_RESUME_NOTIF = "com.example.muxmaster.ACTION_RESUME_TRACK_DL"
     private const val EXTRA_DL_ID = "dl_id"
-    private const val PREFS_NAME = "muxmaster_downloads_v1"
-    private const val PREFS_KEY = "items_json"
-
-    private data class PersistedDownload(
-        val id: String,
-        val title: String,
-        val url: String = "",
-        val ext: String = "mp4",
-        val finalBase: String = "Video",
-        val tempPath: String = "",
-        val metaPath: String = "",
-        val savedLocation: String? = null,
-        val downloadedBytes: Long = 0L,
-        val totalBytes: Long = 0L,
-        val status: String = "PAUSED", // ACTIVE, PAUSED, ERROR, COMPLETED
-        val errorText: String? = null,
-        val headers: Map<String, String> = emptyMap(),
-        val totalDurationMs: Long = 0L,
-        val canResume: Boolean = false
-    )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val downloads = mutableStateListOf<TrackDownloadState>()
@@ -1967,156 +1941,9 @@ internal object TrackDownloadManager {
     private val jobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val sessionIds = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val cancelledIds = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicBoolean>()
-    private val pausedIds = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicBoolean>()
-    private val persistedMap = java.util.concurrent.ConcurrentHashMap<String, PersistedDownload>()
     private val lastNotifAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
-    private val wakeLockLock = Any()
-    @Volatile private var activeWakeLock: android.os.PowerManager.WakeLock? = null
-    @Volatile private var activeDownloadCount = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var receiverRegistered = false
-    @Volatile private var loadedFromDisk = false
     @Volatile private var appContextRef: Context? = null
-
-    private fun acquireDownloadWakeLock(appCtx: Context) {
-        val count = activeDownloadCount.incrementAndGet()
-        if (count == 1) {
-            synchronized(wakeLockLock) {
-                runCatching {
-                    if (activeWakeLock == null) {
-                        val pm = appCtx.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-                        activeWakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "MuxMaster:Download").apply {
-                            setReferenceCounted(false)
-                        }
-                    }
-                    activeWakeLock?.acquire(30L * 60L * 1000L) // güvenli 30 dk üst sınır
-                }
-            }
-        }
-    }
-
-    private fun releaseDownloadWakeLock() {
-        val count = activeDownloadCount.decrementAndGet().coerceAtLeast(0)
-        if (count == 0) {
-            activeDownloadCount.set(0)
-            synchronized(wakeLockLock) {
-                runCatching {
-                    if (activeWakeLock?.isHeld == true) activeWakeLock?.release()
-                }
-            }
-        }
-    }
-
-    private fun savePersisted() {
-        val appCtx = appContextRef ?: return
-        runCatching {
-            val arr = org.json.JSONArray()
-            persistedMap.values.toList().takeLast(50).forEach { p ->
-                val obj = org.json.JSONObject().apply {
-                    put("id", p.id)
-                    put("title", p.title)
-                    put("url", p.url)
-                    put("ext", p.ext)
-                    put("finalBase", p.finalBase)
-                    put("tempPath", p.tempPath)
-                    put("metaPath", p.metaPath)
-                    if (p.savedLocation != null) put("savedLocation", p.savedLocation)
-                    put("downloadedBytes", p.downloadedBytes)
-                    put("totalBytes", p.totalBytes)
-                    put("status", p.status)
-                    if (p.errorText != null) put("errorText", p.errorText)
-                    put("totalDurationMs", p.totalDurationMs)
-                    put("canResume", p.canResume)
-                    val hdr = org.json.JSONObject()
-                    p.headers.forEach { (k, v) -> hdr.put(k, v) }
-                    put("headers", hdr)
-                }
-                arr.put(obj)
-            }
-            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(PREFS_KEY, arr.toString())
-                .apply()
-        }
-    }
-
-    fun ensureLoaded(ctx: Context) {
-        val appCtx = ctx.applicationContext
-        ensureNotifSetup(appCtx)
-        if (loadedFromDisk) return
-        synchronized(this) {
-            if (loadedFromDisk) return
-            loadedFromDisk = true
-            runCatching {
-                val raw = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    .getString(PREFS_KEY, null) ?: return@runCatching
-                val arr = org.json.JSONArray(raw)
-                val restored = mutableListOf<TrackDownloadState>()
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val id = o.optString("id").takeIf { it.isNotBlank() } ?: continue
-                    val hdrObj = o.optJSONObject("headers")
-                    val headers = mutableMapOf<String, String>()
-                    if (hdrObj != null) {
-                        val keys = hdrObj.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            headers[k] = hdrObj.optString(k)
-                        }
-                    }
-                    val statusRaw = o.optString("status", "PAUSED")
-                    val tempPath = o.optString("tempPath")
-                    val canRes = o.optBoolean("canResume", false) && tempPath.isNotBlank() && File(tempPath).exists()
-                    val isActiveNow = jobs[id]?.isActive == true
-                    val effectiveStatus = if (statusRaw == "ACTIVE" && !isActiveNow) {
-                        if (canRes) "PAUSED" else "ERROR"
-                    } else statusRaw
-                    val savedTotal = o.optLong("totalBytes", 0L)
-                    val savedDone = o.optLong("downloadedBytes", 0L)
-                    val err = o.optString("errorText").takeIf { it.isNotBlank() }
-                        ?: if (statusRaw == "ACTIVE" && !isActiveNow && canRes) null else null
-                    val savedLoc = o.optString("savedLocation").takeIf { it.isNotBlank() }
-                    val p = PersistedDownload(
-                        id = id,
-                        title = o.optString("title", "Video"),
-                        url = o.optString("url"),
-                        ext = o.optString("ext", "mp4"),
-                        finalBase = o.optString("finalBase", "Video"),
-                        tempPath = tempPath,
-                        metaPath = o.optString("metaPath"),
-                        savedLocation = savedLoc,
-                        downloadedBytes = savedDone,
-                        totalBytes = savedTotal,
-                        status = effectiveStatus,
-                        errorText = err,
-                        headers = headers,
-                        totalDurationMs = o.optLong("totalDurationMs", 0L),
-                        canResume = canRes
-                    )
-                    persistedMap[id] = p
-                    if (downloads.none { it.id == id }) {
-                        val pct = if (savedTotal > 0L) ((savedDone * 100f) / savedTotal.toFloat()).coerceIn(0f, 100f) else null
-                        restored += TrackDownloadState(
-                            id = id,
-                            title = p.title,
-                            progressPct = if (effectiveStatus == "COMPLETED") 100f else pct,
-                            downloadedBytes = savedDone,
-                            totalBytes = savedTotal,
-                            networkBytes = savedDone,
-                            speedBytesPerSec = 0L,
-                            isPaused = effectiveStatus == "PAUSED",
-                            canResume = canRes && effectiveStatus != "COMPLETED",
-                            isFinished = effectiveStatus == "COMPLETED" || effectiveStatus == "ERROR",
-                            savedLocation = savedLoc,
-                            errorText = if (effectiveStatus == "ERROR") (err ?: "Yarıda kesildi") else null
-                        )
-                    }
-                }
-                if (restored.isNotEmpty()) {
-                    downloads.addAll(restored)
-                }
-            }
-        }
-    }
 
     private fun ensureNotifSetup(appCtx: Context) {
         appContextRef = appCtx
@@ -2126,7 +1953,7 @@ internal object TrackDownloadManager {
                 nm.createNotificationChannel(
                     NotificationChannel(
                         NOTIF_CHANNEL_ID,
-                        "Video, Ses ve Altyazı İndirmeleri",
+                        "Ses ve Altyazı İndirmeleri",
                         NotificationManager.IMPORTANCE_LOW
                     ).apply { setShowBadge(false) }
                 )
@@ -2136,23 +1963,15 @@ internal object TrackDownloadManager {
                     if (!receiverRegistered) {
                         val receiver = object : BroadcastReceiver() {
                             override fun onReceive(context: Context?, intent: Intent?) {
-                                val targetId = intent?.getStringExtra(EXTRA_DL_ID) ?: return
-                                when (intent.action) {
-                                    ACTION_CANCEL_NOTIF -> cancel(targetId)
-                                    ACTION_PAUSE_NOTIF -> pause(targetId)
-                                    ACTION_RESUME_NOTIF -> appContextRef?.let { resume(it, targetId) }
+                                if (intent?.action == ACTION_CANCEL_NOTIF) {
+                                    intent.getStringExtra(EXTRA_DL_ID)?.let { cancel(it) }
                                 }
                             }
-                        }
-                        val filter = IntentFilter().apply {
-                            addAction(ACTION_CANCEL_NOTIF)
-                            addAction(ACTION_PAUSE_NOTIF)
-                            addAction(ACTION_RESUME_NOTIF)
                         }
                         ContextCompat.registerReceiver(
                             appCtx,
                             receiver,
-                            filter,
+                            IntentFilter(ACTION_CANCEL_NOTIF),
                             ContextCompat.RECEIVER_NOT_EXPORTED
                         )
                         receiverRegistered = true
@@ -2165,10 +1984,9 @@ internal object TrackDownloadManager {
     private fun postProgressNotif(st: TrackDownloadState, force: Boolean = false) {
         val appCtx = appContextRef ?: return
         val now = System.currentTimeMillis()
-        if (!force && !st.isFinished && !st.isPaused) {
+        if (!force && !st.isFinished) {
             val prev = lastNotifAt[st.id] ?: 0L
-            // 1 sn bildirim aralığı: düşük CPU/IPC yükü ve daha serin cihaz
-            if (now - prev < 1_000L) return
+            if (now - prev < 500L) return
         }
         lastNotifAt[st.id] = now
         runCatching {
@@ -2185,47 +2003,20 @@ internal object TrackDownloadManager {
                 .setContentTitle(st.title)
                 .setOnlyAlertOnce(true)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
-                .setOngoing(!st.isFinished && !st.isPaused)
-                .setAutoCancel(st.isFinished && st.errorText == null)
+                .setOngoing(!st.isFinished)
+                .setAutoCancel(st.isFinished)
             if (openIntent != null) builder.setContentIntent(openIntent)
 
-            if (st.isFinished && st.errorText == null) {
+            if (st.isFinished) {
                 lastNotifAt.remove(st.id)
                 builder.setProgress(0, 0, false)
                 builder.setContentText(
-                    if (st.savedLocation != null) "Kaydedildi: ${st.savedLocation}" else "Tamamlandı"
-                )
-            } else if (st.isPaused || st.errorText != null) {
-                val pct = st.progressPct?.toInt()?.coerceIn(0, 100) ?: 0
-                builder.setProgress(100, pct, false)
-                val info = buildString {
-                    if (st.errorText != null) append("Hata: ${st.errorText}")
-                    else append("Duraklatıldı")
-                    if (st.progressPct != null) append(" • %${st.progressPct.toInt()}")
-                    if (st.downloadedBytes > 0L) append(" • ${formatBytesMb(st.downloadedBytes)}")
-                    if (st.totalBytes > 0L) append(" / ${formatBytesMb(st.totalBytes)}")
-                }
-                builder.setContentText(info)
-                if (st.canResume) {
-                    val resumeIntent = Intent(ACTION_RESUME_NOTIF).apply {
-                        setPackage(appCtx.packageName)
-                        putExtra(EXTRA_DL_ID, st.id)
+                    when {
+                        st.errorText != null -> "Hata: ${st.errorText}"
+                        st.savedLocation != null -> "Kaydedildi: ${st.savedLocation}"
+                        else -> "Tamamlandı"
                     }
-                    val resumePi = PendingIntent.getBroadcast(
-                        appCtx, notifId + 1, resumeIntent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                    )
-                    builder.addAction(android.R.drawable.ic_media_play, "Devam Et", resumePi)
-                }
-                val cancelIntent = Intent(ACTION_CANCEL_NOTIF).apply {
-                    setPackage(appCtx.packageName)
-                    putExtra(EXTRA_DL_ID, st.id)
-                }
-                val cancelPi = PendingIntent.getBroadcast(
-                    appCtx, notifId, cancelIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
-                builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "İptal", cancelPi)
             } else {
                 val pct = st.progressPct?.toInt()?.coerceIn(0, 100) ?: 0
                 builder.setProgress(100, pct, st.progressPct == null)
@@ -2235,8 +2026,8 @@ internal object TrackDownloadManager {
                         else append("%${st.progressPct.toInt()}")
                     } else append("İşleniyor…")
                     if (st.downloadedBytes > 0L) {
-                        append(" • ${formatBytesMb(st.downloadedBytes)}")
-                        if (st.totalBytes > 0L) append(" / ${formatBytesMb(st.totalBytes)}")
+                        val mb = st.downloadedBytes / (1024f * 1024f)
+                        append(if (mb >= 1f) String.format(Locale.US, " • %.1f MB", mb) else " • ${st.downloadedBytes / 1024} KB")
                     }
                     if (st.speedBytesPerSec > 0L) {
                         val spMb = st.speedBytesPerSec / (1024f * 1024f)
@@ -2245,15 +2036,6 @@ internal object TrackDownloadManager {
                     if (st.etaSeconds != null) append(" • ~${st.etaSeconds} sn")
                 }
                 builder.setContentText(info)
-                val pauseIntent = Intent(ACTION_PAUSE_NOTIF).apply {
-                    setPackage(appCtx.packageName)
-                    putExtra(EXTRA_DL_ID, st.id)
-                }
-                val pausePi = PendingIntent.getBroadcast(
-                    appCtx, notifId + 2, pauseIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                builder.addAction(android.R.drawable.ic_media_pause, "Duraklat", pausePi)
                 val cancelIntent = Intent(ACTION_CANCEL_NOTIF).apply {
                     setPackage(appCtx.packageName)
                     putExtra(EXTRA_DL_ID, st.id)
@@ -2266,11 +2048,6 @@ internal object TrackDownloadManager {
             }
             nm.notify(notifId, builder.build())
         }
-    }
-
-    internal fun formatBytesMb(bytes: Long): String {
-        val mb = bytes / (1024f * 1024f)
-        return if (mb >= 1f) String.format(Locale.US, "%.1f MB", mb) else "${bytes / 1024} KB"
     }
 
     private fun cancelNotif(id: String) {
@@ -2289,79 +2066,16 @@ internal object TrackDownloadManager {
 
     fun dismiss(id: String) {
         if (jobs[id]?.isActive != true) {
-            persistedMap.remove(id)?.let { p ->
-                if (p.status != "COMPLETED") {
-                    if (p.tempPath.isNotBlank()) runCatching { File(p.tempPath).delete() }
-                    if (p.metaPath.isNotBlank()) runCatching { File(p.metaPath).delete() }
-                }
-            }
             downloads.removeAll { it.id == id }
-            savePersisted()
-            cancelNotif(id)
         }
-    }
-
-    fun clearCompleted() {
-        val toRemove = downloads.filter { it.isFinished && it.errorText == null }.map { it.id }
-        toRemove.forEach { id ->
-            persistedMap.remove(id)
-            downloads.removeAll { it.id == id }
-            cancelNotif(id)
-        }
-        savePersisted()
-    }
-
-    fun pause(id: String) {
-        val pf = pausedIds[id]
-        if (pf != null) pf.set(true)
-        else pausedIds[id] = java.util.concurrent.atomic.AtomicBoolean(true)
-        sessionIds.remove(id)?.let { runCatching { FFmpegKit.cancel(it) } }
-        jobs[id]?.cancel()
-        val cur = persistedMap[id]
-        val canRes = cur != null && cur.canResume && cur.tempPath.isNotBlank() && File(cur.tempPath).exists()
-        if (cur != null) {
-            persistedMap[id] = cur.copy(status = "PAUSED", canResume = canRes)
-            savePersisted()
-        }
-        updateItem(id) {
-            it.copy(isPaused = true, speedBytesPerSec = 0L, etaSeconds = null, canResume = canRes)
-        }
-    }
-
-    fun resume(ctx: Context, id: String) {
-        val appCtx = ctx.applicationContext
-        ensureLoaded(appCtx)
-        if (jobs[id]?.isActive == true) return
-        val p = persistedMap[id] ?: return
-        if (!p.canResume || p.url.isBlank() || p.tempPath.isBlank()) return
-        launchGenericHttpJob(
-            appCtx = appCtx,
-            id = p.id,
-            displayTitle = p.title,
-            resolvedDownloadUrl = p.url,
-            extraHeaders = p.headers,
-            initialExt = p.ext,
-            initialBase = p.finalBase,
-            tempOut = File(p.tempPath),
-            metaFile = File(p.metaPath.ifBlank { "${p.tempPath}.segments" }),
-            totalDurationMs = p.totalDurationMs,
-            isResume = true
-        )
     }
 
     fun cancel(id: String) {
         cancelledIds[id]?.set(true)
-        pausedIds[id]?.set(false)
         sessionIds.remove(id)?.let { runCatching { FFmpegKit.cancel(it) } }
         jobs.remove(id)?.cancel()
         cancelledIds.remove(id)
-        pausedIds.remove(id)
-        persistedMap.remove(id)?.let { p ->
-            if (p.tempPath.isNotBlank()) runCatching { File(p.tempPath).delete() }
-            if (p.metaPath.isNotBlank()) runCatching { File(p.metaPath).delete() }
-        }
         downloads.removeAll { it.id == id }
-        savePersisted()
         cancelNotif(id)
     }
 
@@ -2370,7 +2084,7 @@ internal object TrackDownloadManager {
         if (idx >= 0) {
             val updated = transform(downloads[idx])
             downloads[idx] = updated
-            postProgressNotif(updated, force = updated.isFinished || updated.isPaused)
+            postProgressNotif(updated, force = updated.isFinished)
         }
     }
 
@@ -2388,7 +2102,7 @@ internal object TrackDownloadManager {
         forcedMimeType: String? = null
     ) {
         val appCtx = ctx.applicationContext
-        ensureLoaded(appCtx)
+        ensureNotifSetup(appCtx)
         val kindLabel = if (isSubtitle) "Altyazı" else "Ses"
         val id = "${System.currentTimeMillis()}_${streamIndex}_${isSubtitle}"
         val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -2399,137 +2113,136 @@ internal object TrackDownloadManager {
         postProgressNotif(initState, force = true)
 
         val job = scope.launch {
-            acquireDownloadWakeLock(appCtx)
-            try {
-                val startedAt = System.currentTimeMillis()
-                val result = runCatching {
-                    val (ext, mimeType) = if (forcedExt != null && forcedMimeType != null) {
-                        forcedExt to forcedMimeType
-                    } else if (format != null) {
-                        originalTrackExtension(format, isSubtitle)
-                    } else {
-                        "m4a" to "audio/mp4"
-                    }
-                    val invalidChars = Regex("[\\\\/:*?\"<>|]+")
-                    val rawBase = (sourceTitle?.takeIf { it.isNotBlank() }
-                        ?: sourceUri?.lastPathSegment?.substringAfterLast('/')
-                        ?: "MuxMaster")
-                        .substringBeforeLast('.')
-                        .replace(invalidChars, "_")
-                        .take(48)
-                    val safeTrack = trackDisplayLabel
-                        .replace(invalidChars, "_")
-                        .take(32)
-                    val fileName = "${rawBase}_${safeTrack}.$ext"
-                    val tempDir = getPermanentWorkDir(appCtx)
-                    val tempOut = File(tempDir, "export_${id}.$ext")
-                    try {
-                        if (!isSubtitle && !youtubeAudioUrl.isNullOrBlank()) {
-                            if (ext == "opus") {
-                                val rawWebm = File(tempDir, "raw_${id}.webm")
-                                try {
-                                    downloadDirectHttpParallel(
-                                        id = id,
-                                        urlStr = youtubeAudioUrl,
-                                        outFile = rawWebm,
-                                        startedAt = startedAt,
-                                        cancelFlag = cancelFlag
-                                    )
-                                    if (!cancelFlag.get() && rawWebm.exists() && rawWebm.length() > 0L) {
-                                        val remux = FFmpegKit.executeWithArguments(
-                                            arrayOf("-nostdin", "-y", "-i", rawWebm.absolutePath, "-vn", "-c:a", "copy", tempOut.absolutePath)
-                                        )
-                                        if (!ReturnCode.isSuccess(remux.returnCode) || !tempOut.exists() || tempOut.length() == 0L) {
-                                            rawWebm.copyTo(tempOut, overwrite = true)
-                                        }
-                                    }
-                                } finally {
-                                    runCatching { rawWebm.delete() }
-                                }
-                            } else {
+            val startedAt = System.currentTimeMillis()
+            val result = runCatching {
+                val (ext, mimeType) = if (forcedExt != null && forcedMimeType != null) {
+                    forcedExt to forcedMimeType
+                } else if (format != null) {
+                    originalTrackExtension(format, isSubtitle)
+                } else {
+                    "m4a" to "audio/mp4"
+                }
+                val invalidChars = Regex("[\\\\/:*?\"<>|]+")
+                val rawBase = (sourceTitle?.takeIf { it.isNotBlank() }
+                    ?: sourceUri?.lastPathSegment?.substringAfterLast('/')
+                    ?: "MuxMaster")
+                    .substringBeforeLast('.')
+                    .replace(invalidChars, "_")
+                    .take(48)
+                val safeTrack = trackDisplayLabel
+                    .replace(invalidChars, "_")
+                    .take(32)
+                val fileName = "${rawBase}_${safeTrack}.$ext"
+                val tempDir = File(appCtx.cacheDir, "track_export").apply { mkdirs() }
+                val tempOut = File(tempDir, "export_${id}.$ext")
+                try {
+                    if (!isSubtitle && !youtubeAudioUrl.isNullOrBlank()) {
+                        if (ext == "opus") {
+                            val rawWebm = File(tempDir, "raw_${id}.webm")
+                            try {
                                 downloadDirectHttpParallel(
                                     id = id,
                                     urlStr = youtubeAudioUrl,
-                                    outFile = tempOut,
+                                    outFile = rawWebm,
                                     startedAt = startedAt,
                                     cancelFlag = cancelFlag
                                 )
+                                if (!cancelFlag.get() && rawWebm.exists() && rawWebm.length() > 0L) {
+                                    val remux = FFmpegKit.executeWithArguments(
+                                        arrayOf("-nostdin", "-y", "-i", rawWebm.absolutePath, "-vn", "-c:a", "copy", tempOut.absolutePath)
+                                    )
+                                    if (!ReturnCode.isSuccess(remux.returnCode) || !tempOut.exists() || tempOut.length() == 0L) {
+                                        rawWebm.copyTo(tempOut, overwrite = true)
+                                    }
+                                }
+                            } finally {
+                                runCatching { rawWebm.delete() }
                             }
                         } else {
-                            val uri = sourceUri ?: error("Kaynak URI bulunamadı")
-                            val real = InputAccess.realPath(appCtx, uri)
-                            val proxy: LoopbackStreamProxy? = when {
-                                real != null -> null
-                                uri.scheme == "content" -> LoopbackStreamProxy.forSafUri(appCtx, uri)
-                                uri.scheme == "http" || uri.scheme == "https" -> LoopbackStreamProxy.forHttpUrl(
-                                    urlStr = uri.toString(),
-                                    userAgent = YouTubeResolver.USER_AGENT,
-                                    sendYoutubeReferer = false
-                                )
-                                else -> null
-                            }
-                            try {
-                                val inputArg = real
-                                    ?: proxy?.localUrl
-                                    ?: if (uri.scheme == "content") FFmpegKitConfig.getSafParameterForRead(appCtx, uri)
-                                    else uri.toString()
-                                val mapFlag = if (isSubtitle) "0:s:$streamIndex" else "0:a:$streamIndex"
-                                val codecFlag = if (isSubtitle) "-c:s" else "-c:a"
-                                val dropFlag = if (isSubtitle) "-an" else "-sn"
-                                val args = mutableListOf("-nostdin", "-y", "-threads", "1")
-                                if (proxy != null) {
-                                    args += listOf("-seekable", "1", "-multiple_requests", "1", "-rw_timeout", "15000000", "-reconnect", "1")
-                                }
-                                args += listOf(
-                                    "-discard:v", "all",
-                                    "-i", inputArg,
-                                    "-map", mapFlag,
-                                    "-vn", dropFlag, "-dn",
-                                    codecFlag, "copy",
-                                    tempOut.absolutePath
-                                )
-                                runFfmpegAsync(id, args.toTypedArray(), totalDurationMs, startedAt, cancelFlag, proxy)
-                            } finally {
-                                proxy?.close()
-                            }
+                            downloadDirectHttpParallel(
+                                id = id,
+                                urlStr = youtubeAudioUrl,
+                                outFile = tempOut,
+                                startedAt = startedAt,
+                                cancelFlag = cancelFlag
+                            )
                         }
-                        if (cancelFlag.get()) error("İptal edildi")
-                        if (!tempOut.exists() || tempOut.length() == 0L) {
-                            error("Çıktı dosyası oluşturulamadı (boş)")
+                    } else {
+                        val uri = sourceUri ?: error("Kaynak URI bulunamadı")
+                        val real = InputAccess.realPath(appCtx, uri)
+                        val proxy: LoopbackStreamProxy? = when {
+                            real != null -> null
+                            uri.scheme == "content" -> LoopbackStreamProxy.forSafUri(appCtx, uri)
+                            uri.scheme == "http" || uri.scheme == "https" -> LoopbackStreamProxy.forHttpUrl(
+                                urlStr = uri.toString(),
+                                userAgent = YouTubeResolver.USER_AGENT,
+                                sendYoutubeReferer = false
+                            )
+                            else -> null
                         }
-                        saveToDownloads(appCtx, tempOut, fileName, mimeType)
-                        "İndirilenler/MuxMaster/$fileName"
-                    } finally {
-                        runCatching { tempOut.delete() }
+                        try {
+                            val inputArg = real
+                                ?: proxy?.localUrl
+                                ?: if (uri.scheme == "content") FFmpegKitConfig.getSafParameterForRead(appCtx, uri)
+                                else uri.toString()
+                            val mapFlag = if (isSubtitle) "0:s:$streamIndex" else "0:a:$streamIndex"
+                            val codecFlag = if (isSubtitle) "-c:s" else "-c:a"
+                            val dropFlag = if (isSubtitle) "-an" else "-sn"
+                            val args = mutableListOf("-nostdin", "-y", "-threads", "1")
+                            if (proxy != null) {
+                                args += listOf("-seekable", "1", "-multiple_requests", "1", "-rw_timeout", "15000000", "-reconnect", "1")
+                            }
+                            args += listOf(
+                                "-discard:v", "all",
+                                "-i", inputArg,
+                                "-map", mapFlag,
+                                "-vn", dropFlag, "-dn",
+                                codecFlag, "copy",
+                                tempOut.absolutePath
+                            )
+                            runFfmpegAsync(id, args.toTypedArray(), totalDurationMs, startedAt, cancelFlag, proxy)
+                        } finally {
+                            proxy?.close()
+                        }
                     }
+                    if (cancelFlag.get()) error("İptal edildi")
+                    if (!tempOut.exists() || tempOut.length() == 0L) {
+                        error("Çıktı dosyası oluşturulamadı (boş)")
+                    }
+                    saveToDownloads(appCtx, tempOut, fileName, mimeType)
+                    "İndirilenler/MuxMaster/$fileName"
+                } finally {
+                    runCatching { tempOut.delete() }
                 }
+            }
 
-                jobs.remove(id)
-                sessionIds.remove(id)
-                if (cancelFlag.get()) {
-                    cancelledIds.remove(id)
-                    return@launch
-                }
+            jobs.remove(id)
+            sessionIds.remove(id)
+            if (cancelFlag.get()) {
                 cancelledIds.remove(id)
+                return@launch
+            }
+            cancelledIds.remove(id)
 
-                result.onSuccess { savedLoc ->
-                    withContext(Dispatchers.Main) {
-                        updateItem(id) {
-                            it.copy(progressPct = 100f, isFinished = true, savedLocation = savedLoc, speedBytesPerSec = 0L, etaSeconds = null)
-                        }
-                        Toast.makeText(appCtx, "Kaydedildi: $savedLoc", Toast.LENGTH_LONG).show()
+            result.onSuccess { savedLoc ->
+                withContext(Dispatchers.Main) {
+                    updateItem(id) {
+                        it.copy(progressPct = 100f, isFinished = true, savedLocation = savedLoc)
                     }
-                }.onFailure { err ->
-                    val msg = err.localizedMessage ?: "Bilinmeyen hata"
-                    withContext(Dispatchers.Main) {
-                        updateItem(id) {
-                            it.copy(isFinished = true, errorText = msg, speedBytesPerSec = 0L, etaSeconds = null)
-                        }
-                        Toast.makeText(appCtx, "İndirme hatası: $msg", Toast.LENGTH_LONG).show()
-                    }
+                    Toast.makeText(appCtx, "Kaydedildi: $savedLoc", Toast.LENGTH_LONG).show()
                 }
-            } finally {
-                releaseDownloadWakeLock()
+                delay(7_000L)
+                withContext(Dispatchers.Main) {
+                    downloads.removeAll { it.id == id && it.isFinished }
+                }
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Bilinmeyen hata"
+                withContext(Dispatchers.Main) {
+                    updateItem(id) {
+                        it.copy(isFinished = true, errorText = msg)
+                    }
+                    Toast.makeText(appCtx, "İndirme hatası: $msg", Toast.LENGTH_LONG).show()
+                }
             }
         }
         jobs[id] = job
@@ -2542,7 +2255,7 @@ internal object TrackDownloadManager {
         audioPref: YouTubeAudioPreference
     ) {
         val appCtx = ctx.applicationContext
-        ensureLoaded(appCtx)
+        ensureNotifSetup(appCtx)
         val id = "ytvid_${System.currentTimeMillis()}_${quality.height}_${quality.codec}"
         val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
         cancelledIds[id] = cancelFlag
@@ -2553,732 +2266,201 @@ internal object TrackDownloadManager {
         postProgressNotif(initState, force = true)
 
         val job = scope.launch {
-            acquireDownloadWakeLock(appCtx)
-            try {
-                val startedAt = System.currentTimeMillis()
-                val result = runCatching {
-                    val invalidChars = Regex("[\\/:*?\"<>|]+")
-                    val rawBase = (sourceTitle?.takeIf { it.isNotBlank() } ?: "YouTube_Video")
-                        .substringBeforeLast('.')
-                        .replace(invalidChars, "_")
-                        .take(48)
-                    val safeQual = shortInfo.replace(invalidChars, "_").replace(" ", "_").take(28)
+            val startedAt = System.currentTimeMillis()
+            val result = runCatching {
+                val invalidChars = Regex("[\\/:*?\"<>|]+")
+                val rawBase = (sourceTitle?.takeIf { it.isNotBlank() } ?: "YouTube_Video")
+                    .substringBeforeLast('.')
+                    .replace(invalidChars, "_")
+                    .take(48)
+                val safeQual = shortInfo.replace(invalidChars, "_").replace(" ", "_").take(28)
 
-                    val opusSupported = YouTubeResolver.isOpusSupported()
-                    val candidates = quality.downloadCandidatePairs(audioPref, opusSupported)
+                val opusSupported = YouTubeResolver.isOpusSupported()
+                val candidates = quality.downloadCandidatePairs(audioPref, opusSupported)
 
-                    val tempDir = getPermanentWorkDir(appCtx)
-                    var finalFileName = "${rawBase}_${safeQual}.mp4"
-                    var finalMime = "video/mp4"
-                    var rawVideo: File? = null
-                    var rawAudio: File? = null
-                    var tempOut: File? = null
+                val tempDir = File(appCtx.cacheDir, "track_export").apply { mkdirs() }
+                var finalFileName = "${rawBase}_${safeQual}.mp4"
+                var finalMime = "video/mp4"
+                var rawVideo: File? = null
+                var rawAudio: File? = null
+                var tempOut: File? = null
 
-                    try {
-                        var lastError: Throwable? = null
-                        var succeeded = false
+                try {
+                    var lastError: Throwable? = null
+                    var succeeded = false
 
-                        for (pair in candidates) {
-                            if (cancelFlag.get()) error("İptal edildi")
-                            combinedCounters.remove(id)
-                            runCatching { rawVideo?.delete() }
-                            runCatching { rawAudio?.delete() }
-                            runCatching { tempOut?.delete() }
-
-                            val audioUrl = pair.audioUrl
-                            val isOpus = (audioPref == YouTubeAudioPreference.OPUS && opusSupported) ||
-                                (audioUrl != null && audioUrl.contains("mime=audio%2Fwebm", ignoreCase = true))
-                            val outExt = when {
-                                pair.isMuxed -> "mp4"
-                                isOpus -> "mkv"
-                                else -> "mp4"
-                            }
-                            finalMime = if (outExt == "mkv") "video/x-matroska" else "video/mp4"
-                            finalFileName = "${rawBase}_${safeQual}.$outExt"
-
-                            val vExt = YouTubeResolver.containerExtensionForUrl(pair.videoUrl, "mp4")
-                            val aExt = YouTubeResolver.containerExtensionForUrl(audioUrl, if (isOpus) "webm" else "m4a")
-                            val curRawVideo = File(tempDir, "rawv_${id}.$vExt").also { rawVideo = it }
-                            val curRawAudio = File(tempDir, "rawa_${id}.$aExt").also { rawAudio = it }
-                            val curOut = File(tempDir, "export_${id}.$outExt").also { tempOut = it }
-
-                            val attemptRes = runCatching {
-                                if (pair.isHls) {
-                                    val args = arrayOf(
-                                        "-nostdin", "-y", "-threads", "1",
-                                        "-i", pair.videoUrl,
-                                        "-c:v", "copy", "-c:a", "copy",
-                                        curOut.absolutePath
-                                    )
-                                    runFfmpegAsync(id, args, 0L, startedAt, cancelFlag, null)
-                                } else if (pair.isMuxed || audioUrl.isNullOrBlank()) {
-                                    downloadDirectHttpParallel(
-                                        id = id,
-                                        urlStr = pair.videoUrl,
-                                        outFile = curOut,
-                                        startedAt = startedAt,
-                                        cancelFlag = cancelFlag
-                                    )
-                                } else {
-                                    coroutineScope {
-                                        val vJob = async(Dispatchers.IO) {
-                                            downloadDirectHttpRaw(pair.videoUrl, curRawVideo, cancelFlag) { delta, sourceExpected ->
-                                                reportCombinedBytes(id, startedAt, delta, sourceExpected)
-                                            }
-                                        }
-                                        val aJob = async(Dispatchers.IO) {
-                                            downloadDirectHttpRaw(audioUrl, curRawAudio, cancelFlag) { delta, sourceExpected ->
-                                                reportCombinedBytes(id, startedAt, delta, sourceExpected)
-                                            }
-                                        }
-                                        vJob.await()
-                                        aJob.await()
-                                    }
-                                    if (cancelFlag.get()) error("İptal edildi")
-                                    if (!curRawVideo.exists() || curRawVideo.length() == 0L) error("Video akışı indirilemedi")
-                                    if (!curRawAudio.exists() || curRawAudio.length() == 0L) error("Ses akışı indirilemedi")
-
-                                    val muxArgs = buildList {
-                                        addAll(listOf(
-                                            "-nostdin", "-y",
-                                            "-i", curRawVideo.absolutePath,
-                                            "-i", curRawAudio.absolutePath,
-                                            "-map", "0:v:0", "-map", "1:a:0",
-                                            "-c:v", "copy", "-c:a", "copy"
-                                        ))
-                                        if (outExt == "mp4") addAll(listOf("-movflags", "+faststart"))
-                                        add(curOut.absolutePath)
-                                    }.toTypedArray()
-                                    val rc = FFmpegKit.executeWithArguments(muxArgs)
-                                    if (!ReturnCode.isSuccess(rc.returnCode) || !curOut.exists() || curOut.length() == 0L) {
-                                        val detail = rc.allLogsAsString?.lineSequence()?.lastOrNull { it.isNotBlank() }?.take(120)
-                                        error("Birleştirme hatası (${rc.returnCode})${if (!detail.isNullOrBlank()) ": $detail" else ""}")
-                                    }
-                                }
-                                if (cancelFlag.get()) error("İptal edildi")
-                                if (!curOut.exists() || curOut.length() == 0L) error("Video dosyası oluşturulamadı")
-                                curOut
-                            }
-
-                            if (attemptRes.isSuccess) {
-                                val readyFile = attemptRes.getOrThrow()
-                                saveToDownloads(appCtx, readyFile, finalFileName, finalMime)
-                                runCatching { readyFile.delete() }
-                                succeeded = true
-                                break
-                            } else {
-                                runCatching { curOut.delete() }
-                                lastError = attemptRes.exceptionOrNull()
-                                if (cancelFlag.get()) throw lastError ?: error("İptal edildi")
-                            }
-                        }
-
-                        if (!succeeded) throw lastError ?: error("Video indirilemedi")
-                        "İndirilenler/MuxMaster/$finalFileName"
-                    } finally {
+                    for (pair in candidates) {
+                        if (cancelFlag.get()) error("İptal edildi")
+                        combinedCounters.remove(id)
                         runCatching { rawVideo?.delete() }
                         runCatching { rawAudio?.delete() }
                         runCatching { tempOut?.delete() }
-                    }
-                }
 
-                jobs.remove(id)
-                combinedCounters.remove(id)
-                if (cancelFlag.get()) {
-                    cancelledIds.remove(id)
-                    return@launch
-                }
-                cancelledIds.remove(id)
-                result.onSuccess { savedLoc ->
-                    persistedMap[id] = PersistedDownload(
-                        id = id,
-                        title = initState.title,
-                        savedLocation = savedLoc,
-                        status = "COMPLETED",
-                        canResume = false
-                    )
-                    savePersisted()
-                    withContext(Dispatchers.Main) {
-                        updateItem(id) {
-                            it.copy(progressPct = 100f, isFinished = true, savedLocation = savedLoc, speedBytesPerSec = 0L, etaSeconds = null)
+                        val audioUrl = pair.audioUrl
+                        val isOpus = (audioPref == YouTubeAudioPreference.OPUS && opusSupported) ||
+                            (audioUrl != null && audioUrl.contains("mime=audio%2Fwebm", ignoreCase = true))
+                        val outExt = when {
+                            pair.isMuxed -> "mp4"
+                            isOpus -> "mkv"
+                            else -> "mp4"
                         }
-                        Toast.makeText(appCtx, "Kaydedildi: $savedLoc", Toast.LENGTH_LONG).show()
-                    }
-                }.onFailure { err ->
-                    val msg = err.localizedMessage ?: "Video indirilemedi"
-                    withContext(Dispatchers.Main) {
-                        updateItem(id) {
-                            it.copy(isFinished = true, errorText = msg, speedBytesPerSec = 0L, etaSeconds = null)
-                        }
-                    }
-                }
-            } finally {
-                releaseDownloadWakeLock()
-            }
-        }
-        jobs[id] = job
-    }
+                        finalMime = if (outExt == "mkv") "video/x-matroska" else "video/mp4"
+                        finalFileName = "${rawBase}_${safeQual}.$outExt"
 
-    fun startGenericVideoDownload(
-        ctx: Context,
-        sourceUri: Uri,
-        sourceTitle: String? = null,
-        extraHeaders: Map<String, String> = emptyMap(),
-        totalDurationMs: Long = 0L
-    ) {
-        val appCtx = ctx.applicationContext
-        ensureLoaded(appCtx)
-        val id = "vid_${System.currentTimeMillis()}_${sourceUri.hashCode().and(0xFFFF)}"
-        val rawTitle = sourceTitle?.takeIf { it.isNotBlank() && it != "Video" }
-            ?: runCatching { resolveDisplayName(appCtx, sourceUri) }.getOrNull()?.takeIf { it.isNotBlank() }
-            ?: sourceUri.lastPathSegment?.substringAfterLast('/')?.substringBefore('?')?.takeIf { it.isNotBlank() }
-            ?: "Video"
-        val displayTitle = "Video: ${rawTitle.take(40)}"
-        val invalidChars = Regex("[\\\\/:*?\"<>|]+")
-        val origUrl = sourceUri.toString()
-        val scheme = sourceUri.scheme?.lowercase(Locale.US) ?: ""
-        val isHttp = scheme == "http" || scheme == "https"
+                        val vExt = YouTubeResolver.containerExtensionForUrl(pair.videoUrl, "mp4")
+                        val aExt = YouTubeResolver.containerExtensionForUrl(audioUrl, if (isOpus) "webm" else "m4a")
+                        val curRawVideo = File(tempDir, "rawv_${id}.$vExt").also { rawVideo = it }
+                        val curRawAudio = File(tempDir, "rawa_${id}.$aExt").also { rawAudio = it }
+                        val curOut = File(tempDir, "export_${id}.$outExt").also { tempOut = it }
 
-        val resolvedDownloadUrl = if (isHttp &&
-            DriveStreamResolver.isGoogleDriveUrl(origUrl) &&
-            !origUrl.contains("googleusercontent.com", ignoreCase = true)
-        ) {
-            val driveId = DriveStreamResolver.extractDriveFileId(origUrl)
-            if (driveId != null) {
-                "https://drive.usercontent.google.com/download?id=$driveId&export=download&confirm=t"
-            } else origUrl
-        } else origUrl
-
-        val knownExts = setOf("mp4", "mkv", "avi", "webm", "mov", "flv", "ts", "m4v", "wmv", "3gp", "mpg", "mpeg")
-        val urlExt = resolvedDownloadUrl.substringBefore('?').substringBefore('#')
-            .substringAfterLast('.', "").lowercase(Locale.US)
-            .takeIf { it in knownExts }
-        val titleExt = rawTitle.substringAfterLast('.', "").lowercase(Locale.US)
-            .takeIf { it in knownExts }
-        val ext = titleExt ?: urlExt ?: "mp4"
-        val finalBase = rawTitle.substringBeforeLast('.')
-            .replace(invalidChars, "_")
-            .trim()
-            .ifBlank { "MuxMaster_Video" }
-            .take(64)
-
-        val directDir = getDirectDownloadsDirIfWritable()
-        val tempDir = directDir ?: getPermanentWorkDir(appCtx)
-        val tempOut = if (directDir != null) {
-            File(directDir, "${finalBase}.${ext}.part")
-        } else {
-            File(tempDir, "export_${id}.$ext")
-        }
-        val metaFile = File(getPermanentWorkDir(appCtx), "export_${id}.segments")
-
-        if (isHttp) {
-            launchGenericHttpJob(
-                appCtx = appCtx,
-                id = id,
-                displayTitle = displayTitle,
-                resolvedDownloadUrl = resolvedDownloadUrl,
-                extraHeaders = extraHeaders,
-                initialExt = ext,
-                initialBase = finalBase,
-                tempOut = tempOut,
-                metaFile = metaFile,
-                totalDurationMs = totalDurationMs,
-                isResume = false
-            )
-        } else {
-            // Local / SAF copy
-            val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
-            cancelledIds[id] = cancelFlag
-            val initState = TrackDownloadState(id = id, title = displayTitle)
-            downloads.add(initState)
-            postProgressNotif(initState, force = true)
-
-            val job = scope.launch {
-                acquireDownloadWakeLock(appCtx)
-                try {
-                    val startedAt = System.currentTimeMillis()
-                    val result = runCatching {
-                        val real = InputAccess.realPath(appCtx, sourceUri)
-                        val inputStream = if (real != null && File(real).exists()) {
-                            File(real).inputStream()
-                        } else {
-                            appCtx.contentResolver.openInputStream(sourceUri)
-                                ?: error("Video dosyası okunamadı")
-                        }
-                        val totalBytes = if (real != null && File(real).exists()) {
-                            File(real).length()
-                        } else {
-                            runCatching {
-                                appCtx.contentResolver.openAssetFileDescriptor(sourceUri, "r")?.use { it.length } ?: -1L
-                            }.getOrDefault(-1L)
-                        }
-                        val tracker = SpeedTracker(startedAt)
-                        inputStream.use { inp ->
-                            java.io.BufferedOutputStream(tempOut.outputStream(), 512 * 1024).use { out ->
-                                val buf = ByteArray(512 * 1024)
-                                var done = 0L
-                                var lastUi = 0L
-                                while (!cancelFlag.get()) {
-                                    val n = inp.read(buf)
-                                    if (n <= 0) break
-                                    out.write(buf, 0, n)
-                                    done += n
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastUi >= 500L) {
-                                        lastUi = now
-                                        val speed = tracker.sample(now, done)
-                                        val pct = if (totalBytes > 0L) ((done * 100f) / totalBytes.toFloat()).coerceIn(0f, 99.9f) else null
-                                        val eta = if (totalBytes > done && speed > 1024L) ((totalBytes - done) / speed).coerceAtLeast(1L) else null
-                                        updateItem(id) {
-                                            it.copy(
-                                                progressPct = pct,
-                                                downloadedBytes = done,
-                                                totalBytes = totalBytes.coerceAtLeast(0L),
-                                                networkBytes = done,
-                                                speedBytesPerSec = speed,
-                                                etaSeconds = eta
-                                            )
+                        val attemptRes = runCatching {
+                            if (pair.isHls) {
+                                val args = arrayOf(
+                                    "-nostdin", "-y", "-threads", "1",
+                                    "-i", pair.videoUrl,
+                                    "-c:v", "copy", "-c:a", "copy",
+                                    curOut.absolutePath
+                                )
+                                runFfmpegAsync(id, args, 0L, startedAt, cancelFlag, null)
+                            } else if (pair.isMuxed || audioUrl.isNullOrBlank()) {
+                                downloadDirectHttpParallel(
+                                    id = id,
+                                    urlStr = pair.videoUrl,
+                                    outFile = curOut,
+                                    startedAt = startedAt,
+                                    cancelFlag = cancelFlag
+                                )
+                            } else {
+                                coroutineScope {
+                                    val vJob = async(Dispatchers.IO) {
+                                        downloadDirectHttpRaw(pair.videoUrl, curRawVideo, cancelFlag) { delta, sourceExpected ->
+                                            reportCombinedBytes(id, startedAt, delta, sourceExpected)
                                         }
                                     }
-                                }
-                                out.flush()
-                            }
-                        }
-                        if (cancelFlag.get()) error("İptal edildi")
-                        if (!tempOut.exists() || tempOut.length() == 0L) error("Video dosyası oluşturulamadı")
-                        val finalMime = mimeForExt(ext)
-                        val finalFileName = "${finalBase}.${ext}"
-                        saveToDownloads(appCtx, tempOut, finalFileName, finalMime)
-                        runCatching { tempOut.delete() }
-                        "İndirilenler/MuxMaster/$finalFileName"
-                    }
-                    jobs.remove(id)
-                    if (cancelFlag.get()) {
-                        runCatching { tempOut.delete() }
-                        cancelledIds.remove(id)
-                        return@launch
-                    }
-                    cancelledIds.remove(id)
-                    result.onSuccess { savedLoc ->
-                        persistedMap[id] = PersistedDownload(
-                            id = id, title = displayTitle, savedLocation = savedLoc, status = "COMPLETED", canResume = false
-                        )
-                        savePersisted()
-                        withContext(Dispatchers.Main) {
-                            updateItem(id) {
-                                it.copy(progressPct = 100f, isFinished = true, savedLocation = savedLoc, speedBytesPerSec = 0L, etaSeconds = null)
-                            }
-                            Toast.makeText(appCtx, "Kaydedildi: $savedLoc", Toast.LENGTH_LONG).show()
-                        }
-                    }.onFailure { err ->
-                        runCatching { tempOut.delete() }
-                        val msg = err.localizedMessage ?: "Video kopyalanamadı"
-                        withContext(Dispatchers.Main) {
-                            updateItem(id) {
-                                it.copy(isFinished = true, errorText = msg, speedBytesPerSec = 0L, etaSeconds = null)
-                            }
-                        }
-                    }
-                } finally {
-                    releaseDownloadWakeLock()
-                }
-            }
-            jobs[id] = job
-        }
-    }
-
-    private fun getPermanentWorkDir(appCtx: Context): File {
-        val extDir = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.let { File(it, "MuxMaster_tmp") }
-        val chosen = if (extDir != null && (extDir.exists() || extDir.mkdirs())) extDir
-        else File(appCtx.filesDir, "MuxMaster_tmp").apply { mkdirs() }
-        return chosen
-    }
-
-    private fun getDirectDownloadsDirIfWritable(): File? {
-        return runCatching {
-            @Suppress("DEPRECATION")
-            val dlDir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "MuxMaster"
-            )
-            if (!dlDir.exists()) dlDir.mkdirs()
-            if (dlDir.exists() && dlDir.isDirectory && dlDir.canWrite()) {
-                val probe = File(dlDir, ".mx_write_test_${System.currentTimeMillis()}")
-                val ok = runCatching {
-                    probe.createNewFile() && probe.delete()
-                }.getOrDefault(false)
-                if (ok) dlDir else null
-            } else null
-        }.getOrNull()
-    }
-
-    private fun finalizeDownloadedFile(appCtx: Context, sourceFile: File, finalFileName: String, mimeType: String): String {
-        val dlDir = getDirectDownloadsDirIfWritable()
-        if (dlDir != null && sourceFile.parentFile?.absolutePath == dlDir.absolutePath) {
-            var target = File(dlDir, finalFileName)
-            if (target.exists() && target.absolutePath != sourceFile.absolutePath) {
-                val base = finalFileName.substringBeforeLast('.')
-                val extPart = finalFileName.substringAfterLast('.', "")
-                target = if (extPart.isNotEmpty()) File(dlDir, "${base}_${System.currentTimeMillis() % 10000}.$extPart")
-                else File(dlDir, "${base}_${System.currentTimeMillis() % 10000}")
-            }
-            if (sourceFile.renameTo(target)) {
-                runCatching {
-                    android.media.MediaScannerConnection.scanFile(
-                        appCtx,
-                        arrayOf(target.absolutePath),
-                        arrayOf(mimeType),
-                        null
-                    )
-                }
-                return "İndirilenler/MuxMaster/${target.name}"
-            }
-        }
-        saveToDownloads(appCtx, sourceFile, finalFileName, mimeType)
-        runCatching { sourceFile.delete() }
-        return "İndirilenler/MuxMaster/$finalFileName"
-    }
-
-    private fun mimeForExt(ext: String): String = when (ext.lowercase(Locale.US)) {
-        "mkv" -> "video/x-matroska"
-        "webm" -> "video/webm"
-        "avi" -> "video/x-msvideo"
-        "mov" -> "video/quicktime"
-        "ts" -> "video/mp2t"
-        else -> "video/mp4"
-    }
-
-    private fun launchGenericHttpJob(
-        appCtx: Context,
-        id: String,
-        displayTitle: String,
-        resolvedDownloadUrl: String,
-        extraHeaders: Map<String, String>,
-        initialExt: String,
-        initialBase: String,
-        tempOut: File,
-        metaFile: File,
-        totalDurationMs: Long,
-        isResume: Boolean
-    ) {
-        val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
-        val pauseFlag = java.util.concurrent.atomic.AtomicBoolean(false)
-        cancelledIds[id] = cancelFlag
-        pausedIds[id] = pauseFlag
-
-        val prevPersisted = persistedMap[id]
-        val initDone = if (isResume) (prevPersisted?.downloadedBytes ?: 0L) else 0L
-        val initTotal = if (isResume) (prevPersisted?.totalBytes ?: 0L) else 0L
-        val initPct = if (initTotal > 0L) ((initDone * 100f) / initTotal.toFloat()).coerceIn(0f, 99.9f) else null
-
-        val pRecord = PersistedDownload(
-            id = id,
-            title = displayTitle,
-            url = resolvedDownloadUrl,
-            ext = initialExt,
-            finalBase = initialBase,
-            tempPath = tempOut.absolutePath,
-            metaPath = metaFile.absolutePath,
-            downloadedBytes = initDone,
-            totalBytes = initTotal,
-            status = "ACTIVE",
-            headers = extraHeaders,
-            totalDurationMs = totalDurationMs,
-            canResume = true
-        )
-        persistedMap[id] = pRecord
-        savePersisted()
-
-        val existingIdx = downloads.indexOfFirst { it.id == id }
-        val initState = TrackDownloadState(
-            id = id,
-            title = displayTitle,
-            progressPct = initPct,
-            downloadedBytes = initDone,
-            totalBytes = initTotal,
-            networkBytes = initDone,
-            isPaused = false,
-            canResume = true,
-            isFinished = false,
-            errorText = null
-        )
-        if (existingIdx >= 0) downloads[existingIdx] = initState else downloads.add(initState)
-        postProgressNotif(initState, force = true)
-
-        val job = scope.launch {
-            acquireDownloadWakeLock(appCtx)
-            try {
-                val startedAt = System.currentTimeMillis()
-                val invalidChars = Regex("[\\\\/:*?\"<>|]+")
-                val knownExts = setOf("mp4", "mkv", "avi", "webm", "mov", "flv", "ts", "m4v", "wmv", "3gp", "mpg", "mpeg")
-                var ext = initialExt
-                var finalBase = initialBase
-                var activeOut = tempOut
-                var lastSavedDone = initDone
-                var lastSavedTotal = initTotal
-                var lastPersistAt = 0L
-
-                val result = runCatching {
-                    val isHls = detectHlsSource(resolvedDownloadUrl, extraHeaders)
-                    val isDash = resolvedDownloadUrl.contains(".mpd", ignoreCase = true)
-                    if (isHls || isDash) {
-                        ext = "mp4"
-                        val hlsOut = File(tempOut.parentFile, "export_${id}.mp4")
-                        activeOut = hlsOut
-                        val args = mutableListOf("-nostdin", "-y", "-threads", "1")
-                        if (extraHeaders.isNotEmpty()) {
-                            val hdrStr = extraHeaders.entries.joinToString("\r\n") { "${it.key}: ${it.value}" } + "\r\n"
-                            args += listOf("-headers", hdrStr)
-                        }
-                        args += listOf(
-                            "-i", resolvedDownloadUrl,
-                            "-c:v", "copy", "-c:a", "copy",
-                            "-movflags", "+faststart",
-                            hlsOut.absolutePath
-                        )
-                        runFfmpegAsync(id, args.toTypedArray(), totalDurationMs, startedAt, cancelFlag, null)
-                    } else {
-                        val meta = downloadDirectHttpFast(
-                            id = id,
-                            urlStr = resolvedDownloadUrl,
-                            outFile = activeOut,
-                            metaFile = metaFile,
-                            startedAt = startedAt,
-                            cancelFlag = cancelFlag,
-                            pauseFlag = pauseFlag,
-                            extraHeaders = extraHeaders,
-                            maxWorkers = 4, // Ultra-serin & stabil tavan: 2–4 adaptif kalıcı bağlantı
-                            reportProgress = { done, total, speed, eta ->
-                                lastSavedDone = done
-                                if (total > 0L) lastSavedTotal = total
-                                val pct = if (total > 0L) ((done * 100f) / total.toFloat()).coerceIn(0f, 99.9f) else null
-                                val now = System.currentTimeMillis()
-                                if (now - lastPersistAt >= 4_000L) {
-                                    lastPersistAt = now
-                                    persistedMap[id]?.let { cur ->
-                                        persistedMap[id] = cur.copy(downloadedBytes = done, totalBytes = total.coerceAtLeast(0L))
-                                        savePersisted()
+                                    val aJob = async(Dispatchers.IO) {
+                                        downloadDirectHttpRaw(audioUrl, curRawAudio, cancelFlag) { delta, sourceExpected ->
+                                            reportCombinedBytes(id, startedAt, delta, sourceExpected)
+                                        }
                                     }
+                                    vJob.await()
+                                    aJob.await()
                                 }
-                                updateItem(id) {
-                                    it.copy(
-                                        progressPct = pct,
-                                        downloadedBytes = done,
-                                        totalBytes = total.coerceAtLeast(0L),
-                                        networkBytes = done,
-                                        speedBytesPerSec = speed,
-                                        etaSeconds = eta,
-                                        isPaused = false,
-                                        canResume = true
-                                    )
-                                }
-                            }
-                        )
-                        if (!meta.suggestedFileName.isNullOrBlank()) {
-                            val dispExt = meta.suggestedFileName.substringAfterLast('.', "")
-                                .lowercase(Locale.US)
-                                .takeIf { it in knownExts }
-                            if (dispExt != null) ext = dispExt
-                            val dispBase = meta.suggestedFileName.substringBeforeLast('.')
-                                .replace(invalidChars, "_")
-                                .trim()
-                                .take(64)
-                            if (dispBase.isNotBlank()) finalBase = dispBase
-                        } else if (meta.contentType != null) {
-                            val ct = meta.contentType.lowercase(Locale.US)
-                            when {
-                                ct.contains("matroska") -> ext = "mkv"
-                                ct.contains("webm") -> ext = "webm"
-                                ct.contains("x-msvideo") || ct.contains("avi") -> ext = "avi"
-                                ct.contains("quicktime") -> ext = "mov"
-                                ct.contains("mp4") -> ext = "mp4"
-                            }
-                        }
-                    }
+                                if (cancelFlag.get()) error("İptal edildi")
+                                if (!curRawVideo.exists() || curRawVideo.length() == 0L) error("Video akışı indirilemedi")
+                                if (!curRawAudio.exists() || curRawAudio.length() == 0L) error("Ses akışı indirilemedi")
 
-                    if (cancelFlag.get()) error("İptal edildi")
-                    if (pauseFlag.get()) error("Duraklatıldı")
-                    if (!activeOut.exists() || activeOut.length() == 0L) {
-                        if (lastSavedDone > 0L) {
-                            error("İndirme tamamlandı ancak geçici dosya bulunamadı (depolama alanını kontrol edin)")
+                                val muxArgs = buildList {
+                                    addAll(listOf(
+                                        "-nostdin", "-y",
+                                        "-i", curRawVideo.absolutePath,
+                                        "-i", curRawAudio.absolutePath,
+                                        "-map", "0:v:0", "-map", "1:a:0",
+                                        "-c:v", "copy", "-c:a", "copy"
+                                    ))
+                                    if (outExt == "mp4") addAll(listOf("-movflags", "+faststart"))
+                                    add(curOut.absolutePath)
+                                }.toTypedArray()
+                                val rc = FFmpegKit.executeWithArguments(muxArgs)
+                                if (!ReturnCode.isSuccess(rc.returnCode) || !curOut.exists() || curOut.length() == 0L) {
+                                    val detail = rc.allLogsAsString?.lineSequence()?.lastOrNull { it.isNotBlank() }?.take(120)
+                                    error("Birleştirme hatası (${rc.returnCode})${if (!detail.isNullOrBlank()) ": $detail" else ""}")
+                                }
+                            }
+                            if (cancelFlag.get()) error("İptal edildi")
+                            if (!curOut.exists() || curOut.length() == 0L) error("Video dosyası oluşturulamadı")
+                            curOut
+                        }
+
+                        if (attemptRes.isSuccess) {
+                            val readyFile = attemptRes.getOrThrow()
+                            saveToDownloads(appCtx, readyFile, finalFileName, finalMime)
+                            runCatching { readyFile.delete() }
+                            succeeded = true
+                            break
                         } else {
-                            error("Video dosyası oluşturulamadı (boş)")
+                            runCatching { curOut.delete() }
+                            lastError = attemptRes.exceptionOrNull()
+                            if (cancelFlag.get()) throw lastError ?: error("İptal edildi")
                         }
                     }
-                    val finalFileName = "${finalBase}.${ext}"
-                    val savedLoc = finalizeDownloadedFile(appCtx, activeOut, finalFileName, mimeForExt(ext))
-                    runCatching { metaFile.delete() }
-                    savedLoc
-                }
 
-                jobs.remove(id)
-                sessionIds.remove(id)
-                val wasCancelled = cancelFlag.get()
-                val wasPaused = pauseFlag.get()
+                    if (!succeeded) throw lastError ?: error("Video indirilemedi")
+                    "İndirilenler/MuxMaster/$finalFileName"
+                } finally {
+                    runCatching { rawVideo?.delete() }
+                    runCatching { rawAudio?.delete() }
+                    runCatching { tempOut?.delete() }
+                }
+            }
+
+            jobs.remove(id)
+            combinedCounters.remove(id)
+            if (cancelFlag.get()) {
                 cancelledIds.remove(id)
-                pausedIds.remove(id)
-
-                if (wasCancelled) {
-                    runCatching { activeOut.delete() }
-                    runCatching { metaFile.delete() }
-                    persistedMap.remove(id)
-                    savePersisted()
-                    return@launch
+                return@launch
+            }
+            cancelledIds.remove(id)
+            result.onSuccess { savedLoc ->
+                withContext(Dispatchers.Main) {
+                    updateItem(id) {
+                        it.copy(progressPct = 100f, isFinished = true, savedLocation = savedLoc)
+                    }
+                    Toast.makeText(appCtx, "Kaydedildi: $savedLoc", Toast.LENGTH_LONG).show()
                 }
-
-                if (wasPaused) {
-                    val canRes = activeOut.exists() && metaFile.exists()
-                    persistedMap[id]?.let { cur ->
-                        persistedMap[id] = cur.copy(
-                            downloadedBytes = lastSavedDone,
-                            totalBytes = lastSavedTotal,
-                            status = "PAUSED",
-                            canResume = canRes,
-                            errorText = null
-                        )
-                        savePersisted()
-                    }
-                    withContext(Dispatchers.Main) {
-                        updateItem(id) {
-                            it.copy(
-                                isPaused = true,
-                                canResume = canRes,
-                                speedBytesPerSec = 0L,
-                                etaSeconds = null,
-                                downloadedBytes = lastSavedDone,
-                                totalBytes = lastSavedTotal
-                            )
-                        }
-                    }
-                    return@launch
+                delay(7_000L)
+                withContext(Dispatchers.Main) {
+                    downloads.removeAll { it.id == id && it.isFinished }
                 }
-
-                result.onSuccess { savedLoc ->
-                    persistedMap[id] = PersistedDownload(
-                        id = id,
-                        title = displayTitle,
-                        savedLocation = savedLoc,
-                        downloadedBytes = lastSavedDone,
-                        totalBytes = lastSavedTotal,
-                        status = "COMPLETED",
-                        canResume = false
-                    )
-                    savePersisted()
-                    withContext(Dispatchers.Main) {
-                        updateItem(id) {
-                            it.copy(
-                                progressPct = 100f,
-                                isFinished = true,
-                                isPaused = false,
-                                canResume = false,
-                                savedLocation = savedLoc,
-                                speedBytesPerSec = 0L,
-                                etaSeconds = null
-                            )
-                        }
-                        Toast.makeText(appCtx, "Kaydedildi: $savedLoc", Toast.LENGTH_LONG).show()
-                    }
-                }.onFailure { err ->
-                    // Kısmi dosyayı ASLA silme: kullanıcı Devam Et diyebilsin!
-                    val canRes = activeOut.exists() && metaFile.exists()
-                    val msg = err.localizedMessage ?: "Bağlantı kesildi"
-                    persistedMap[id]?.let { cur ->
-                        persistedMap[id] = cur.copy(
-                            downloadedBytes = lastSavedDone,
-                            totalBytes = lastSavedTotal,
-                            status = "ERROR",
-                            canResume = canRes,
-                            errorText = msg
-                        )
-                        savePersisted()
-                    }
-                    withContext(Dispatchers.Main) {
-                        updateItem(id) {
-                            it.copy(
-                                isFinished = true,
-                                isPaused = false,
-                                canResume = canRes,
-                                errorText = msg,
-                                speedBytesPerSec = 0L,
-                                etaSeconds = null,
-                                downloadedBytes = lastSavedDone,
-                                totalBytes = lastSavedTotal
-                            )
-                        }
-                        Toast.makeText(appCtx, "İndirme durdu: $msg", Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Video indirilemedi"
+                withContext(Dispatchers.Main) {
+                    updateItem(id) {
+                        it.copy(isFinished = true, errorText = msg)
                     }
                 }
-            } finally {
-                releaseDownloadWakeLock()
             }
         }
         jobs[id] = job
     }
-
-    private class SpeedTracker(private val startedAt: Long, private val initialBytes: Long = 0L, private val windowMs: Long = 3_500L) {
-        private val samples = java.util.ArrayDeque<Pair<Long, Long>>()
-        private var emaSpeed = 0.0
-
-        @Synchronized
-        fun sample(now: Long, totalBytes: Long): Long {
-            samples.addLast(now to totalBytes)
-            while (samples.size > 2 && now - samples.first().first > windowMs) {
-                samples.removeFirst()
-            }
-            val oldest = samples.firstOrNull()
-            val instant = if (oldest != null && now - oldest.first >= 400L) {
-                ((totalBytes - oldest.second).coerceAtLeast(0L) * 1000.0) / (now - oldest.first).toDouble()
-            } else {
-                val elapsed = (now - startedAt).coerceAtLeast(400L).toDouble()
-                ((totalBytes - initialBytes).coerceAtLeast(0L) * 1000.0) / elapsed
-            }
-            emaSpeed = if (emaSpeed <= 0.0 || instant <= 0.0) {
-                instant
-            } else if (instant > emaSpeed * 1.45 || instant < emaSpeed * 0.35) {
-                emaSpeed * 0.55 + instant * 0.45
-            } else {
-                emaSpeed * 0.72 + instant * 0.28
-            }
-            return emaSpeed.toLong().coerceAtLeast(0L)
-        }
-    }
-
-    private data class HttpDownloadMeta(
-        val suggestedFileName: String? = null,
-        val contentType: String? = null
-    )
 
     private class CombinedCounter {
         val bytes = java.util.concurrent.atomic.AtomicLong(0L)
         val totalExpected = java.util.concurrent.atomic.AtomicLong(0L)
         val knownSources = java.util.concurrent.ConcurrentHashMap<Int, Long>()
-        @Volatile var tracker: SpeedTracker? = null
+        val windowSamples = java.util.ArrayDeque<Pair<Long, Long>>()
     }
 
     private val combinedCounters = java.util.concurrent.ConcurrentHashMap<String, CombinedCounter>()
 
     private fun reportCombinedBytes(id: String, startedAt: Long, delta: Long, sourceExpected: Pair<Int, Long>) {
         val cc = combinedCounters.getOrPut(id) { CombinedCounter() }
-        if (cc.tracker == null) {
-            synchronized(cc) {
-                if (cc.tracker == null) cc.tracker = SpeedTracker(startedAt)
-            }
-        }
         if (sourceExpected.second > 0L) {
             cc.knownSources[sourceExpected.first] = sourceExpected.second
             cc.totalExpected.set(cc.knownSources.values.sum())
         }
         val totalDone = cc.bytes.addAndGet(delta)
         val now = System.currentTimeMillis()
-        val speed = cc.tracker?.sample(now, totalDone) ?: 0L
+        val speed: Long
+        synchronized(cc.windowSamples) {
+            cc.windowSamples.addLast(now to totalDone)
+            while (cc.windowSamples.size > 2 && now - cc.windowSamples.first().first > 2000L) {
+                cc.windowSamples.removeFirst()
+            }
+            val oldest = cc.windowSamples.firstOrNull()
+            speed = if (oldest != null && now - oldest.first >= 250L) {
+                ((totalDone - oldest.second).coerceAtLeast(0L) * 1000L) / (now - oldest.first)
+            } else {
+                val elapsed = (now - startedAt).coerceAtLeast(500L)
+                (totalDone * 1000L) / elapsed
+            }
+        }
         val exp = cc.totalExpected.get()
         val pct = if (exp > 0L) ((totalDone * 100f) / exp.toFloat()).coerceIn(0f, 99.9f) else null
-        val eta = if (exp > totalDone && speed > 1024L) ((exp - totalDone) / speed).coerceAtLeast(1L) else null
+        val eta = if (exp > totalDone && speed > 1024L) (exp - totalDone) / speed else null
         updateItem(id) {
             it.copy(
                 progressPct = pct,
                 downloadedBytes = totalDone,
-                totalBytes = exp,
                 networkBytes = totalDone,
                 speedBytesPerSec = speed,
                 etaSeconds = eta
@@ -3286,490 +2468,140 @@ internal object TrackDownloadManager {
         }
     }
 
-    private fun openHttpConnectionWithRedirects(
-        urlStr: String,
-        userAgent: String,
-        sendYoutubeReferer: Boolean,
-        extraHeaders: Map<String, String> = emptyMap(),
-        rangeHeader: String? = null,
-        maxRedirects: Int = 8
-    ): Pair<java.net.HttpURLConnection, String> {
-        var currentUrl = urlStr
-        for (hop in 0..maxRedirects) {
-            val conn = (java.net.URL(currentUrl).openConnection() as java.net.HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                instanceFollowRedirects = false
-                useCaches = false
-                setRequestProperty("User-Agent", userAgent)
-                setRequestProperty("Accept-Encoding", "identity")
-                setRequestProperty("Connection", "keep-alive")
-                if (sendYoutubeReferer) {
-                    setRequestProperty("Referer", "https://www.youtube.com/")
-                    setRequestProperty("Origin", "https://www.youtube.com")
-                }
-                extraHeaders.forEach { (k, v) ->
-                    val lk = k.lowercase(Locale.US)
-                    if (lk != "range" && lk != "host" && lk != "accept-encoding" && lk != "connection") {
-                        setRequestProperty(k, v)
-                    }
-                }
-                if (rangeHeader != null) setRequestProperty("Range", rangeHeader)
-            }
-            val code = conn.responseCode
-            if (code == java.net.HttpURLConnection.HTTP_MOVED_PERM ||
-                code == java.net.HttpURLConnection.HTTP_MOVED_TEMP ||
-                code == java.net.HttpURLConnection.HTTP_SEE_OTHER ||
-                code == 307 || code == 308
-            ) {
-                val loc = conn.getHeaderField("Location")
-                conn.disconnect()
-                if (loc.isNullOrBlank()) error("Yönlendirme adresi boş (HTTP $code)")
-                currentUrl = java.net.URL(java.net.URL(currentUrl), loc).toString()
-                continue
-            }
-            return conn to currentUrl
-        }
-        error("Çok fazla yönlendirme")
-    }
-
-    private fun parseContentDispositionFilename(header: String?): String? {
-        if (header.isNullOrBlank()) return null
-        val utf8Match = Regex("""filename\*\s*=\s*UTF-8''([^;\r\n]+)""", RegexOption.IGNORE_CASE).find(header)
-        if (utf8Match != null) {
-            return runCatching { java.net.URLDecoder.decode(utf8Match.groupValues[1].trim(), "UTF-8") }.getOrNull()
-                ?.takeIf { it.isNotBlank() }
-        }
-        val plainMatch = Regex("""filename\s*=\s*"?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE).find(header)
-        return plainMatch?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
-    }
-
-    private fun extractDriveConfirmUrl(html: String, baseUrl: String): String? {
-        val actionMatch = Regex("""action="([^"]+)"""").find(html)
-        if (actionMatch != null) {
-            val action = actionMatch.groupValues[1].replace("&amp;", "&")
-            val inputs = Regex("""<input[^>]+name="([^"]+)"[^>]+value="([^"]*)"""").findAll(html)
-                .map { "${java.net.URLEncoder.encode(it.groupValues[1], "UTF-8")}=${java.net.URLEncoder.encode(it.groupValues[2], "UTF-8")}" }
-                .joinToString("&")
-            if (inputs.isNotBlank()) {
-                val sep = if (action.contains('?')) '&' else '?'
-                return "$action$sep$inputs"
-            }
-        }
-        val confirmMatch = Regex("""confirm=([0-9A-Za-z_-]+)""").find(html)
-        if (confirmMatch != null) {
-            val sep = if (baseUrl.contains('?')) '&' else '?'
-            return "${baseUrl}${sep}confirm=${confirmMatch.groupValues[1]}"
-        }
-        return null
-    }
-
-    private fun loadSegmentCheckpoints(metaFile: File, expectedTotal: Long): Pair<Long, MutableMap<Int, Long>>? {
-        if (!metaFile.exists()) return null
-        return runCatching {
-            val lines = metaFile.readLines()
-            var total = -1L
-            var segSize = -1L
-            val progress = mutableMapOf<Int, Long>()
-            lines.forEach { line ->
-                val parts = line.split('=', limit = 2)
-                if (parts.size != 2) return@forEach
-                when (parts[0]) {
-                    "total" -> total = parts[1].toLongOrNull() ?: -1L
-                    "segSize" -> segSize = parts[1].toLongOrNull() ?: -1L
-                    else -> {
-                        val idx = parts[0].toIntOrNull()
-                        val w = parts[1].toLongOrNull()
-                        if (idx != null && w != null && w > 0L) progress[idx] = w
-                    }
-                }
-            }
-            if (total == expectedTotal && segSize > 0L) segSize to progress else null
-        }.getOrNull()
-    }
-
-    private fun saveSegmentCheckpoints(metaFile: File, total: Long, segSize: Long, segProgress: java.util.concurrent.ConcurrentHashMap<Int, Long>) {
-        runCatching {
-            val sb = StringBuilder(256)
-            sb.append("total=").append(total).append('\n')
-            sb.append("segSize=").append(segSize).append('\n')
-            segProgress.entries.sortedBy { it.key }.forEach { (idx, written) ->
-                if (written > 0L) sb.append(idx).append('=').append(written).append('\n')
-            }
-            metaFile.writeText(sb.toString())
-        }
-    }
-
-    private suspend fun downloadDirectHttpFast(
-        id: String,
-        urlStr: String,
-        outFile: File,
-        metaFile: File? = null,
-        startedAt: Long,
-        cancelFlag: java.util.concurrent.atomic.AtomicBoolean,
-        pauseFlag: java.util.concurrent.atomic.AtomicBoolean? = null,
-        extraHeaders: Map<String, String> = emptyMap(),
-        maxWorkers: Int = 6,
-        reportProgress: (done: Long, total: Long, speed: Long, eta: Long?) -> Unit
-    ): HttpDownloadMeta {
-        System.setProperty("http.keepAlive", "true")
-        System.setProperty("http.maxConnections", "24")
-
-        val ua = extraHeaders.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
-            ?: if (DriveStreamResolver.isGoogleDriveUrl(urlStr)) DriveStreamResolver.DEFAULT_USER_AGENT
-            else YouTubeResolver.userAgentForStreamUrl(urlStr)
-        val needRef = YouTubeResolver.needsYoutubeReferer(urlStr)
-
-        var resolvedUrl = urlStr
-        var total = -1L
-        var supportsRange = false
-        var suggestedName: String? = null
-        var contentType: String? = null
-
-        for (probeAttempt in 0 until 2) {
-            val (probeConn, finalUrl) = openHttpConnectionWithRedirects(
-                urlStr = resolvedUrl,
-                userAgent = ua,
-                sendYoutubeReferer = needRef,
-                extraHeaders = extraHeaders,
-                rangeHeader = "bytes=0-0"
-            )
-            resolvedUrl = finalUrl
-            try {
-                val rc = probeConn.responseCode
-                contentType = probeConn.contentType
-                suggestedName = parseContentDispositionFilename(probeConn.getHeaderField("Content-Disposition"))
-                if (rc == 206) {
-                    supportsRange = true
-                    val cr = probeConn.getHeaderField("Content-Range")
-                    total = cr?.substringAfterLast('/')?.trim()?.toLongOrNull() ?: -1L
-                    break
-                } else if (rc in 200..299) {
-                    if (probeAttempt == 0 &&
-                        contentType?.contains("text/html", ignoreCase = true) == true &&
-                        DriveStreamResolver.isGoogleDriveUrl(resolvedUrl)
-                    ) {
-                        val html = probeConn.inputStream.bufferedReader().use { it.readText().take(64_000) }
-                        val confirmUrl = extractDriveConfirmUrl(html, resolvedUrl)
-                        if (!confirmUrl.isNullOrBlank()) {
-                            resolvedUrl = confirmUrl
-                            continue
-                        }
-                    }
-                    total = probeConn.contentLengthLong
-                    val acceptRanges = probeConn.getHeaderField("Accept-Ranges")
-                    supportsRange = acceptRanges?.contains("bytes", ignoreCase = true) == true && total > 0L
-                    break
-                } else {
-                    error("HTTP $rc")
-                }
-            } finally {
-                probeConn.disconnect()
-            }
-        }
-
-        val stopped = { cancelFlag.get() || (pauseFlag?.get() == true) }
-        val minParallelSize = 4L shl 20 // 4 MB
-        if (supportsRange && total >= minParallelSize) {
-            val loaded = if (metaFile != null && outFile.exists() && outFile.length() == total) {
-                loadSegmentCheckpoints(metaFile, total)
-            } else null
-
-            // Büyük ardışık segmentler (16–32 MB): daha az istek, daha düşük flash yazma yükü ve daha serin cihaz
-            val segSize = loaded?.first ?: (total / 24L).coerceIn(16L shl 20, 32L shl 20)
-            val segCount = ((total + segSize - 1L) / segSize).toInt()
-            val segProgress = java.util.concurrent.ConcurrentHashMap<Int, Long>()
-            loaded?.second?.forEach { (k, v) -> segProgress[k] = v }
-
-            if (!outFile.exists() || outFile.length() != total) {
-                java.io.RandomAccessFile(outFile, "rw").use { raf ->
-                    raf.setLength(total)
-                }
-            }
-
-            // Yalnızca henüz tamamlanmamış segmentleri kuyruğa ekle (gerçek Devam Et desteği!)
-            val queue = java.util.concurrent.ConcurrentLinkedQueue<Int>()
-            var alreadyDone = 0L
-            for (i in 0 until segCount) {
-                val segStart = i.toLong() * segSize
-                val segTotal = minOf(segStart + segSize - 1L, total - 1L) - segStart + 1L
-                val w = (segProgress[i] ?: 0L).coerceIn(0L, segTotal)
-                segProgress[i] = w
-                alreadyDone += w
-                if (w < segTotal) queue.add(i)
-            }
-
-            val downloadedBytes = java.util.concurrent.atomic.AtomicLong(alreadyDone)
-            val firstError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
-            val tracker = SpeedTracker(startedAt, initialBytes = alreadyDone)
-            val doneFlag = java.util.concurrent.atomic.AtomicBoolean(false)
-
-            // Adaptif ve termal dostu bağlantı kontrolü: 3 ile başla, yalnızca hız artıyorsa maxWorkers'a (6) çık
-            val startWorkers = minOf(2, maxWorkers).coerceAtLeast(1)
-            val allowedWorkers = java.util.concurrent.atomic.AtomicInteger(startWorkers)
-
-            coroutineScope {
-                val reporter = launch(Dispatchers.IO) {
-                    var lastCheckpointAt = System.currentTimeMillis()
-                    var lastScaleCheckAt = System.currentTimeMillis()
-                    var prevScaleSpeed = 0L
-                    while (!doneFlag.get() && !stopped()) {
-                        val done = downloadedBytes.get()
-                        val now = System.currentTimeMillis()
-                        val speed = tracker.sample(now, done)
-                        val eta = if (total > done && speed > 1024L) {
-                            ((total - done) / speed).coerceAtLeast(1L)
-                        } else null
-                        reportProgress(done, total, speed, eta)
-
-                        // Her 2.5 sn'de adaptif ölçeklendirme: hız >%12 artıyorsa +1 bağlantı aç, doyuma ulaşınca dur (cihaz serin kalsın)
-                        if (now - lastScaleCheckAt >= 2_500L && allowedWorkers.get() < maxWorkers && queue.isNotEmpty()) {
-                            lastScaleCheckAt = now
-                            if (prevScaleSpeed == 0L || speed > (prevScaleSpeed * 1.12).toLong()) {
-                                allowedWorkers.incrementAndGet()
-                                prevScaleSpeed = speed
-                            }
-                        }
-
-                        if (metaFile != null && now - lastCheckpointAt >= 4_000L) {
-                            lastCheckpointAt = now
-                            saveSegmentCheckpoints(metaFile, total, segSize, segProgress)
-                        }
-                        delay(500L)
-                    }
-                }
-
-                try {
-                    val workerJobs = (0 until maxWorkers).map { workerIdx ->
-                        async(Dispatchers.IO) {
-                            // Henüz izin verilmediyse düşük güçte bekle (CPU kullanmaz)
-                            while (workerIdx >= allowedWorkers.get() && !stopped() && firstError.get() == null && queue.isNotEmpty()) {
-                                delay(250L)
-                            }
-                            if (stopped() || firstError.get() != null || queue.isEmpty()) return@async
-
-                            java.io.RandomAccessFile(outFile, "rw").channel.use { channel ->
-                                val readBuf = ByteArray(1024 * 1024)
-                                val byteBuf = java.nio.ByteBuffer.wrap(readBuf)
-                                while (!stopped() && firstError.get() == null) {
-                                    val segIdx = queue.poll() ?: break
-                                    val segStart = segIdx.toLong() * segSize
-                                    val segEnd = minOf(segStart + segSize - 1L, total - 1L)
-                                    val segTotal = segEnd - segStart + 1L
-                                    var written = (segProgress[segIdx] ?: 0L).coerceIn(0L, segTotal)
-                                    if (written >= segTotal) continue
-
-                                    var lastErr: Throwable? = null
-                                    for (attempt in 0 until 10) {
-                                        if (stopped() || firstError.get() != null) break
-                                        val reqStart = segStart + written
-                                        if (reqStart > segEnd) {
-                                            lastErr = null
-                                            break
-                                        }
-                                        try {
-                                            val (conn, _) = openHttpConnectionWithRedirects(
-                                                urlStr = resolvedUrl,
-                                                userAgent = ua,
-                                                sendYoutubeReferer = needRef,
-                                                extraHeaders = extraHeaders,
-                                                rangeHeader = "bytes=$reqStart-$segEnd"
-                                            )
-                                            try {
-                                                val rc = conn.responseCode
-                                                if (rc == 429 || rc >= 500) {
-                                                    error("HTTP $rc")
-                                                }
-                                                if (rc != 206 && rc != 200) error("HTTP $rc")
-                                                if (rc == 200 && reqStart > 0L) error("Sunucu Range isteğini desteklemedi")
-                                                var localPending = 0L
-                                                conn.inputStream.use { inp ->
-                                                    while (written < segTotal && !stopped() && firstError.get() == null) {
-                                                        val toRead = minOf(readBuf.size.toLong(), segTotal - written).toInt()
-                                                        val n = inp.read(readBuf, 0, toRead)
-                                                        if (n <= 0) break
-                                                        var off = 0
-                                                        val targetPos = segStart + written
-                                                        byteBuf.limit(n)
-                                                        byteBuf.position(0)
-                                                        while (off < n) {
-                                                            val w = channel.write(byteBuf, targetPos + off)
-                                                            if (w <= 0) break
-                                                            off += w
-                                                        }
-                                                        written += n
-                                                        localPending += n
-                                                        segProgress[segIdx] = written
-                                                        // 512 KB yığın halinde atomik güncelleme: CPU önbellek çekişmesi & ısınma azalır
-                                                        if (localPending >= (1024L * 1024L)) {
-                                                            downloadedBytes.addAndGet(localPending)
-                                                            NetworkThroughputMeter.recordBytes(localPending)
-                                                            localPending = 0L
-                                                        }
-                                                    }
-                                                }
-                                                if (localPending > 0L) {
-                                                    downloadedBytes.addAndGet(localPending)
-                                                    NetworkThroughputMeter.recordBytes(localPending)
-                                                }
-                                                if (written >= segTotal) {
-                                                    lastErr = null
-                                                    break
-                                                } else if (!stopped()) {
-                                                    lastErr = java.io.IOException("Eksik segment (${written}/${segTotal})")
-                                                }
-                                            } finally {
-                                                conn.disconnect()
-                                            }
-                                        } catch (t: Throwable) {
-                                            lastErr = t
-                                            if (!stopped() && attempt < 9) {
-                                                val backoff = when {
-                                                    attempt == 0 -> 300L
-                                                    attempt == 1 -> 600L
-                                                    attempt == 2 -> 1_200L
-                                                    attempt == 3 -> 2_500L
-                                                    else -> 4_000L
-                                                }
-                                                delay(backoff)
-                                            }
-                                        }
-                                    }
-
-                                    if (lastErr != null && !stopped()) {
-                                        firstError.compareAndSet(null, lastErr)
-                                        break
-                                    }
-                                }
-                                runCatching { channel.force(false) }
-                            }
-                        }
-                    }
-                    workerJobs.awaitAll()
-                } finally {
-                    doneFlag.set(true)
-                    reporter.cancel()
-                    if (metaFile != null && !cancelFlag.get()) {
-                        saveSegmentCheckpoints(metaFile, total, segSize, segProgress)
-                    }
-                }
-            }
-
-            if (cancelFlag.get()) error("İptal edildi")
-            if (pauseFlag?.get() == true) error("Duraklatıldı")
-            firstError.get()?.let { throw it }
-            val finalDone = downloadedBytes.get()
-            reportProgress(finalDone, total, tracker.sample(System.currentTimeMillis(), finalDone), 0L)
-            return HttpDownloadMeta(suggestedFileName = suggestedName, contentType = contentType)
-        }
-
-        // Single-stream direct fallback (no loopback proxy hop, 512 KB buffered I/O)
-        val (conn, _) = openHttpConnectionWithRedirects(
-            urlStr = resolvedUrl,
-            userAgent = ua,
-            sendYoutubeReferer = needRef,
-            extraHeaders = extraHeaders
-        )
-        val tracker = SpeedTracker(startedAt)
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) error("HTTP $code")
-            val streamTotal = conn.contentLengthLong.takeIf { it > 0L } ?: total
-            val dispName = parseContentDispositionFilename(conn.getHeaderField("Content-Disposition")) ?: suggestedName
-            val respCt = conn.contentType ?: contentType
-            val buf = ByteArray(512 * 1024)
-            var readTotal = 0L
-            var localPending = 0L
-            var lastUi = 0L
-            conn.inputStream.use { inp ->
-                java.io.BufferedOutputStream(outFile.outputStream(), 512 * 1024).use { out ->
-                    while (!stopped()) {
-                        val n = inp.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        readTotal += n
-                        localPending += n
-                        if (localPending >= 512L * 1024L) {
-                            NetworkThroughputMeter.recordBytes(localPending)
-                            localPending = 0L
-                        }
-                        val now = System.currentTimeMillis()
-                        if (now - lastUi >= 500L) {
-                            lastUi = now
-                            val speed = tracker.sample(now, readTotal)
-                            val eta = if (streamTotal > readTotal && speed > 1024L) {
-                                ((streamTotal - readTotal) / speed).coerceAtLeast(1L)
-                            } else null
-                            reportProgress(readTotal, streamTotal, speed, eta)
-                        }
-                    }
-                    if (localPending > 0L) NetworkThroughputMeter.recordBytes(localPending)
-                    out.flush()
-                }
-            }
-            if (cancelFlag.get()) error("İptal edildi")
-            if (pauseFlag?.get() == true) error("Duraklatıldı")
-            reportProgress(readTotal, streamTotal, tracker.sample(System.currentTimeMillis(), readTotal), 0L)
-            return HttpDownloadMeta(suggestedFileName = dispName, contentType = respCt)
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private suspend fun downloadDirectHttpRaw(
+    private fun downloadDirectHttpRaw(
         urlStr: String,
         outFile: File,
         cancelFlag: java.util.concurrent.atomic.AtomicBoolean,
         onDelta: (Long, Pair<Int, Long>) -> Unit
     ) {
+        val ua = YouTubeResolver.userAgentForStreamUrl(urlStr)
+        val needRef = YouTubeResolver.needsYoutubeReferer(urlStr)
         val streamId = urlStr.hashCode()
-        val reported = java.util.concurrent.atomic.AtomicLong(0L)
-        val startedAt = System.currentTimeMillis()
-        downloadDirectHttpFast(
-            id = "raw_$streamId",
-            urlStr = urlStr,
-            outFile = outFile,
-            startedAt = startedAt,
-            cancelFlag = cancelFlag,
-            maxWorkers = 2, // Çift video+ses indirmede toplam en fazla 4 ultra-serin bağlantı
-            reportProgress = { done, total, _, _ ->
-                val prev = reported.getAndSet(done)
-                val delta = (done - prev).coerceAtLeast(0L)
-                if (delta > 0L || total > 0L) {
-                    onDelta(delta, streamId to total)
+        val proxy = LoopbackStreamProxy.forHttpUrl(urlStr, ua, needRef)
+        val targetUrl = proxy?.localUrl ?: urlStr
+        try {
+            val conn = (java.net.URL(targetUrl).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                instanceFollowRedirects = true
+                if (proxy == null) {
+                    setRequestProperty("User-Agent", ua)
+                    if (needRef) {
+                        setRequestProperty("Referer", "https://www.youtube.com/")
+                        setRequestProperty("Origin", "https://www.youtube.com")
+                    }
                 }
             }
-        )
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) error("HTTP $code")
+                val total = conn.contentLengthLong
+                val buf = ByteArray(128 * 1024)
+                conn.inputStream.use { inp ->
+                    outFile.outputStream().use { out ->
+                        var lastUi = 0L
+                        var acc = 0L
+                        while (!cancelFlag.get()) {
+                            val n = inp.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            if (proxy == null) NetworkThroughputMeter.recordBytes(n.toLong())
+                            acc += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastUi >= 150L) {
+                                lastUi = now
+                                onDelta(acc, streamId to total)
+                                acc = 0L
+                            }
+                        }
+                        if (acc > 0L) onDelta(acc, streamId to total)
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+        } finally {
+            proxy?.close()
+        }
     }
 
-    private suspend fun downloadDirectHttpParallel(
+    private fun downloadDirectHttpParallel(
         id: String,
         urlStr: String,
         outFile: File,
         startedAt: Long,
         cancelFlag: java.util.concurrent.atomic.AtomicBoolean
     ) {
-        downloadDirectHttpFast(
-            id = id,
-            urlStr = urlStr,
-            outFile = outFile,
-            startedAt = startedAt,
-            cancelFlag = cancelFlag,
-            maxWorkers = 4,
-            reportProgress = { done, total, speed, eta ->
-                val pct = if (total > 0L) ((done * 100f) / total.toFloat()).coerceIn(0f, 99.9f) else null
-                updateItem(id) {
-                    it.copy(
-                        progressPct = pct,
-                        downloadedBytes = done,
-                        totalBytes = total.coerceAtLeast(0L),
-                        networkBytes = done,
-                        speedBytesPerSec = speed,
-                        etaSeconds = eta
-                    )
+        val ua = YouTubeResolver.userAgentForStreamUrl(urlStr)
+        val needRef = YouTubeResolver.needsYoutubeReferer(urlStr)
+        val proxy = LoopbackStreamProxy.forHttpUrl(urlStr, ua, needRef)
+        val targetUrl = proxy?.localUrl ?: urlStr
+        try {
+            val conn = (java.net.URL(targetUrl).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                instanceFollowRedirects = true
+                if (proxy == null) {
+                    setRequestProperty("User-Agent", ua)
+                    if (needRef) {
+                        setRequestProperty("Referer", "https://www.youtube.com/")
+                        setRequestProperty("Origin", "https://www.youtube.com")
+                    }
                 }
             }
-        )
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) error("HTTP $code")
+                val total = conn.contentLengthLong
+                var readTotal = 0L
+                var lastUi = 0L
+                var winStart = startedAt
+                var winBytes = 0L
+                var curSpeed = 0L
+                conn.inputStream.use { input ->
+                    outFile.outputStream().use { output ->
+                        val buf = ByteArray(128 * 1024)
+                        while (!cancelFlag.get()) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            output.write(buf, 0, n)
+                            if (proxy == null) NetworkThroughputMeter.recordBytes(n.toLong())
+                            readTotal += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastUi >= 250L) {
+                                lastUi = now
+                                val winMs = now - winStart
+                                if (winMs >= 1_500L || curSpeed == 0L) {
+                                    val delta = (readTotal - winBytes).coerceAtLeast(0L)
+                                    curSpeed = ((delta * 1000.0) / winMs.coerceAtLeast(250L)).toLong()
+                                    if (winMs >= 2_000L) {
+                                        winStart = now
+                                        winBytes = readTotal
+                                    }
+                                }
+                                val speed = curSpeed
+                                val pct = if (total > 0L) ((readTotal * 100f) / total.toFloat()).coerceIn(0f, 99.9f) else null
+                                val eta = if (total > 0L && speed > 0L) {
+                                    ((total - readTotal).coerceAtLeast(0L) / speed).coerceAtLeast(1L)
+                                } else null
+                                updateItem(id) {
+                                    it.copy(
+                                        progressPct = pct,
+                                        downloadedBytes = readTotal,
+                                        speedBytesPerSec = speed,
+                                        etaSeconds = eta
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+        } finally {
+            proxy?.close()
+        }
     }
 
     private suspend fun runFfmpegAsync(
@@ -3780,7 +2612,9 @@ internal object TrackDownloadManager {
         cancelFlag: java.util.concurrent.atomic.AtomicBoolean,
         proxy: LoopbackStreamProxy? = null
     ) = kotlinx.coroutines.suspendCancellableCoroutine<Unit> { cont ->
-        val tracker = SpeedTracker(startedAt)
+        var winStart = startedAt
+        var winBytes = 0L
+        var curSpeed = 0L
         val session = FFmpegKit.executeWithArgumentsAsync(
             args,
             { s ->
@@ -3808,7 +2642,16 @@ internal object TrackDownloadManager {
                 val elapsedSec = ((now - startedAt) / 1000.0).coerceAtLeast(0.5)
                 val netBytes = proxy?.networkBytesDownloaded?.get() ?: 0L
                 val totalTransferred = if (netBytes > stats.size) netBytes else stats.size
-                val speed = tracker.sample(now, totalTransferred)
+                val winMs = now - winStart
+                if (winMs >= 1_500L || curSpeed == 0L) {
+                    val delta = (totalTransferred - winBytes).coerceAtLeast(0L)
+                    curSpeed = ((delta * 1000.0) / winMs.coerceAtLeast(250L)).toLong()
+                    if (winMs >= 2_000L) {
+                        winStart = now
+                        winBytes = totalTransferred
+                    }
+                }
+                val speed = curSpeed
                 val eta = if (pct != null && pct > 1f) {
                     ((elapsedSec * (100f - pct)) / pct).toLong().coerceAtLeast(1L)
                 } else null
@@ -3841,7 +2684,7 @@ internal object TrackDownloadManager {
             val outUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: error("İndirilenler klasörüne yazılamadı")
             resolver.openOutputStream(outUri)?.use { os ->
-                tempOut.inputStream().use { it.copyTo(os, bufferSize = 1024 * 1024) }
+                tempOut.inputStream().use { it.copyTo(os) }
             } ?: error("Çıkış akışı açılamadı")
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
@@ -3859,16 +2702,12 @@ internal object TrackDownloadManager {
 
 @Composable
 internal fun TrackDownloadBanner(modifier: Modifier = Modifier) {
-    val context = LocalContext.current
-    LaunchedEffect(Unit) { TrackDownloadManager.ensureLoaded(context) }
     val list = TrackDownloadManager.downloads
     if (list.isEmpty()) return
-    val activeList = list.filter { !it.isFinished && !it.isPaused }
-    val activeCount = activeList.size
-    if (activeCount == 0 && list.all { it.isFinished && it.errorText == null }) return
+    val activeCount = list.count { !it.isFinished }
 
     if (TrackDownloadManager.minimized) {
-        val avgPct = activeList.mapNotNull { it.progressPct }
+        val avgPct = list.filter { !it.isFinished }.mapNotNull { it.progressPct }
             .takeIf { it.isNotEmpty() }?.average()?.toInt()
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -3883,7 +2722,7 @@ internal fun TrackDownloadBanner(modifier: Modifier = Modifier) {
             Text(
                 text = if (activeCount > 0) {
                     if (avgPct != null) "$activeCount indirme • %$avgPct" else "$activeCount indirme"
-                } else "İndirmeler (${list.size})",
+                } else "İndirme tamamlandı",
                 color = Color.White,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium
@@ -3895,7 +2734,7 @@ internal fun TrackDownloadBanner(modifier: Modifier = Modifier) {
     Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier
-            .widthIn(min = 260.dp, max = 400.dp)
+            .widthIn(min = 240.dp, max = 380.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(Color(0xEE141822))
             .padding(horizontal = 12.dp, vertical = 8.dp)
@@ -3918,20 +2757,18 @@ internal fun TrackDownloadBanner(modifier: Modifier = Modifier) {
                 Text("Gizle", color = Color(0xFFCBD5E1), fontSize = 11.sp)
             }
         }
-        list.filter { !(it.isFinished && it.errorText == null) }.takeLast(4).forEach { st ->
+        list.forEach { st ->
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = when {
                                 st.errorText != null -> "${st.title} (Hata)"
-                                st.isPaused -> "${st.title} (Duraklatıldı)"
                                 st.savedLocation != null -> "${st.title} ✓"
                                 else -> st.title
                             },
                             color = when {
                                 st.errorText != null -> Color(0xFFFF6B6B)
-                                st.isPaused -> Color(0xFFFACC15)
                                 st.savedLocation != null -> Color(0xFF4ADE80)
                                 else -> Color.White
                             },
@@ -3943,7 +2780,6 @@ internal fun TrackDownloadBanner(modifier: Modifier = Modifier) {
                             st.errorText != null -> st.errorText
                             st.savedLocation != null -> st.savedLocation
                             else -> buildString {
-                                if (st.isPaused) append("Duraklatıldı • ")
                                 if (st.progressPct != null) {
                                     if (st.progressPct < 10f) append(String.format(Locale.US, "%%%.1f", st.progressPct))
                                     else append("%${st.progressPct.toInt()}")
@@ -3951,14 +2787,18 @@ internal fun TrackDownloadBanner(modifier: Modifier = Modifier) {
                                     append("İşleniyor…")
                                 }
                                 if (st.downloadedBytes > 0L) {
-                                    append(" • ${TrackDownloadManager.formatBytesMb(st.downloadedBytes)}")
-                                    if (st.totalBytes > 0L) append(" / ${TrackDownloadManager.formatBytesMb(st.totalBytes)}")
+                                    val mb = st.downloadedBytes / (1024f * 1024f)
+                                    append(if (mb >= 1f) String.format(Locale.US, " • %.1f MB", mb) else " • ${st.downloadedBytes / 1024} KB")
                                 }
-                                if (!st.isPaused && st.speedBytesPerSec > 0L) {
+                                if (st.networkBytes > st.downloadedBytes && st.networkBytes > 0L) {
+                                    val netMb = st.networkBytes / (1024f * 1024f)
+                                    append(String.format(Locale.US, " (%.0f MB ağ)", netMb))
+                                }
+                                if (st.speedBytesPerSec > 0L) {
                                     val spMb = st.speedBytesPerSec / (1024f * 1024f)
                                     append(if (spMb >= 1f) String.format(Locale.US, " • %.1f MB/sn", spMb) else " • ${st.speedBytesPerSec / 1024} KB/sn")
                                 }
-                                if (!st.isPaused && st.etaSeconds != null) {
+                                if (st.etaSeconds != null) {
                                     append(" • ~${st.etaSeconds} sn")
                                 }
                             }
@@ -3970,42 +2810,20 @@ internal fun TrackDownloadBanner(modifier: Modifier = Modifier) {
                             maxLines = 1
                         )
                     }
-                    if (!st.isFinished && !st.isPaused) {
-                        IconButton(
-                            onClick = { TrackDownloadManager.pause(st.id) },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(Icons.Filled.Pause, "Duraklat", tint = Color(0xFFFACC15), modifier = Modifier.size(16.dp))
-                        }
-                    } else if (st.canResume && (st.isPaused || st.errorText != null)) {
-                        IconButton(
-                            onClick = { TrackDownloadManager.resume(context, st.id) },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(Icons.Filled.PlayArrow, "Devam Et", tint = Color(0xFF4ADE80), modifier = Modifier.size(18.dp))
-                        }
-                    }
                     IconButton(
-                        onClick = {
-                            if (st.isFinished || st.isPaused) TrackDownloadManager.cancel(st.id)
-                            else TrackDownloadManager.cancel(st.id)
-                        },
-                        modifier = Modifier.size(28.dp)
+                        onClick = { if (st.isFinished) TrackDownloadManager.dismiss(st.id) else TrackDownloadManager.cancel(st.id) },
+                        modifier = Modifier.size(26.dp)
                     ) {
-                        Icon(Icons.Filled.Close, "İptal / Sil", tint = Color.White, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Filled.Close, "Kapat / İptal", tint = Color.White, modifier = Modifier.size(16.dp))
                     }
                 }
-                if (!st.isFinished || st.errorText != null) {
+                if (!st.isFinished) {
                     Spacer(Modifier.height(4.dp))
                     if (st.progressPct != null) {
                         LinearProgressIndicator(
                             progress = { (st.progressPct / 100f).coerceIn(0f, 1f) },
                             modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
-                            color = when {
-                                st.errorText != null -> Color(0xFFFF6B6B)
-                                st.isPaused -> Color(0xFFFACC15)
-                                else -> PurpleLight
-                            },
+                            color = PurpleLight,
                             trackColor = Color(0xFF2B3245)
                         )
                     } else {
@@ -4014,191 +2832,6 @@ internal fun TrackDownloadBanner(modifier: Modifier = Modifier) {
                             color = PurpleLight,
                             trackColor = Color(0xFF2B3245)
                         )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-internal fun DownloadsDialog(onDismiss: () -> Unit) {
-    val context = LocalContext.current
-    LaunchedEffect(Unit) { TrackDownloadManager.ensureLoaded(context) }
-    val list = TrackDownloadManager.downloads
-
-    androidx.compose.ui.window.Dialog(
-        onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Surface(
-            color = Color(0xFF141822),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier
-                .fillMaxWidth(0.92f)
-                .widthIn(max = 520.dp)
-                .heightIn(max = 560.dp)
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Filled.Download, null, tint = PlayerTurquoise, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "İndirmeler",
-                        color = Color.White,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Filled.Close, "Kapat", tint = Color(0xFFCBD5E1))
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                if (list.isEmpty()) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 36.dp)
-                    ) {
-                        Text("Henüz indirme yok.", color = Color(0xFF94A3B8), fontSize = 14.sp)
-                    }
-                } else {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f, fill = false)
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        list.reversed().forEach { st ->
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(Color(0xFF1D2231))
-                                    .padding(12.dp)
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = st.title,
-                                            color = Color.White,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1
-                                        )
-                                        Spacer(Modifier.height(2.dp))
-                                        val statusText = when {
-                                            st.isFinished && st.errorText == null -> "Tamamlandı • ${st.savedLocation ?: ""}"
-                                            st.errorText != null -> "Hata: ${st.errorText}"
-                                            st.isPaused -> "Duraklatıldı"
-                                            else -> buildString {
-                                                if (st.progressPct != null) append("%${st.progressPct.toInt()}")
-                                                else append("Hazırlanıyor…")
-                                                if (st.downloadedBytes > 0L) {
-                                                    append(" • ${TrackDownloadManager.formatBytesMb(st.downloadedBytes)}")
-                                                    if (st.totalBytes > 0L) append(" / ${TrackDownloadManager.formatBytesMb(st.totalBytes)}")
-                                                }
-                                                if (st.speedBytesPerSec > 0L) {
-                                                    val spMb = st.speedBytesPerSec / (1024f * 1024f)
-                                                    append(if (spMb >= 1f) String.format(Locale.US, " • %.1f MB/sn", spMb) else " • ${st.speedBytesPerSec / 1024} KB/sn")
-                                                }
-                                                if (st.etaSeconds != null) append(" • ~${st.etaSeconds} sn")
-                                            }
-                                        }
-                                        Text(
-                                            text = statusText,
-                                            color = when {
-                                                st.isFinished && st.errorText == null -> Color(0xFF4ADE80)
-                                                st.errorText != null -> Color(0xFFFF6B6B)
-                                                st.isPaused -> Color(0xFFFACC15)
-                                                else -> Color(0xFFCBD5E1)
-                                            },
-                                            fontSize = 11.sp,
-                                            maxLines = 2
-                                        )
-                                    }
-                                }
-                                if (!st.isFinished || st.errorText != null) {
-                                    Spacer(Modifier.height(8.dp))
-                                    if (st.progressPct != null) {
-                                        LinearProgressIndicator(
-                                            progress = { (st.progressPct / 100f).coerceIn(0f, 1f) },
-                                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
-                                            color = when {
-                                                st.errorText != null -> Color(0xFFFF6B6B)
-                                                st.isPaused -> Color(0xFFFACC15)
-                                                else -> PlayerTurquoise
-                                            },
-                                            trackColor = Color(0xFF2B3245)
-                                        )
-                                    } else {
-                                        LinearProgressIndicator(
-                                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
-                                            color = PlayerTurquoise,
-                                            trackColor = Color(0xFF2B3245)
-                                        )
-                                    }
-                                }
-                                Spacer(Modifier.height(8.dp))
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    if (!st.isFinished && !st.isPaused) {
-                                        OutlinedButton(
-                                            onClick = { TrackDownloadManager.pause(st.id) },
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                            modifier = Modifier.height(32.dp)
-                                        ) {
-                                            Icon(Icons.Filled.Pause, null, tint = Color(0xFFFACC15), modifier = Modifier.size(16.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("Duraklat", color = Color(0xFFFACC15), fontSize = 12.sp)
-                                        }
-                                    } else if (st.canResume && (st.isPaused || st.errorText != null)) {
-                                        OutlinedButton(
-                                            onClick = { TrackDownloadManager.resume(context, st.id) },
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                            modifier = Modifier.height(32.dp)
-                                        ) {
-                                            Icon(Icons.Filled.PlayArrow, null, tint = Color(0xFF4ADE80), modifier = Modifier.size(16.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("Devam Et", color = Color(0xFF4ADE80), fontSize = 12.sp)
-                                        }
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            if (st.isFinished && st.errorText == null) TrackDownloadManager.dismiss(st.id)
-                                            else TrackDownloadManager.cancel(st.id)
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                        modifier = Modifier.height(32.dp)
-                                    ) {
-                                        Icon(
-                                            if (st.isFinished && st.errorText == null) Icons.Filled.Close else Icons.Filled.Delete,
-                                            null,
-                                            tint = Color(0xFFFF6B6B),
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            if (st.isFinished && st.errorText == null) "Kaldır" else "İptal Et",
-                                            color = Color(0xFFFF6B6B),
-                                            fontSize = 12.sp
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (list.any { it.isFinished && it.errorText == null }) {
-                        Spacer(Modifier.height(10.dp))
-                        Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                            TextButton(onClick = { TrackDownloadManager.clearCompleted() }) {
-                                Text("Tamamlananları Temizle", color = Color(0xFF94A3B8), fontSize = 12.sp)
-                            }
-                        }
                     }
                 }
             }
@@ -6782,26 +5415,8 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
     // Donanım (VPU) dekoderlerini her zaman yazılım (CPU) dekoderlerinin önüne al:
     // c2.android.* / OMX.google.* yazılım dekoderleri CPU'yu yakar ve cihazı ısıtır.
     // Sıralama ve listeleme [orderedDecoderInfos] içinde ÖNBELLEKLENİR (binder çağrısı yok).
-    val displaySupportsDv = HdrDisplayHelper.deviceSupportsDolbyVision(context)
     val hwFirstSelector = MediaCodecSelector { mimeType, requiresSecure, requiresTunneling ->
-        if (mimeType == MimeTypes.VIDEO_DOLBY_VISION && !displaySupportsDv) {
-            // Cihazda donanımsal Dolby Vision desteği yoksa (ör. Samsung Galaxy S10+ / Tab S9),
-            // Profile 7/8 gibi HDR10 geriye uyumlu akışlar için doğrudan HEVC Main10 donanım
-            // dekoderine düşülür (siyah/mor ekran ve yazılım CPU yükü önlenir).
-            val hevcHw = orderedDecoderInfos(MimeTypes.VIDEO_H265, requiresSecure, requiresTunneling)
-            if (hevcHw.isNotEmpty()) {
-                val dvInfos = orderedDecoderInfos(mimeType, requiresSecure, requiresTunneling)
-                    .filter { info ->
-                        val n = info.name.lowercase(Locale.US)
-                        info.hardwareAccelerated && !info.softwareOnly && !PlayerPerf.isSoftwareDecoderName(n)
-                    }
-                hevcHw + dvInfos
-            } else {
-                orderedDecoderInfos(mimeType, requiresSecure, requiresTunneling)
-            }
-        } else {
-            orderedDecoderInfos(mimeType, requiresSecure, requiresTunneling)
-        }
+        orderedDecoderInfos(mimeType, requiresSecure, requiresTunneling)
     }
     val syncState = PlayerSyncState(context)
     val renderers = object : DefaultRenderersFactory(context) {
@@ -6833,69 +5448,16 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
             return MediaCodecAdapter.Factory { configuration ->
                 if (MimeTypes.isVideo(configuration.format.sampleMimeType)) {
                     runCatching {
-                        val isFormatHdr = HdrDisplayHelper.isFormatHdr(configuration.format) ||
-                            HdrDisplayHelper.isMediaFormatHdr(configuration.mediaFormat)
-                        // Yalnızca SDR içerikte OEM yapay keskinleştirme filtrelerini kapat;
-                        // HDR içerikte Qualcomm/Exynos/MTK donanım PQ & HDR10+ metaveri hattına dokunma.
-                        if (!isFormatHdr) {
-                            configuration.mediaFormat.setInteger("vendor.qti-ext-dec-image-enhancement.enable", 0)
-                            configuration.mediaFormat.setInteger("vendor.mtk-ext-vdec-pq.enable", 0)
-                            configuration.mediaFormat.setInteger("vendor.mtk.pq.enable", 0)
-                            configuration.mediaFormat.setInteger("vendor.xiaomi.video.enhance", 0)
-                            configuration.mediaFormat.setInteger("vendor.miui.video.pq", 0)
-                        } else {
-                            // Eksik BT.2020 / Limited range / PQ(ST2084) etiketleri bazı MKV remux'larda
-                            // SurfaceFlinger'ın siyahları ezmesine ve görüntüyü solgunlaştırmasına yol açar.
-                            // Mevcut etiketler ASLA ezilmez, yalnızca eksikse tamamlanır.
-                            val mf = configuration.mediaFormat
-                            val effTransfer = HdrDisplayHelper.resolveHdrTransfer(configuration.format)
-                            if (effTransfer == C.COLOR_TRANSFER_ST2084 || effTransfer == C.COLOR_TRANSFER_HLG) {
-                                if (!mf.containsKey(android.media.MediaFormat.KEY_COLOR_STANDARD)) {
-                                    mf.setInteger(
-                                        android.media.MediaFormat.KEY_COLOR_STANDARD,
-                                        android.media.MediaFormat.COLOR_STANDARD_BT2020
-                                    )
-                                }
-                                if (!mf.containsKey(android.media.MediaFormat.KEY_COLOR_TRANSFER)) {
-                                    mf.setInteger(
-                                        android.media.MediaFormat.KEY_COLOR_TRANSFER,
-                                        if (effTransfer == C.COLOR_TRANSFER_HLG) {
-                                            android.media.MediaFormat.COLOR_TRANSFER_HLG
-                                        } else {
-                                            android.media.MediaFormat.COLOR_TRANSFER_ST2084
-                                        }
-                                    )
-                                }
-                                if (!mf.containsKey(android.media.MediaFormat.KEY_COLOR_RANGE)) {
-                                    mf.setInteger(
-                                        android.media.MediaFormat.KEY_COLOR_RANGE,
-                                        android.media.MediaFormat.COLOR_RANGE_LIMITED
-                                    )
-                                }
-                            }
-                        }
-                        // Cihazda donanımsal Dolby Vision desteği yoksa ve akış geriye uyumlu olmayan
-                        // DV Profile 5 (IPTPQc2) ise API 31+ üzerinde donanımsal SDR ton eşleme talep et.
-                        if (Build.VERSION.SDK_INT >= 31 &&
-                            !displaySupportsDv &&
-                            HdrDisplayHelper.isDolbyVisionProfile5(configuration.format)
-                        ) {
-                            configuration.mediaFormat.setInteger(
-                                android.media.MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
-                                android.media.MediaFormat.COLOR_TRANSFER_SDR_VIDEO
-                            )
-                        }
+                        // Qualcomm / MediaTek / Xiaomi OEM yapay keskinleştirme ve PQ filtrelerini kapat
+                        configuration.mediaFormat.setInteger("vendor.qti-ext-dec-image-enhancement.enable", 0)
+                        configuration.mediaFormat.setInteger("vendor.mtk-ext-vdec-pq.enable", 0)
+                        configuration.mediaFormat.setInteger("vendor.mtk.pq.enable", 0)
+                        configuration.mediaFormat.setInteger("vendor.xiaomi.video.enhance", 0)
+                        configuration.mediaFormat.setInteger("vendor.miui.video.pq", 0)
                         if (!isMultiView) {
+                            // Yüksek hızda (4x/6x/8x) kare atlamasını önlemek için gerçek zamanlı VPU önceliği ve yüksek saat hızı.
                             configuration.mediaFormat.setInteger(android.media.MediaFormat.KEY_PRIORITY, 0)
-                            // Normal 1x 4K HDR oynatmada VPU'yu 240 Hz saat hızına kilitlemek gereksiz
-                            // ısı ve pil tüketimi üretir; sadece gerçek kare hızını veya makul bir tavanı kullan.
-                            val fr = configuration.format.frameRate
-                            val opRate = when {
-                                isFormatHdr && fr.isFinite() && fr > 0f -> fr.roundToInt().coerceIn(30, 120)
-                                isFormatHdr -> 60
-                                else -> 240
-                            }
-                            configuration.mediaFormat.setInteger(android.media.MediaFormat.KEY_OPERATING_RATE, opRate)
+                            configuration.mediaFormat.setInteger(android.media.MediaFormat.KEY_OPERATING_RATE, 240)
                         }
                     }
                 }
@@ -7017,8 +5579,6 @@ internal fun VideoSurface(
     panYProvider: () -> Float = { 0f },
     allowSurfaceView: Boolean = true,
     filters: VideoFilters = VideoFilters(),
-    isHdrContent: Boolean = false,
-    hdrTransfer: Int = 0,
     memcSettings: MemcSettings = MemcSettings(),
     sourceFps: Float = 0f,
     onMemcStatus: ((MemcStatus) -> Unit)? = null,
@@ -7123,7 +5683,6 @@ internal fun VideoSurface(
                                 sourceFps = sourceFps,
                                 videoW = videoWpx,
                                 videoH = videoHpx,
-                                hdrTransfer = hdrTransfer,
                                 onStatus = onMemcStatus
                             )
                         }
@@ -7136,7 +5695,6 @@ internal fun VideoSurface(
                             sourceFps = sourceFps,
                             videoW = videoWpx,
                             videoH = videoHpx,
-                            hdrTransfer = hdrTransfer,
                             onStatus = onMemcStatus
                         )
                     },
@@ -7169,12 +5727,6 @@ internal fun VideoSurface(
                         if (sv.tag !== player) {
                             sv.tag = player
                             player.setVideoSurfaceView(sv)
-                        }
-                        if (Build.VERSION.SDK_INT >= 35) {
-                            runCatching {
-                                val method = sv.javaClass.getMethod("setDesiredHdrHeadroom", java.lang.Float.TYPE)
-                                method.invoke(sv, if (isHdrContent) 5.0f else 1.0f)
-                            }
                         }
                     },
                     onRelease = { sv ->
@@ -8303,13 +6855,11 @@ internal class SlotPlayerHolder(
     var buffering: Boolean by mutableStateOf(true)
     var errorText: String? by mutableStateOf(null)
     var isHdrContent: Boolean by mutableStateOf(false)
-    var hdrTransfer: Int by mutableIntStateOf(0)
     private var retriedOnceOnError: Boolean = false
     private var remoteRetryCount: Int = 0
     private var remoteFallbackStage: Int = 0
     private var remoteUseOriginHeaders: Boolean = false
     private var currentHeaders: Map<String, String> = emptyMap()
-    val requestHeaders: Map<String, String> get() = currentHeaders
     private var loadJob: Job? = null
     private var youtubeReResolvedOnError: Boolean = false
     private var youtubeFallbackCount: Int = 0
@@ -8426,26 +6976,11 @@ internal class SlotPlayerHolder(
         }
         override fun onTracksChanged(t: Tracks) {
             tracks = t
-            val selectedVideoFormat = t.groups
-                .firstOrNull { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }
-                ?.let { g ->
-                    (0 until g.length).firstOrNull { g.isTrackSelected(it) }?.let { g.getTrackFormat(it) }
-                }
-                ?: player.videoFormat
-            val effFmt = selectedVideoFormat ?: player.videoFormat
-            isHdrContent = HdrDisplayHelper.isFormatHdr(selectedVideoFormat) ||
-                HdrDisplayHelper.isFormatHdr(player.videoFormat)
-            hdrTransfer = HdrDisplayHelper.resolveHdrTransfer(effFmt)
-            // Ölçüm (yalnızca logcat): hangi kodek ve HDR profili geldi.
+            isHdrContent = ColorInfo.isTransferHdr(player.videoFormat?.colorInfo)
+            // Ölçüm (yalnızca logcat): hangi kodek geldi.
             runCatching {
-                val v = selectedVideoFormat ?: player.videoFormat
-                if (v != null) {
-                    PlayerPerf.log(
-                        "video=" + v.sampleMimeType +
-                            " codecs=" + v.codecs +
-                            " hdr=" + HdrDisplayHelper.describeFormatHdr(v)
-                    )
-                }
+                val v = player.videoFormat
+                if (v != null) PlayerPerf.log("video=" + v.sampleMimeType + " codecs=" + v.codecs)
             }
             // Kare hızı konteynerden gelir (Format.frameRate): ücretsiz bilgi.
             // Kare çözme, thumbnail üretme veya ek okuma gerekmez.
@@ -8739,26 +7274,6 @@ internal class SlotPlayerHolder(
     }
 
     private val analyticsListener = object : AnalyticsListener {
-        override fun onVideoInputFormatChanged(
-            eventTime: AnalyticsListener.EventTime,
-            format: Format,
-            decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?
-        ) {
-            val hdr = HdrDisplayHelper.isFormatHdr(format)
-            val tr = HdrDisplayHelper.resolveHdrTransfer(format)
-            if (hdr != isHdrContent) {
-                isHdrContent = hdr
-            }
-            if (tr != hdrTransfer) {
-                hdrTransfer = tr
-            }
-            PlayerPerf.log(
-                "videoInput=" + format.sampleMimeType +
-                    " codecs=" + format.codecs +
-                    " hdr=" + HdrDisplayHelper.describeFormatHdr(format)
-            )
-        }
-
         override fun onVideoDecoderInitialized(
             eventTime: AnalyticsListener.EventTime,
             decoderName: String,
@@ -8801,7 +7316,6 @@ internal class SlotPlayerHolder(
             player.clearMediaItems()
         }
         isHdrContent = false
-        hdrTransfer = 0
         retriedOnceOnError = false
         remoteRetryCount = 0
         remoteFallbackStage = 0
@@ -9511,19 +8025,11 @@ fun StreamPlayerScreen(
         }
     }
 
-    // Video gerçekten HDR (HDR10 / HDR10+ / HLG / Dolby Vision) ise ve cihaz ekranı HDR
-    // destekliyorsa pencereyi COLOR_MODE_HDR moduna al; SDR videoda COLOR_MODE_DEFAULT koru.
-    // Böylece HDR videolar solgunlaşmadan ve siyahlar ezilmeden gerçek dinamik aralığıyla
-    // oynarken, SDR videoların rengi ve güç tüketimi değişmez.
-    val anyHdrActive = holders.values.any { it.isHdrContent }
-    LaunchedEffect(anyHdrActive) {
+    LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= 26) {
-            val targetColorMode = HdrDisplayHelper.resolveWindowColorMode(context, anyHdrActive)
-            context.findActivity()?.window?.let { w ->
-                if (w.colorMode != targetColorMode) {
-                    w.colorMode = targetColorMode
-                }
-            }
+            // Varsayılan renk modunu koru: COLOR_MODE_HDR zorlaması birçok tablet/OLED ekranda
+            // düşük parlaklıkta HDR -> SDR ton eşlemesini devre dışı bırakıp karanlık sahneleri karartır.
+            context.findActivity()?.window?.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
         }
     }
 
@@ -10035,15 +8541,17 @@ private fun SingleOrFocusedPlayerContent(
         if (!isCastingActive) {
             // Not: orientationKey KULLANILMAZ; böylece telefonu yan/dik çevirirken SurfaceView
             // yok edilip yeniden oluşturulmaz ve 0 ms'de anında döner!
-            val hasColorMatrixFilter = holder.filters.brightness != 0 ||
-                holder.filters.saturation != 0 ||
-                holder.filters.contrast != 0 ||
-                holder.filters.gamma != 0 ||
-                holder.filters.hue != 0
-            // TextureView yalnızca gerçekten renk matrisi filtresi aktifken kullanılır.
-            // Zoom/pan zaten graphicsLayer ile SurfaceView üzerinde donanımsal çalıştığı için
-            // TextureView'a geçilmez; HDR videolarda da Hardware Composer overlay yolu korunur.
-            val allowSurface = !hasColorMatrixFilter || holder.isHdrContent
+            var useTextureForSession by remember(holder.slotId) {
+                mutableStateOf(!holder.filters.isDefault)
+            }
+            val isZoomActive by remember(holder) {
+                derivedStateOf { abs(holder.zoom - 1f) > 0.01f }
+            }
+            LaunchedEffect(holder.filters.isDefault, isZoomActive) {
+                if (!holder.filters.isDefault || isZoomActive) {
+                    useTextureForSession = true
+                }
+            }
             key(holder.slotId) {
                 VideoSurface(
                     player = holder.player,
@@ -10053,24 +8561,18 @@ private fun SingleOrFocusedPlayerContent(
                     mode = holder.scaleMode,
                     modifier = Modifier.fillMaxSize().graphicsLayer {
                         rotationZ = previewRotationDeg
-                        renderEffect = if (holder.isHdrContent) {
-                            null
-                        } else {
-                            buildSharpenRenderEffect(
-                                sharpness = holder.filters.sharpness,
-                                viewWidth = size.width,
-                                videoWidth = holder.videoWpx.toFloat(),
-                                density = density
-                            )
-                        }
+                        renderEffect = buildSharpenRenderEffect(
+                            sharpness = holder.filters.sharpness,
+                            viewWidth = size.width,
+                            videoWidth = holder.videoWpx.toFloat(),
+                            density = density
+                        )
                     },
                     zoomProvider = { holder.zoom },
                     panXProvider = { holder.panX },
                     panYProvider = { holder.panY },
-                    allowSurfaceView = allowSurface,
+                    allowSurfaceView = !useTextureForSession,
                     filters = holder.filters,
-                    isHdrContent = holder.isHdrContent,
-                    hdrTransfer = holder.hdrTransfer,
                     memcSettings = holder.memcSettings,
                     sourceFps = holder.frameClock.fps,
                     onMemcStatus = { st -> holder.memcStatus = st },
@@ -10862,33 +9364,6 @@ private fun SingleOrFocusedPlayerContent(
                         }
                     }
                 }
-                }
-                if (!holder.isYouTube && holder.loadedUri != null) {
-                    val activeDownloadUri = holder.loadedUri
-                    IconButton(
-                        onClick = {
-                            onInteraction()
-                            if (activeDownloadUri != null) {
-                                TrackDownloadManager.startGenericVideoDownload(
-                                    ctx = context,
-                                    sourceUri = activeDownloadUri,
-                                    sourceTitle = holder.youtubeTitle,
-                                    extraHeaders = holder.requestHeaders,
-                                    totalDurationMs = holder.durationMs
-                                )
-                            }
-                        },
-                        modifier = Modifier
-                            .size(38.dp)
-                            .background(Color.Black.copy(alpha = 0.6f), CircleShape)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Download,
-                            contentDescription = "Videoyu İndir",
-                            tint = PlayerTurquoise,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
                 }
                 val isCastingNow = castPlayback.connectionState == CastConnectionState.CONNECTED ||
                     castPlayback.connectionState == CastConnectionState.CONNECTING
@@ -11764,10 +10239,8 @@ private fun MultiGridVideoCell(
             videoWpx = holder.videoWpx,
             videoHpx = holder.videoHpx,
             mode = holder.scaleMode,
-            allowSurfaceView = ((holder.scaleMode == ScaleMode.FIT || holder.scaleMode == ScaleMode.STRETCH) && holder.filters.isDefault) || holder.isHdrContent,
+            allowSurfaceView = (holder.scaleMode == ScaleMode.FIT || holder.scaleMode == ScaleMode.STRETCH) && holder.filters.isDefault,
             filters = holder.filters,
-            isHdrContent = holder.isHdrContent,
-            hdrTransfer = holder.hdrTransfer,
             modifier = Modifier.fillMaxSize()
         )
 

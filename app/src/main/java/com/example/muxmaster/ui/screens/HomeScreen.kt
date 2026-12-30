@@ -32,9 +32,7 @@ import androidx.compose.material.icons.filled.ArrowForward
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -212,10 +210,8 @@ fun HomeScreen(
     var thumbs by remember { mutableStateOf<Map<String, Bitmap>>(emptyMap()) }
     var durations by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var showAllHistory by remember { mutableStateOf(false) }
-    var showDownloadsDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        TrackDownloadManager.ensureLoaded(context)
         val loaded = withContext(Dispatchers.IO) { RecentFiles.load(context) }
         recents = loaded
         val topItems = loaded.take(8)
@@ -333,35 +329,6 @@ fun HomeScreen(
                                 color = pal.accentText,
                                 fontSize = 12.sp
                             )
-                        }
-                        val dlActiveCount = TrackDownloadManager.downloads.count { !it.isFinished && !it.isPaused }
-                        val dlPausedCount = TrackDownloadManager.downloads.count { !it.isFinished && it.isPaused }
-                        Box {
-                            IconButton(onClick = { showDownloadsDialog = true }) {
-                                Icon(
-                                    Icons.Filled.Download,
-                                    contentDescription = "İndirmeler",
-                                    tint = if (dlActiveCount > 0) Color(0xFF2DD4BF) else pal.accentText
-                                )
-                            }
-                            if (dlActiveCount > 0 || dlPausedCount > 0) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(top = 6.dp, end = 6.dp)
-                                        .size(16.dp)
-                                        .clip(CircleShape)
-                                        .background(if (dlActiveCount > 0) Color(0xFF2DD4BF) else Color(0xFFFACC15))
-                                ) {
-                                    Text(
-                                        text = "${dlActiveCount + dlPausedCount}",
-                                        color = Color(0xFF0C0F16),
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
                         }
                         TvRemoteButton(tint = pal.accentText)
                         IconButton(onClick = onOpenSettings) {
@@ -665,10 +632,6 @@ fun HomeScreen(
                 }
             }
         }
-    }
-
-    if (showDownloadsDialog) {
-        DownloadsDialog(onDismiss = { showDownloadsDialog = false })
     }
 
     if (showAllHistory) {

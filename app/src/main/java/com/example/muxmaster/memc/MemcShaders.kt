@@ -1,13 +1,15 @@
 package com.example.muxmaster.memc
 
 /**
- * MEMC GLSL ES 3.0 shader'ları. Tüm hesap GPU'da yapılır; CPU'ya piksel okunmaz.
+ * MEMC GLSL ES 3.0 shader'ları (v4: iki yönlü hareket alanı). Tüm hesap GPU'da yapılır.
  *
- * Hareket vektörü (MV) birimi: UV (kare genişliği/yüksekliği oranı), tam kare aralığı için.
- * Çıkış pikseli x, t anında: önceki kare x + v*t, sonraki kare x - v*(1-t) noktasından gelir.
+ * İki ayrı alan hesaplanır, her biri GERÇEK bir karenin ızgarasında (nesne sınırları bilinen yerde):
+ *   Fc(x) : sonraki karedeki x noktasının önceki karedeki yeri  -> Cur(x) ~= Prev(x + Fc)
+ *   Fp(x) : önceki karedeki x noktasının sonraki karedeki yeri  -> Prev(x) ~= Cur(x + Fp)
+ * Ara karede t anındaki v vektörü (Fc yönünde): önceki kare x + v*t, sonraki kare x - v*(1-t).
+ * Tüm vektörler UV birimindedir.
  */
 internal object MemcShaders {
-
     private const val HEADER = """#version 300 es
 precision highp float;
 precision highp sampler2D;
@@ -93,69 +95,67 @@ void main() {
 }
 """
 
-    /** Alan ortalamalı luma küçültme (tek örnekli küçültme gürültü/moiré üretip MV'yi bozar). */
+
+    /**
+     * Analiz piramidi: R = luma, G/B = renk farkı (kenar kılavuzu), A = geçerlilik.
+     * Alan ortalamalı küçültme (tek örnekli küçültme gürültü/moiré üretip MV'yi bozar).
+     */
     const val LUMA_DOWN = HEADER + """
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 uniform sampler2D uTex;
 uniform vec2 uDstTexel;
 uniform int uTaps;
+uniform int uFromRgb;
 void main() {
-    vec3 sum = vec3(0.0);
+    vec4 sum = vec4(0.0);
     float n = float(uTaps);
     for (int j = 0; j < uTaps; j++) {
         for (int i = 0; i < uTaps; i++) {
             vec2 o = (vec2(float(i), float(j)) + 0.5) / n - 0.5;
-            sum += texture(uTex, vUv + o * uDstTexel).rgb;
+            sum += texture(uTex, vUv + o * uDstTexel);
         }
     }
-    fragColor = vec4(sum / (n * n), 1.0);
-}
-"""
-
-    /** Blok eşleştirme ortak girişleri. Fark kırpılır: kapanan alanlar pencereyi yanıltmasın. */
-    private const val MATCH_INPUTS = """
-uniform sampler2D uPrev;
-uniform sampler2D uCurr;
-uniform vec2 uTexel;          // bu kademedeki luma texel boyu
-float rgbDiff(vec3 a, vec3 b) {
-    return dot(abs(a - b), vec3(0.33333334));
-}
-float diffAt(vec2 v, vec2 o) {
-    return min(rgbDiff(texture(uPrev, vUv + v * 0.5 + o).rgb, texture(uCurr, vUv - v * 0.5 + o).rgb), 0.30);
-}
-float sad3(vec2 v) {
-    float s = 0.0;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) s += diffAt(v, vec2(float(x), float(y)) * uTexel);
+    sum /= n * n;
+    if (uFromRgb == 1) {
+        float y = dot(sum.rgb, vec3(0.2126, 0.7152, 0.0722));
+        sum = vec4(y, (sum.b - y) * 0.5389 + 0.5, (sum.r - y) * 0.635 + 0.5, 1.0);
     }
-    return s / 9.0;
+    fragColor = sum;
 }
 """
 
     /**
-     * Genel (kamera) hareketi, 1. adım: her çıktı pikseli tek bir kaydırma adayının
-     * tüm karedeki hatasını ölçer (33x33 aday, yarım texel adım).
-     * Tekrarlı desenlerde blokların yanlış periyoda kilitlenmesini önleyen ortak referanstır.
+     * Genel (kamera) hareketi, 1. adım: 33x33 aday vektörün hatası.
+     * Adımlar merkeze yakın yarım texel (ince desende doğru kayma bulunur), uzakta 1.5 texel
+     * (+-16 texel aralık). Kısa vektöre öncelik: tekrarlı desende "katlanmış" kayma seçilmez.
      */
+    const val GLOBAL_OFFSET = """
+vec2 globalOffset(vec2 k) {
+    vec2 a = abs(k);
+    return sign(k) * mix(a * 0.5, 4.0 + (a - 8.0) * 1.5, step(8.0, a));
+}
+"""
+
     const val GLOBAL_COST = HEADER + """
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 uniform sampler2D uPrev;
 uniform sampler2D uCurr;
 uniform vec2 uTexel;
+""" + GLOBAL_OFFSET + """
 void main() {
-    vec2 d = vec2(ivec2(gl_FragCoord.xy) - 16);
-    vec2 v = d * 0.5 * uTexel;
+    vec2 d = globalOffset(vec2(ivec2(gl_FragCoord.xy) - 16));
+    vec2 v = d * uTexel;
     float s = 0.0;
     for (int y = 0; y < 18; y++) {
         for (int x = 0; x < 32; x++) {
             vec2 q = (vec2(float(x), float(y)) + 0.5) / vec2(32.0, 18.0);
-            s += dot(abs(texture(uPrev, q + v * 0.5).rgb - texture(uCurr, q - v * 0.5).rgb), vec3(0.33333334));
+            s += min(abs(texture(uPrev, q + v * 0.5).r - texture(uCurr, q - v * 0.5).r), 0.2);
         }
     }
-    s = s / 576.0 + 0.0004 * length(d);
-    float e = clamp(s, 0.0, 1.0) * 255.0;
+    s = s / 576.0 + 0.0009 * min(length(d), 14.0);
+    float e = clamp(s * 4.0, 0.0, 1.0) * 255.0;
     fragColor = vec4(floor(e) / 255.0, fract(e), 0.0, 1.0);
 }
 """
@@ -166,7 +166,7 @@ in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 uniform sampler2D uCost;
 uniform vec2 uTexel;
-""" + MV_CODEC + """
+""" + MV_CODEC + GLOBAL_OFFSET + """
 float cost(ivec2 p) {
     vec4 c = texelFetch(uCost, clamp(p, ivec2(0), ivec2(32)), 0);
     return c.r + c.g / 255.0;
@@ -183,64 +183,148 @@ void main() {
             }
         }
     }
-    float l = cost(bc - ivec2(1, 0)), r = cost(bc + ivec2(1, 0));
-    float d = cost(bc - ivec2(0, 1)), u = cost(bc + ivec2(0, 1));
-    float zeroCost = cost(ivec2(16, 16));
-    if (best > 0.12 || (zeroCost > 0.001 && best > zeroCost * 0.75)) {
+    if (cost(ivec2(16)) < best * 1.35 + 0.002) {
         fragColor = mvEncode(vec2(0.0));
         return;
     }
-    vec2 v = vec2(bc - 16);
+    float l = cost(bc - ivec2(1, 0)), r = cost(bc + ivec2(1, 0));
+    float d = cost(bc - ivec2(0, 1)), u = cost(bc + ivec2(0, 1));
+    vec2 k = vec2(bc - 16);
     float dx = l + r - 2.0 * best, dy = d + u - 2.0 * best;
-    if (dx > 0.0001) v.x += clamp(0.5 * (l - r) / dx, -0.5, 0.5);
-    if (dy > 0.0001) v.y += clamp(0.5 * (d - u) / dy, -0.5, 0.5);
-    fragColor = mvEncode(v * 0.5 * uTexel);
+    if (dx > 0.0001) k.x += clamp(0.5 * (l - r) / dx, -0.5, 0.5);
+    if (dy > 0.0001) k.y += clamp(0.5 * (d - u) / dy, -0.5, 0.5);
+    fragColor = mvEncode(globalOffset(k) * uTexel);
 }
 """
 
     /**
-     * Kademeli (kaba -> ince) çift yönlü blok eşleştirme.
-     * uStage: 0 = kaba tam arama, 1 = orta düzeltme, 2 = ince + alt-piksel.
-     * Her aday, görüntü hatasının yanında komşu tahmini ve genel hareketle tutarlılığına
-     * göre de puanlanır; böylece düz/tekrarlı yüzeylerde vektörler rastgele sıçramaz.
+     * Sabit katman (gömülü altyazı / logo) sayacı.
+     * R: "tohum" = yerinde duran keskin kenar, kamera hareketiyle AÇIKLANAMIYOR.
+     * G: piksel kaç kare çiftidir hiç değişmiyor.
+     * Birkaç kare boyunca sürmesi gerekir; tesadüfi eşleşmeler maskelenmez.
      */
-    const val MOTION = HEADER + """
+    const val OVERLAY = HEADER + """
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
-uniform sampler2D uPred;      // bir kaba kademenin MV'si
-uniform sampler2D uTemporal;  // bir önceki kare çiftinin MV'si
-uniform sampler2D uGlobal;    // genel hareket (1x1)
-uniform vec2 uPredTexel;
-uniform int uStage;
-uniform int uRadius;
-uniform int uHasTemporal;
-""" + MV_CODEC + MATCH_INPUTS + """
-float sad(vec2 v) {
-    if (uStage != 1) return sad3(v);
-    float s = 0.0;
-    for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) s += diffAt(v, (vec2(float(x), float(y)) - 1.5) * uTexel);
-    }
-    return s / 16.0;
+uniform sampler2D uPrev;
+uniform sampler2D uCurr;
+uniform sampler2D uState;     // önceki çiftin sayacı
+uniform sampler2D uGlobal;
+uniform vec2 uTexel;
+uniform int uHasState;
+""" + MV_CODEC + """
+float dif(vec3 a, vec3 b) {
+    vec3 d = abs(a - b);
+    return max(d.x, max(d.y, d.z));
 }
+void main() {
+    vec3 c = texture(uCurr, vUv).rgb;
+    if (dif(texture(uPrev, vUv).rgb, c) > 0.035) {
+        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    vec2 st = uHasState == 1 ? texture(uState, vUv).rg : vec2(0.0);
+    float l = texture(uCurr, vUv - vec2(uTexel.x, 0.0)).r, r = texture(uCurr, vUv + vec2(uTexel.x, 0.0)).r;
+    float d = texture(uCurr, vUv - vec2(0.0, uTexel.y)).r, u = texture(uCurr, vUv + vec2(0.0, uTexel.y)).r;
+    float edge = max(max(abs(l - c.x), abs(r - c.x)), max(abs(u - c.x), abs(d - c.x)));
+    vec2 g = mvDecode(texture(uGlobal, vec2(0.5)));
+    float seed = 0.0;
+    if (edge > 0.12 && length(g / uTexel) > 0.75 && abs(texture(uPrev, vUv + g).r - c.x) > 0.08) seed = 1.0;
+    // Doğrulanmış yazı pikseli hiç değişmediği sürece doğrulanmış kalır (değişince G yukarıda sıfırlanır)
+    float s = seed > 0.5 ? min(st.r + 0.4, 1.0) : (st.r > 0.6 ? st.r : st.r * 0.85);
+    fragColor = vec4(s, min(st.g + 0.4, 1.0), 0.0, 1.0);
+}
+"""
 
+    /**
+     * Sabit katmanı analiz görüntülerinden çıkarır (A = 0): blok eşleştirme yazıyı görmez,
+     * arkasındaki arka planın hareketini yazı bozamaz.
+     */
+    const val OVERLAY_APPLY = HEADER + """
+in vec2 vUv;
+layout(location = 0) out vec4 outPrev;
+layout(location = 1) out vec4 outCurr;
+uniform sampler2D uPrev;
+uniform sampler2D uCurr;
+uniform sampler2D uState;
+uniform vec2 uTexel;
+void main() {
+    float valid = 1.0;
+    if (texture(uState, vUv).g > 0.6) {
+        float seed = 0.0;
+        for (int y = -2; y <= 2; y++) {
+            for (int x = -2; x <= 2; x++) {
+                seed = max(seed, texture(uState, vUv + vec2(float(x), float(y)) * uTexel).r);
+            }
+        }
+        if (seed > 0.6) valid = 0.0;
+    }
+    outPrev = vec4(texture(uPrev, vUv).rgb, valid);
+    outCurr = vec4(texture(uCurr, vUv).rgb, valid);
+}
+"""
+
+    /**
+     * Kademeli blok eşleştirme, TEK YÖNLÜ: uA(x) ~= uR(x + v). İki yön için dokular yer değiştirir.
+     * Referans bloğu bir kez okunur, her aday yalnızca karşı kareyi okur.
+     * uStage: 0 = kaba arama, 1 = orta, 2 = ince + alt-piksel, 3 = komşu yayılımı.
+     */
+    const val MATCH = HEADER + """
+in vec2 vUv;
+layout(location = 0) out vec4 fragColor;
+uniform sampler2D uA;         // hedef (R luma, A geçerlilik)
+uniform sampler2D uR;         // aranan kare
+uniform sampler2D uPred;      // kaba kademe (yayılımda: kendisi)
+uniform sampler2D uTemporal;  // önceki kare çiftinin aynı yönlü alanı
+uniform sampler2D uGlobal;
+uniform vec2 uTexel;          // bu kademedeki luma texel boyu
+uniform vec2 uPredTexel;
+uniform float uGlobalSign;
+uniform sampler2D uOther;     // diğer yönün orta kademe alanı
+uniform int uHasOther;
+uniform int uStage;
+uniform int uHasTemporal;
+""" + MV_CODEC + """
+float aY[16];
+float aW[16];
+int nSamples;
+float spacing;
 vec2 bestV;
 float bestC;
 vec2 predV;
 vec2 globalV;
 
-float hasGlobal = 1.0;
+float sad(vec2 v) {
+    float s = 0.0, n = 0.0;
+    int side = nSamples == 16 ? 4 : 3;
+    float mid = float(side - 1) * 0.5;
+    for (int i = 0; i < nSamples; i++) {
+        vec2 o = (vec2(float(i % side), float(i / side)) - mid) * spacing * uTexel;
+        vec4 r = texture(uR, vUv + o + v);
+        float w = aW[i] * r.a;
+        s += w * min(abs(aY[i] - r.r), 0.2);
+        n += w;
+    }
+    return n > 2.5 ? s / n : 0.08;
+}
+
+float contrast;
+float lambda;   // keskin dokuda hata farkları büyük: ceza da büyümeli
+
 float penalty(vec2 v) {
-    float smoothW = uStage == 0 ? 0.012 : 0.028;
-    float globW = 0.024 * hasGlobal;
-    float lenW = (uStage == 0 && hasGlobal < 0.5) ? 0.040 : 0.0005;
-    return smoothW * min(length((v - predV) / uTexel), 4.0) / 4.0
-        + globW * min(length((v - globalV) / uTexel), 2.0) / 2.0
-        + lenW * min(length(v / uTexel), 12.0);
+    float smoothW = uStage == 0 ? 0.008 : 0.016;
+    return lambda * (smoothW * min(length((v - predV) / uTexel), 4.0) / 4.0
+        + 0.008 * min(length((v - globalV) / uTexel), 2.0) / 2.0
+        + 0.0015 * min(length((v - globalV) / uTexel), 14.0));
+}
+
+vec2 field(sampler2D s, vec2 p) {
+    vec2 n = vec2(textureSize(s, 0));
+    return mvDecode(texture(s, (floor(p * n) + 0.5) / n));
 }
 
 void consider(vec2 v) {
-    if (length((v - bestV) / uTexel) < 0.2) return; // aynı aday iki kez ölçülmez
+    if (length((v - bestV) / uTexel) < 0.2) return;
     float c = sad(v) + penalty(v);
     if (c < bestC) {
         bestC = c;
@@ -248,235 +332,377 @@ void consider(vec2 v) {
     }
 }
 
-// Uzak aday (çok hızlı hareket): yalnızca belirgin biçimde daha iyiyse kabul edilir
-void considerFar(vec2 v) {
-    float c = sad(v) + penalty(v) + 0.008;
-    if (c < bestC) {
-        bestC = c;
-        bestV = v;
-    }
-}
-
-vec2 med3(vec2 a, vec2 b, vec2 c) {
-    return max(min(a, b), min(max(a, b), c));
-}
-
 void main() {
-    float zero = sad(vec2(0.0));
-
-    // Durağan bölge: arama yapma (GPU tasarrufu + titreşim yok)
-    if (zero < 0.003) {
-        fragColor = mvEncode(vec2(0.0));
+    nSamples = uStage >= 2 ? 9 : 16;
+    spacing = uStage >= 2 ? 1.4 : 1.0;
+    int side = uStage >= 2 ? 3 : 4;
+    float mid = float(side - 1) * 0.5;
+    float total = 0.0, lo = 1.0, hi = 0.0;
+    for (int i = 0; i < nSamples; i++) {
+        vec2 o = (vec2(float(i % side), float(i / side)) - mid) * spacing * uTexel;
+        vec4 a = texture(uA, vUv + o);
+        aY[i] = a.r;
+        aW[i] = a.a;
+        total += a.a;
+        lo = min(lo, a.r);
+        hi = max(hi, a.r);
+    }
+    contrast = hi - lo;
+    lambda = 0.4 + 2.0 * contrast;
+    globalV = uGlobalSign * mvDecode(texture(uGlobal, vec2(0.5)));
+    if (total < 2.5) {
+        // Blok tamamen sabit yazının altında: arkadaki arka plan kamerayla hareket eder
+        fragColor = mvEncode(globalV);
         return;
     }
-
-    globalV = mvDecode(texture(uGlobal, vec2(0.5)));
-    hasGlobal = step(0.05, length(globalV / uTexel));
-    vec2 temporal = uHasTemporal == 1 ? mvDecode(texture(uTemporal, vUv)) : globalV;
     vec2 p0 = vec2(0.0), pl = vec2(0.0), pr = vec2(0.0), pd = vec2(0.0), pu = vec2(0.0);
     if (uStage == 0) {
-        predV = temporal;
+        predV = uHasTemporal == 1 ? mvDecode(texture(uTemporal, vUv)) : globalV;
     } else {
-        p0 = mvDecode(texture(uPred, vUv));
-        pl = mvDecode(texture(uPred, vUv - vec2(uPredTexel.x, 0.0)));
-        pr = mvDecode(texture(uPred, vUv + vec2(uPredTexel.x, 0.0)));
-        pd = mvDecode(texture(uPred, vUv - vec2(0.0, uPredTexel.y)));
-        pu = mvDecode(texture(uPred, vUv + vec2(0.0, uPredTexel.y)));
-        predV = med3(p0, med3(pl, pr, pu), pd);
+        p0 = field(uPred, vUv);
+        pl = field(uPred, vUv - vec2(uPredTexel.x, 0.0));
+        pr = field(uPred, vUv + vec2(uPredTexel.x, 0.0));
+        pd = field(uPred, vUv - vec2(0.0, uPredTexel.y));
+        pu = field(uPred, vUv + vec2(0.0, uPredTexel.y));
+        if (uHasOther == 1 && contrast < 0.04) {
+            // Düz bölge: iki yön aynı başlangıçtan gelsin ki birbirini doğrulayabilsin
+            p0 = -field(uOther, vUv);
+            pl = -field(uOther, vUv - vec2(uPredTexel.x, 0.0));
+            pr = -field(uOther, vUv + vec2(uPredTexel.x, 0.0));
+            pd = -field(uOther, vUv - vec2(0.0, uPredTexel.y));
+            pu = -field(uOther, vUv + vec2(0.0, uPredTexel.y));
+        }
+        predV = max(min(p0, max(min(pl, pr), min(max(pl, pr), pu))), min(max(p0, max(min(pl, pr), min(max(pl, pr), pu))), pd));
     }
 
-    bestV = vec2(0.0);
-    bestC = zero + penalty(vec2(0.0));
-    consider(temporal);
-    consider(globalV);
+    bestV = uStage == 3 ? p0 : vec2(0.0);
+    bestC = sad(bestV) + penalty(bestV);
 
-    if (uStage == 0) {
-        for (int dy = -1; dy <= 1; dy++) {
-            for (int dx = -1; dx <= 1; dx++) {
-                if (dx == 0 && dy == 0) continue;
-                considerFar(vec2(float(dx), float(dy)) * 5.0 * uTexel);
-                considerFar(vec2(float(dx) * 7.0, float(dy) * 6.0) * uTexel);
-            }
-        }
-        for (int dy = -uRadius; dy <= uRadius; dy++) {
-            for (int dx = -uRadius; dx <= uRadius; dx++) {
-                if (dx == 0 && dy == 0) continue;
-                consider(vec2(float(dx), float(dy)) * uTexel);
-            }
+    if (uStage == 3) {
+        // Yayılım: komşuların bulduğu iyi vektörleri dene (3DRS ilkesi)
+        if (bestC > 0.008 || length((p0 - predV) / uTexel) > 0.5) {
+            consider(pl);
+            consider(pr);
+            consider(pd);
+            consider(pu);
+            consider(mvDecode(texture(uPred, vUv + uPredTexel * vec2(3.0, 3.0))));
+            consider(mvDecode(texture(uPred, vUv + uPredTexel * vec2(-3.0, -3.0))));
+            consider(mvDecode(texture(uPred, vUv + uPredTexel * vec2(7.0, 0.0))));
+            consider(mvDecode(texture(uPred, vUv - uPredTexel * vec2(7.0, 0.0))));
+            consider(mvDecode(texture(uPred, vUv + uPredTexel * vec2(0.0, 7.0))));
+            consider(mvDecode(texture(uPred, vUv - uPredTexel * vec2(0.0, 7.0))));
+            consider(globalV);
         }
     } else {
-        consider(predV);
-        consider(p0);
-        consider(pl);
-        consider(pr);
-        consider(pd);
-        consider(pu);
-        vec2 center = bestV;
-        for (int dy = -uRadius; dy <= uRadius; dy++) {
-            for (int dx = -uRadius; dx <= uRadius; dx++) {
-                if (dx == 0 && dy == 0) continue;
-                consider(center + vec2(float(dx), float(dy)) * uTexel);
+        // Durağan blok: arama yapma (GPU tasarrufu + titreşim yok)
+        if (sad(vec2(0.0)) < 0.003) {
+            fragColor = mvEncode(vec2(0.0));
+            return;
+        }
+        if (uHasTemporal == 1) consider(mvDecode(texture(uTemporal, vUv)));
+        consider(globalV);
+        if (uStage == 0) {
+            // +-4 texel: çift adımlarla tara, en iyisinin çevresini tek adımla düzelt
+            // (daha büyük hareket için zamansal ve kamera adayları var)
+            for (int y = -2; y <= 2; y++) {
+                for (int x = -2; x <= 2; x++) consider(vec2(float(x), float(y)) * 2.0 * uTexel);
+            }
+        } else {
+            consider(predV);
+            consider(p0);
+            consider(pl);
+            consider(pr);
+            consider(pd);
+            consider(pu);
+        }
+        vec2 c0 = bestV;
+        if (uStage == 0) {
+            for (int y = -1; y <= 1; y++) {
+                for (int x = -1; x <= 1; x++) consider(c0 + vec2(float(x), float(y)) * uTexel);
+            }
+        } else {
+            consider(c0 + vec2(uTexel.x, 0.0));
+            consider(c0 - vec2(uTexel.x, 0.0));
+            consider(c0 + vec2(0.0, uTexel.y));
+            consider(c0 - vec2(0.0, uTexel.y));
+        }
+        if (uStage == 0) {
+            // Kaba kademede küçük hareket yarım texel: kamera hareketi çevresi de denenir
+            for (int y = -1; y <= 1; y++) {
+                for (int x = -1; x <= 1; x++) consider(globalV + vec2(float(x), float(y)) * 0.5 * uTexel);
             }
         }
     }
 
-    if (uStage == 2) {
+    // Eşitlik bozma: kamera hareketi bloğu (neredeyse) aynı ölçüde açıklıyorsa o seçilir.
+    // Tekrarlı desenlerde "katlanmış" kayma böyle elenir; gerçekten farklı hareket eden
+    // nesnede kamera vektörünün hatası büyüktür, etkilenmez.
+    if (uStage >= 2 && lambda > 1.0 && length((bestV - globalV) / uTexel) > 3.0) {
+        float gS = 1e9;
+        vec2 gV = globalV;
+        for (int i = 0; i < 5; i++) {
+            vec2 o = i == 0 ? vec2(0.0) : (i < 3 ? vec2(float(i * 2 - 3) * 0.5, 0.0) : vec2(0.0, float(i * 2 - 7) * 0.5));
+            vec2 cv = globalV + o * uTexel;
+            float e = sad(cv);
+            if (e < gS) {
+                gS = e;
+                gV = cv;
+            }
+        }
+        float bS = sad(bestV);
+        if (gS < bS + 0.05) {
+            // Katlanma sınaması: hedef blok KENDİSİNİN (bestV - gV) kadar kaydırılmışına benziyorsa
+            // iki vektör ayırt edilemez demektir -> kamera hareketi seçilir.
+            vec2 shift = bestV - gV;
+            float self = 0.0;
+            int side2 = uStage >= 2 ? 3 : 4;
+            float mid2 = float(side2 - 1) * 0.5;
+            for (int i = 0; i < nSamples; i++) {
+                vec2 o = (vec2(float(i % side2), float(i / side2)) - mid2) * spacing * uTexel;
+                self += abs(aY[i] - texture(uA, vUv + o + shift).r);
+            }
+            if (self / float(nSamples) < 0.18 * contrast && gS < bS + 0.03) bestV = gV;
+        }
+    }
+
+    if (uStage >= 2) {
         // Alt-piksel hassasiyet (yavaş kaydırmalarda titremeyi önler)
         vec2 base = bestV;
-        float c0 = sad(base);
-        vec2 ex = vec2(uTexel.x, 0.0);
-        vec2 ey = vec2(0.0, uTexel.y);
-        float l = sad(base - ex), r = sad(base + ex);
-        float d = sad(base - ey), u = sad(base + ey);
-        float dx = l + r - 2.0 * c0;
-        float dy = d + u - 2.0 * c0;
-        if (dx > 0.0001) bestV.x += clamp(0.5 * (l - r) / dx, -0.5, 0.5) * uTexel.x;
-        if (dy > 0.0001) bestV.y += clamp(0.5 * (d - u) / dy, -0.5, 0.5) * uTexel.y;
+        float m = sad(base);
+        if (m > 0.002) {
+            vec2 ex = vec2(uTexel.x * 0.5, 0.0);
+            vec2 ey = vec2(0.0, uTexel.y * 0.5);
+            float l = sad(base - ex), r = sad(base + ex);
+            float d = sad(base - ey), u = sad(base + ey);
+            float dx = max(l, r) - min(min(l, r), m);
+            float dy = max(d, u) - min(min(d, u), m);
+            if (dx > 0.0001) bestV.x += clamp(0.5 * (l - r) / dx, -1.0, 1.0) * ex.x;
+            if (dy > 0.0001) bestV.y += clamp(0.5 * (d - u) / dy, -1.0, 1.0) * ey.y;
+        }
     }
-
     fragColor = mvEncode(bestV);
 }
 """
 
     /**
-     * Vektör alanı düzenlileştirme (8-4-2-1 adımlı yayılım): her blok, komşularının
-     * vektörlerini de dener; görüntüye uyan VE çevresiyle tutarlı olanı seçer.
-     * Kenarlardaki dalgalanma / jöle etkisinin ana çözümüdür.
+     * İleri-geri tutarlılık: bir noktadan gidip geri dönünce başa gelmiyorsa o nokta karşı
+     * karede kapalıdır (occlusion) ya da eşleşme yanlıştır. R: Fc güveni, G: Fp güveni.
      */
-    const val REGULARIZE = HEADER + """
-in vec2 vUv;
-layout(location = 0) out vec4 fragColor;
-uniform sampler2D uMv;
-uniform vec2 uMvTexel;
-uniform float uStep;
-""" + MV_CODEC + MATCH_INPUTS + """
-void main() {
-    vec2 n[9];
-    int k = 0;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            n[k++] = mvDecode(texture(uMv, vUv + vec2(float(x), float(y)) * uMvTexel * uStep));
-        }
-    }
-    float spread = 0.0;
-    for (int i = 0; i < 9; i++) spread = max(spread, length((n[i] - n[4]) / uTexel));
-    if (spread < 0.3) { // komşuluk zaten tutarlı: ölçüm yapma
-        fragColor = mvEncode(n[4]);
-        return;
-    }
-    vec2 best = n[4];
-    float bestC = 1e9;
-    for (int i = 0; i < 9; i++) {
-        float s = 0.0;
-        for (int j = 0; j < 9; j++) {
-            if (j != i) s += min(length((n[i] - n[j]) / uTexel), 4.0);
-        }
-        float c = sad3(n[i]) + 0.10 * s / 32.0;
-        if (c < bestC) {
-            bestC = c;
-            best = n[i];
-        }
-    }
-    fragColor = mvEncode(best);
-}
-"""
-
-    /**
-     * Nesne sınırı keskinleştirme (2x yoğun vektör alanı): komşu blokların vektörleri
-     * ayrışıyorsa ara değerle bulandırılmaz, bu piksele en iyi uyan vektör seçilir.
-     * "Erime" ve hale oluşumunu önler.
-     */
-    const val REFINE = HEADER + """
+    const val CHECK = HEADER + """
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 uniform sampler2D uPrev;
 uniform sampler2D uCurr;
-uniform sampler2D uMv;
+uniform sampler2D uFc;
+uniform sampler2D uFp;
 uniform vec2 uTexel;
-uniform vec2 uMvSize;
 """ + MV_CODEC + """
-float rgbDiff(vec3 a, vec3 b) {
-    return dot(abs(a - b), vec3(0.33333334));
+vec2 field(sampler2D s, vec2 p) {
+    vec2 n = vec2(textureSize(s, 0));
+    return mvDecode(texture(s, (floor(p * n) + 0.5) / n));
 }
-float cost(vec2 v) {
-    vec2 a = vUv + v * 0.5, b = vUv - v * 0.5;
-    vec2 x = vec2(uTexel.x, 0.0), y = vec2(0.0, uTexel.y);
-    float s = 2.0 * rgbDiff(texture(uPrev, a).rgb, texture(uCurr, b).rgb);
-    s += rgbDiff(texture(uPrev, a + x).rgb, texture(uCurr, b + x).rgb);
-    s += rgbDiff(texture(uPrev, a - x).rgb, texture(uCurr, b - x).rgb);
-    s += rgbDiff(texture(uPrev, a + y).rgb, texture(uCurr, b + y).rgb);
-    s += rgbDiff(texture(uPrev, a - y).rgb, texture(uCurr, b - y).rgb);
-    return s / 6.0;
-}
-void main() {
-    vec2 p = vUv * uMvSize - 0.5;
-    vec2 base = (floor(p) + 0.5) / uMvSize;
-    vec2 t = 1.0 / uMvSize;
-    vec2 n0 = mvDecode(texture(uMv, base));
-    vec2 n1 = mvDecode(texture(uMv, base + vec2(t.x, 0.0)));
-    vec2 n2 = mvDecode(texture(uMv, base + vec2(0.0, t.y)));
-    vec2 n3 = mvDecode(texture(uMv, base + t));
-    vec2 smoothV = mvDecode(texture(uMv, vUv));
-    vec2 lo = min(min(n0, n1), min(n2, n3));
-    vec2 hi = max(max(n0, n1), max(n2, n3));
-    if (length((hi - lo) / uTexel) < 1.0) {
-        fragColor = mvEncode(smoothV);
-        return;
-    }
-    vec2 cand[4] = vec2[4](n0, n1, n2, n3);
-    vec2 best = smoothV;
-    float bestC = cost(smoothV);
+float reliability(sampler2D a, sampler2D b, vec2 v, vec2 back) {
+    vec4 me = texture(a, vUv);
+    float err = length((v + back) / uTexel);
+    float res = 0.0, lo = me.r, hi = me.r;
     for (int i = 0; i < 4; i++) {
-        float k = cost(cand[i]);
-        if (k < bestC) {
-            bestC = k;
-            best = cand[i];
-        }
+        vec2 o = vec2(i < 2 ? (i == 0 ? -1.0 : 1.0) : 0.0, i >= 2 ? (i == 2 ? -1.0 : 1.0) : 0.0) * uTexel;
+        vec3 sa = texture(a, vUv + o).rgb;
+        float s = sa.r;
+        vec3 d = abs(sa - texture(b, vUv + v + o).rgb);
+        res += d.x + d.y + d.z;
+        lo = min(lo, s);
+        hi = max(hi, s);
     }
-    if (rgbDiff(texture(uPrev, vUv).rgb, texture(uCurr, vUv).rgb) < 0.035) {
-        float kz = cost(vec2(0.0)) + 0.005;
-        if (kz < bestC) {
-            best = vec2(0.0);
-        }
-    }
-    fragColor = mvEncode(best);
+    vec3 dm = abs(me.rgb - texture(b, vUv + v).rgb);
+    res = (res + dm.x + dm.y + dm.z) / 5.0;
+    float r = (1.0 - smoothstep(1.0, 2.5, err)) * (1.0 - smoothstep(0.025, 0.09, res - 0.08 * (hi - lo)));
+    // Dokusuz blokta eşleşme anlamsız: komşu kenarların vektörü baskın olsun
+    r *= 0.15 + 0.85 * smoothstep(0.015, 0.06, hi - lo);
+    vec2 p = vUv + v;
+    if (p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) r *= 0.3;
+    return r * me.a;
 }
-"""
-
-    /** 3x3 vektör medyanı: hatalı tekil vektörleri atar, nesne kenarlarını bulandırmaz. */
-    const val MEDIAN = HEADER + """
-in vec2 vUv;
-layout(location = 0) out vec4 fragColor;
-uniform sampler2D uMv;
-uniform vec2 uTexel;
-""" + MV_CODEC + """
 void main() {
-    vec2 v[9];
-    int k = 0;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            v[k++] = mvDecode(texture(uMv, vUv + vec2(float(x), float(y)) * uTexel));
-        }
-    }
-    vec2 best = v[4];
-    float bestD = 1e9;
-    for (int i = 0; i < 9; i++) {
-        float s = 0.0;
-        for (int j = 0; j < 9; j++) s += distance(v[i], v[j]);
-        if (i == 4) s *= 0.95;
-        if (s < bestD) {
-            bestD = s;
-            best = v[i];
-        }
-    }
-    fragColor = mvEncode(best);
+    vec2 vc = mvDecode(texture(uFc, vUv));
+    vec2 vp = mvDecode(texture(uFp, vUv));
+    float rc = reliability(uCurr, uPrev, vc, field(uFp, vUv + vc));
+    float rp = reliability(uPrev, uCurr, vp, field(uFc, vUv + vp));
+    fragColor = vec4(rc, rp, 0.0, 1.0);
 }
 """
 
     /**
-     * Telafi sonrası hâlâ eşleşmeyen alan oranı (mipmap ortalaması = sahne kesmesi ölçüsü).
-     * Eşik yerel dokuya göre ölçeklenir: ince detaylı sahneler yanlışlıkla kesme sayılıp
-     * enterpolasyon bir açılıp bir kapanmaz (titreme).
+     * Güvenilmez (kapanan/açılan/dokusuz) vektörleri doldur: yalnızca AYNI RENKTEKİ güvenilir
+     * komşulardan. Açılan arka plan böylece nesnenin değil arka planın hareketini alır.
+     */
+    const val FILL = HEADER + """
+in vec2 vUv;
+layout(location = 0) out vec4 outMv;
+layout(location = 1) out vec4 outRel;
+uniform sampler2D uMv;
+uniform sampler2D uRel;
+uniform sampler2D uGuide;     // alanın ait olduğu karenin analiz görüntüsü
+uniform vec2 uTexel;
+uniform vec2 uMvTexel;
+uniform float uStep;
+uniform vec4 uChannel;
+uniform sampler2D uGlobal;
+uniform float uGlobalSign;
+""" + MV_CODEC + """
+void main() {
+    float mine = dot(texture(uRel, vUv), uChannel);
+    vec4 center = texture(uMv, vUv);
+    if (mine > 0.75) {
+        outMv = center;
+        outRel = vec4(mine * uChannel.rgb, 1.0);
+        return;
+    }
+    vec3 g = texture(uGuide, vUv).rgb;
+    vec2 gm = uGlobalSign * mvDecode(texture(uGlobal, vec2(0.5)));
+    vec2 v[9];
+    float w[9];
+    float best = 0.0;
+    int k = 0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec2 q = vUv + vec2(float(x), float(y)) * uMvTexel * uStep;
+            v[k] = mvDecode(texture(uMv, q));
+            vec4 s = texture(uGuide, q);
+            vec3 d = s.rgb - g;
+            float r = dot(texture(uRel, q), uChannel);
+            w[k] = r * r * exp(-(abs(d.x) + 1.5 * (abs(d.y) + abs(d.z))) * 14.0) * s.a
+                + (x == 0 && y == 0 ? 0.02 : 0.0) + 0.0005;
+            w[k] /= 1.0 + 0.25 * min(length((v[k] - gm) / uTexel), 4.0);
+            best = max(best, w[k]);
+            k++;
+        }
+    }
+    vec2 pick = v[4];
+    float pickD = 1e9;
+    for (int i = 0; i < 9; i++) {
+        if (w[i] < best * 0.1) continue;
+        float s = 0.0;
+        for (int j = 0; j < 9; j++) s += w[j] * min(length((v[i] - v[j]) / uTexel), 6.0);
+        if (s < pickD) {
+            pickD = s;
+            pick = v[i];
+        }
+    }
+    outMv = mvEncode(pick);
+    outRel = vec4(max(mine, min(sqrt(best) * 0.85, 0.8)) * uChannel.rgb, 1.0);
+}
+"""
+
+    /**
+     * 2x yoğun alana renk kılavuzlu büyütme: vektör sınırı görüntüdeki nesne kenarına oturur,
+     * iki farklı hareket asla ortalanmaz (ağırlıklı vektör medyanı).
+     */
+    const val UPSAMPLE = HEADER + """
+in vec2 vUv;
+layout(location = 0) out vec4 fragColor;
+uniform sampler2D uMv;
+uniform sampler2D uRel;
+uniform sampler2D uGuide;
+uniform vec2 uTexel;
+uniform vec2 uMvSize;
+uniform vec4 uChannel;
+uniform sampler2D uRef;       // alanın gösterdiği karşı kare
+""" + MV_CODEC + """
+void main() {
+    vec2 t = 1.0 / uMvSize;
+    vec2 base = (floor(vUv * uMvSize) + 0.5) * t;
+    vec2 v[9];
+    vec2 lo = vec2(1e9), hi = vec2(-1e9);
+    int k = 0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            v[k] = mvDecode(texture(uMv, base + vec2(float(x), float(y)) * t));
+            lo = min(lo, v[k]);
+            hi = max(hi, v[k]);
+            k++;
+        }
+    }
+    if (length((hi - lo) / uTexel) < 0.6) {
+        fragColor = mvEncode(mvDecode(texture(uMv, vUv)));
+        return;
+    }
+    vec3 g = texture(uGuide, vUv).rgb;
+    float w[9];
+    float best = 0.0;
+    k = 0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec2 q = base + vec2(float(x), float(y)) * t;
+            vec4 s = texture(uGuide, q);
+            vec3 d = s.rgb - g;
+            vec2 sp = (q - vUv) * uMvSize;
+            w[k] = exp(-(abs(d.x) + 1.5 * (abs(d.y) + abs(d.z))) * 16.0 - dot(sp, sp) * 0.7)
+                * (0.1 + dot(texture(uRel, q), uChannel)) * (0.2 + 0.8 * s.a);
+            best = max(best, w[k]);
+            k++;
+        }
+    }
+    vec2 pick = v[4];
+    float pickD = 1e9;
+    for (int i = 0; i < 9; i++) {
+        if (w[i] < best * 0.15) continue;
+        float s = 0.0;
+        for (int j = 0; j < 9; j++) s += w[j] * min(length((v[i] - v[j]) / uTexel), 6.0);
+        if (s < pickD) {
+            pickD = s;
+            pick = v[i];
+        }
+    }
+    // Sınır inceltme: blok eşleştirme nesneyi birkaç piksel "şişirir". Komşu vektörler,
+    // yalnızca merkezle AYNI RENKTEKİ piksellerle yeniden sınanır (uyarlanır destek ağırlığı).
+    vec3 ay[9];
+    float aw[9];
+    float wsum = 0.0;
+    for (int i = 0; i < 9; i++) {
+        vec2 o = (vec2(float(i % 3), float(i / 3)) - 1.0) * uTexel * 1.25;
+        vec4 s = texture(uGuide, vUv + o);
+        ay[i] = s.rgb;
+        vec3 d = s.rgb - g;
+        aw[i] = exp(-(abs(d.x) + 1.5 * (abs(d.y) + abs(d.z))) * 18.0) * s.a;
+        wsum += aw[i];
+    }
+    if (wsum > 0.5) {
+        vec2 tried[4];
+        int nt = 0;
+        float bc = 1e9;
+        vec2 bm = pick;
+        for (int c = 0; c < 10; c++) {
+            vec2 cand = c == 9 ? pick : v[c];
+            bool seen = false;
+            for (int j = 0; j < 4; j++) {
+                if (j < nt && length((cand - tried[j]) / uTexel) < 1.0) seen = true;
+            }
+            if (seen || nt >= 4) continue;
+            tried[nt++] = cand;
+            float e = 0.0;
+            for (int i = 0; i < 9; i++) {
+                vec2 o = (vec2(float(i % 3), float(i / 3)) - 1.0) * uTexel * 1.25;
+                vec3 d = abs(ay[i] - texture(uRef, vUv + o + cand).rgb);
+                e += aw[i] * min(d.x + d.y + d.z, 0.3);
+            }
+            e /= wsum;
+            e += 0.002 * min(length((cand - pick) / uTexel), 4.0);
+            if (e < bc) {
+                bc = e;
+                bm = cand;
+            }
+        }
+        // Hiçbir aday tutmuyorsa nokta karşı karede kapalıdır: renk kılavuzlu oylama kalır
+        if (bc < 0.07) pick = bm;
+    }
+    fragColor = mvEncode(pick);
+}
+"""
+
+    /**
+     * Sahne kesmesi / eşleşmeyen alan ölçüsü (mipmap ortalaması).
+     * Eşik yerel dokuya göre ölçeklenir: ince detaylı sahneler yanlışlıkla kesme sayılmaz.
      */
     const val STAT = HEADER + """
 in vec2 vUv;
@@ -484,77 +710,195 @@ layout(location = 0) out vec4 fragColor;
 uniform sampler2D uPrev;
 uniform sampler2D uCurr;
 uniform sampler2D uMv;
+uniform sampler2D uMask;      // A = 0: sabit yazı
 uniform vec2 uTexel;
 """ + MV_CODEC + """
 void main() {
-    vec2 v = mvDecode(texture(uMv, vUv));
-    vec2 a = vUv + v * 0.5, b = vUv - v * 0.5;
+    vec2 b = vUv;
+    vec2 a = vUv + mvDecode(texture(uMv, vUv));
     float act = max(
-        dot(abs(texture(uCurr, b + vec2(uTexel.x, 0.0)).rgb - texture(uCurr, b - vec2(uTexel.x, 0.0)).rgb), vec3(0.33333334)),
-        dot(abs(texture(uCurr, b + vec2(0.0, uTexel.y)).rgb - texture(uCurr, b - vec2(0.0, uTexel.y)).rgb), vec3(0.33333334))
+        abs(texture(uCurr, b + vec2(uTexel.x, 0.0)).r - texture(uCurr, b - vec2(uTexel.x, 0.0)).r),
+        abs(texture(uCurr, b + vec2(0.0, uTexel.y)).r - texture(uCurr, b - vec2(0.0, uTexel.y)).r)
     );
-    float res = dot(abs(texture(uPrev, a).rgb - texture(uCurr, b).rgb), vec3(0.33333334));
-    fragColor = vec4(step(0.07 + 0.25 * act, res), 0.0, 0.0, 1.0);
+    float res = abs(texture(uPrev, a).r - texture(uCurr, b).r);
+    float overlay = 0.0;
+    for (int y = -1; y <= 1; y += 2) {
+        for (int x = -1; x <= 1; x += 2) {
+            overlay = max(overlay, 1.0 - texture(uMask, vUv + vec2(float(x), float(y)) / 256.0).a);
+        }
+    }
+    fragColor = vec4(step(0.07 + 0.25 * act, res), overlay, 0.0, 1.0);
 }
 """
 
     /**
-     * Kapanma (occlusion) haritası.
-     * R: görünür taraf (0 = yalnız önceki kare, 1 = yalnız sonraki), G: iki karenin uyuşmazlığı.
+     * Ara ana yansıtma (her çıkış karesi için, küçük çözünürlükte).
+     * Her nokta için aday vektörler denenir: aday, her iki karede o karenin KENDİ alanıyla
+     * doğrulanıyor mu? Doğrulayan karelerden örnek alınır:
+     *   iki kare de doğruluyor -> görünür nesne; yalnız biri -> açılan/kapanan alan (tek kare).
+     * Halenin asıl çözümü budur: kapalı taraftan hiç örnek alınmaz.
+     * Çıkış 0: vektör. Çıkış 1: R sonraki karenin ağırlığı, G güven.
      */
-    const val MASK = HEADER + """
+    const val PROJECT = HEADER + """
 in vec2 vUv;
-layout(location = 0) out vec4 fragColor;
-uniform sampler2D uPrev;
+layout(location = 0) out vec4 outMv;
+layout(location = 1) out vec4 outWeight;
+uniform sampler2D uPrev;      // analiz görüntüsü (A = 0: sabit yazı)
 uniform sampler2D uCurr;
-uniform sampler2D uMv;
+uniform sampler2D uFc;
+uniform sampler2D uFp;
+uniform sampler2D uGlobal;
+uniform sampler2D uStat;
 uniform vec2 uTexel;
+uniform float uT;
 """ + MV_CODEC + """
+vec2 g;
+vec2 seen[4];
+int nSeen;
+vec2 bestV;
+float bestS;
+float bestP;
+float bestC;
+float bestText;   // seçilen aday sabit yazıya değiyor mu
+
 bool inside(vec2 p) {
     return p.x >= 0.0 && p.y >= 0.0 && p.x <= 1.0 && p.y <= 1.0;
 }
-void main() {
-    vec2 v = mvDecode(texture(uMv, vUv));
-    vec2 a = vUv + v * 0.5, b = vUv - v * 0.5;
-    float res = 0.0, lo = 1.0, hi = 0.0;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            vec2 o = vec2(float(x), float(y)) * uTexel;
-            vec3 pRgb = texture(uPrev, a + o).rgb, cRgb = texture(uCurr, b + o).rgb;
-            float cL = dot(cRgb, vec3(0.33333334));
-            res += dot(abs(pRgb - cRgb), vec3(0.33333334));
-            lo = min(lo, cL);
-            hi = max(hi, cL);
+
+// Alan texel merkezinden okunur: iki hareketin ortalaması olan sahte "ara vektör" oluşmaz
+vec2 field(sampler2D s, vec2 p) {
+    vec2 n = vec2(textureSize(s, 0));
+    return mvDecode(texture(s, (floor(p * n) + 0.5) / n));
+}
+
+void consider(vec2 v) {
+    for (int i = 0; i < 4; i++) {
+        if (i < nSeen && length((v - seen[i]) / uTexel) < 0.6) return;
+    }
+    if (nSeen < 4) seen[nSeen++] = v;
+    vec2 a = vUv + v * uT;
+    vec2 b = vUv - v * (1.0 - uT);
+    float len = length(v / uTexel);
+    float lim = 1.0 + 0.08 * min(len, 20.0);
+    float visP = 0.0, visC = 0.0;
+    vec4 sp = texture(uPrev, a), sc = texture(uCurr, b);
+    if (inside(a)) visP = (1.0 - smoothstep(lim, lim + 2.0, length((field(uFp, a) + v) / uTexel))) * sp.a;
+    if (inside(b)) visC = (1.0 - smoothstep(lim, lim + 2.0, length((field(uFc, b) - v) / uTexel))) * sc.a;
+    float photo = abs(sp.r - sc.r) + abs(sp.g - sc.g) + abs(sp.b - sc.b);
+    float both = min(visP, visC);
+    if (both > 0.3 && photo > 0.1) {
+        float nearP = 0.0, nearC = 0.0;
+        for (int i = 0; i < 4; i++) {
+            vec2 o = vec2(float((i & 1) * 2 - 1), float((i >> 1) * 2 - 1)) * uTexel * 3.0;
+            nearP = max(nearP, length((field(uFp, a + o) + v) / uTexel));
+            nearC = max(nearC, length((field(uFc, b + o) - v) / uTexel));
         }
+        if (nearP > nearC + 2.0) visP *= 0.1;
+        else if (nearC > nearP + 2.0) visC *= 0.1;
     }
-    res = max(res / 9.0 - 0.0625 * (hi - lo), 0.0);
-    float bad = smoothstep(0.04, 0.16, res);
-    // Hangi karede bu nokta aynı hareketi taşıyorsa orada görünürdür
-    float da = length((mvDecode(texture(uMv, a)) - v) / uTexel);
-    float db = length((mvDecode(texture(uMv, b)) - v) / uTexel);
-    float side = clamp(0.5 + 0.5 * (da - db), 0.0, 1.0);
-    bool ia = inside(a), ib = inside(b);
-    if (ia != ib) {
-        side = ib ? 1.0 : 0.0;
-        bad = 1.0;
+    float score = visP + visC + 0.3 * both - 3.0 * min(photo, 0.3) * max(both, 0.15)
+        + 0.06 * min(length((v - g) / uTexel), 4.0) / 4.0;
+    if (score > bestS) {
+        bestS = score;
+        bestV = v;
+        bestP = visP;
+        bestC = visC;
+        bestText = step(min(sp.a, sc.a), 0.6);
     }
-    fragColor = vec4(side, bad, 0.0, 1.0);
+}
+
+void main() {
+    g = mvDecode(texture(uGlobal, vec2(0.5)));
+    nSeen = 0;
+    bestS = -1e9;
+    bestV = g;
+    bestP = 0.0;
+    bestC = 0.0;
+    bestText = 0.0;
+    if (textureLod(uStat, vec2(0.5), 6.0).r > 0.3) {
+        // Sahne kesmesi / izlenemeyen hareket: dokunulmamış, zamana en yakın gerçek kare
+        outMv = mvEncode(vec2(0.0));
+        outWeight = vec4(uT <= 0.52 ? 0.0 : 1.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    vec2 c0 = field(uFc, vUv);
+    vec2 p0 = -field(uFp, vUv);
+    consider(field(uFc, vUv - c0 * (1.0 - uT)));
+    consider(-field(uFp, vUv + p0 * uT));
+    consider(c0);
+    consider(p0);
+    // Kendi boyundan hızlı hareket eden nesne (el, kol): vektörü yakın çevrede ara
+    vec2 r = uTexel * 9.0;
+    consider(field(uFc, vUv + vec2(r.x, r.y)));
+    consider(-field(uFp, vUv + vec2(-r.x, -r.y)));
+    consider(field(uFc, vUv + vec2(-r.x, r.y)));
+    consider(-field(uFp, vUv + vec2(r.x, -r.y)));
+    consider(g);
+
+    float wp = bestP * (1.0 - uT), wc = bestC * uT;
+    float w = (wp + wc) > 0.02 ? wc / (wp + wc) : step(0.5, uT);
+    float conf = max(bestP, bestC);
+    outMv = mvEncode(bestV);
+    // Yazı yakını: seçilen örnekler ya da çevredeki ~60 piksel (istatistik dokusunun 1. mip'i)
+    float text = max(bestText, step(0.001, textureLod(uStat, vUv, 1.0).g));
+    outWeight = vec4(w, text, conf, 1.0);
 }
 """
 
     /**
-     * Ara kare üretimi. Temel kural: iki kare birbirini doğrulamıyorsa ASLA karıştırma;
-     * görünür olan TEK karenin hareket telafili net pikselini göster (çift kenar / hayalet yok).
-     * Geniş bir bölge tümden eşleşmiyorsa en yakın gerçek kareye dönülür.
+     * Yansıtılan alanın temizliği: tek tek sapan texel'ler (ekranda keskin kenarlı küçük
+     * bloklar olarak görünür) 3x3 vektör medyanıyla giderilir. Vektör ve ağırlığı birlikte taşınır.
+     */
+    const val SMOOTH = HEADER + """
+in vec2 vUv;
+layout(location = 0) out vec4 outMv;
+layout(location = 1) out vec4 outWeight;
+uniform sampler2D uMv;
+uniform sampler2D uWeight;
+uniform vec2 uTexel;
+""" + MV_CODEC + """
+void main() {
+    vec2 v[9];
+    vec2 lo = vec2(1e9), hi = vec2(-1e9);
+    int k = 0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            v[k] = mvDecode(texture(uMv, vUv + vec2(float(x), float(y)) * uTexel));
+            lo = min(lo, v[k]);
+            hi = max(hi, v[k]);
+            k++;
+        }
+    }
+    int pick = 4;
+    if (length((hi - lo) / uTexel) > 0.6) {
+        float best = 1e9;
+        for (int i = 0; i < 9; i++) {
+            float s = i == 4 ? -1.5 : 0.0;    // merkez hafif öncelikli (ince yapılar silinmesin)
+            for (int j = 0; j < 9; j++) s += min(length((v[i] - v[j]) / uTexel), 3.0);
+            if (s < best) {
+                best = s;
+                pick = i;
+            }
+        }
+    }
+    vec2 q = vUv + vec2(float(pick % 3 - 1), float(pick / 3 - 1)) * uTexel;
+    outMv = mvEncode(v[pick]);
+    outWeight = texture(uWeight, q);
+}
+"""
+
+    /**
+     * Ara kare (tam çözünürlük). Vektör ve görünürlük PROJECT geçişinden gelir;
+     * burada yalnızca net örnekleme ve sabit yazı koruması yapılır.
      */
     const val INTERPOLATE = HEADER + """
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 uniform sampler2D uPrevFull;
 uniform sampler2D uCurrFull;
-uniform sampler2D uMv;
-uniform sampler2D uStat;
-uniform sampler2D uMask;
+uniform sampler2D uMv;        // yansıtılmış vektör
+uniform sampler2D uWeight;
+uniform sampler2D uOverlay;   // analiz görüntüsü: A = 0 sabit yazı
 uniform float uT;
 uniform vec2 uFullSize;
 uniform int uSharp;
@@ -590,95 +934,75 @@ bool inside(vec2 p) {
     return p.x >= 0.0 && p.y >= 0.0 && p.x <= 1.0 && p.y <= 1.0;
 }
 
-void main() {
-    vec3 p0 = texture(uPrevFull, vUv).rgb;
-    vec3 c0 = texture(uCurrFull, vUv).rgb;
-    // t = 0.5'te küçük zamanlama oynamaları kare seçimini değiştirmesin
-    vec3 nearest = (uT <= 0.52) ? p0 : c0;
+// Tek örnekli netleştirilmiş çift doğrusal: koordinat texel merkezine doğru bükülür
+vec3 quickSample(sampler2D s, vec2 uv) {
+    vec2 q = uv * uFullSize - 0.5;
+    vec2 f = fract(q);
+    f = mix(f, f * f * (3.0 - 2.0 * f), 0.6);
+    return textureLod(s, (floor(q) + 0.5 + f) / uFullSize, 0.0).rgb;
+}
 
-    // Vektör texel merkezinden okunur: nesne sınırında iki farklı hareketin ortalaması
-    // (kenarda erime/bükülme) oluşmaz.
-    vec2 mvSize = vec2(textureSize(uMv, 0));
-    vec2 v = mvDecode(texture(uMv, (floor(vUv * mvSize) + 0.5) / mvSize));
-    bool cut = textureLod(uStat, vec2(0.5), 6.0).r > 0.13;
-    if (cut || length(v * uFullSize) < 0.35) {
-        // Sahne kesmesi veya durağan bölge: dokunulmamış net piksel
-        fragColor = vec4(applyColorFilters(nearest), 1.0);
-        return;
-    }
+void main() {
+    // t = 0.5'te küçük zamanlama oynamaları kare seçimini değiştirmesin
+    bool usePrev = uT <= 0.52;
+    // Vektör ve görünürlük ağırlığı AYNI texel'den okunur (iki hareket/iki taraf karışmaz)
+    vec2 size = vec2(textureSize(uMv, 0));
+    vec2 at = (floor(vUv * size) + 0.5) / size;
+    vec2 v = mvDecode(texture(uMv, at));
+    vec2 wt = texture(uWeight, at).rg;   // r: sonraki karenin ağırlığı, g: yakında sabit yazı
+    float w = wt.x;
 
     vec2 a = vUv + v * uT;
     vec2 b = vUv - v * (1.0 - uT);
-    vec3 p = (uSharp == 1) ? sharpSample(uPrevFull, a) : textureLod(uPrevFull, a, 0.0).rgb;
-    vec3 c = (uSharp == 1) ? sharpSample(uCurrFull, b) : textureLod(uCurrFull, b, 0.0).rgb;
-
-    // Uyuşan alanda zamana göre harman; uyuşmayan alanda yalnızca görünür taraf
-    vec2 mask = texture(uMask, vUv).rg;
-    float diffPc = maxDiff(p, c);
-    float md0 = maxDiff(p0, c0);
-    float bad = max(mask.g, smoothstep(0.10, 0.30, diffPc));
-    float sure = abs(mask.r - 0.5) * 2.0;
-    float single = mix(smoothstep(0.35, 0.65, uT), mask.r, sure);
-    float w = mix(uT, single, bad);
-    // Sabit altyazı/logo komşuluğunda arka plan kayarken hayalet önleme
-    float daStat = 1.0;
-    float dbStat = 1.0;
-    if (md0 > 0.04) {
-        daStat = maxDiff(p, textureLod(uCurrFull, a, 0.0).rgb);
-        dbStat = maxDiff(c, textureLod(uPrevFull, b, 0.0).rgb);
-        if (diffPc > 0.04) {
-            bool aStatic = daStat < 0.035;
-            bool bStatic = dbStat < 0.035;
-            if (aStatic && !bStatic) w = 1.0;
-            else if (bStatic && !aStatic) w = 0.0;
+    bool textA = false, textB = false;
+    if (wt.y > 0.5) {
+        // Yalnızca sabit yazı/logo çevresinde (başka yerde bu okumalar hiç yapılmaz)
+        if (texture(uOverlay, vUv).a < 0.7) {
+            vec3 p0 = textureLod(uPrevFull, vUv, 0.0).rgb;
+            vec3 c0 = textureLod(uCurrFull, vUv, 0.0).rgb;
+            if (maxDiff(p0, c0) < 0.09) {
+                // Sabit yazı/logo: kaydırılmaz
+                fragColor = vec4(applyColorFilters(usePrev ? p0 : c0), 1.0);
+                return;
+            }
         }
+        // Örnek sabit yazının üstüne düşüyorsa o taraf kullanılmaz (arka plana yazı sürüklenmez)
+        textA = texture(uOverlay, a).a < 0.5 && maxDiff(textureLod(uPrevFull, a, 0.0).rgb, textureLod(uCurrFull, a, 0.0).rgb) < 0.09;
+        textB = texture(uOverlay, b).a < 0.5 && maxDiff(textureLod(uPrevFull, b, 0.0).rgb, textureLod(uCurrFull, b, 0.0).rgb) < 0.09;
+        if (textA && !textB) w = 1.0;
+        if (textB && !textA) w = 0.0;
     }
-    if (!inside(a)) w = 1.0;
-    if (!inside(b)) w = 0.0;
+    if (!inside(a) && inside(b)) w = 1.0;
+    if (!inside(b) && inside(a)) w = 0.0;
+
+    if (length(v * uFullSize) < 0.35 && !textA && !textB) {
+        vec3 p0 = textureLod(uPrevFull, vUv, 0.0).rgb;
+        vec3 c0 = textureLod(uCurrFull, vUv, 0.0).rgb;
+        // Gerçekten durağansa (iki kare aynı) zamana yakın kare; değilse görünür taraf
+        vec3 still = maxDiff(p0, c0) < 0.06 ? (usePrev ? p0 : c0) : mix(p0, c0, smoothstep(0.3, 0.7, w));
+        fragColor = vec4(applyColorFilters(still), 1.0);
+        return;
+    }
+    // Ağır basan kare tam net (5 örnek), diğeri tek örnekle (yarı yarıya karışımda ikisi de
+    // tam net); payı sıfır olan hiç okunmaz
+    bool currMain = w > 0.5 || (w == 0.5 && !usePrev);
+    vec3 p, c;
+    if (currMain) {
+        c = (uSharp == 1) ? sharpSample(uCurrFull, b) : textureLod(uCurrFull, b, 0.0).rgb;
+        p = abs(w - 0.5) < 0.06 && uSharp == 1 ? sharpSample(uPrevFull, a)
+            : (w < 0.99 ? quickSample(uPrevFull, a) : c);
+    } else {
+        p = (uSharp == 1) ? sharpSample(uPrevFull, a) : textureLod(uPrevFull, a, 0.0).rgb;
+        c = abs(w - 0.5) < 0.06 && uSharp == 1 ? sharpSample(uCurrFull, b)
+            : (w > 0.01 ? quickSample(uCurrFull, b) : p);
+    }
+    // İki örnek uyuşmuyorsa (vektör tam değil) yarı yarıya karıştırma: çift kenar yerine
+    // zamana yakın karenin net görüntüsü ağır basar
+    float disagree = smoothstep(0.05, 0.25, maxDiff(p, c));
+    w = mix(w, smoothstep(0.3, 0.7, w), disagree);
     vec3 moved = mix(p, c, w);
-
-    float trust = (inside(a) || inside(b)) ? 1.0 : 0.0;
-    trust *= 1.0 - smoothstep(0.35, 0.65, textureLod(uStat, vUv, 2.0).r);
-
-    // Çift-taraflı statik örtülme (burned-in altyazı harf araları):
-    // Hem prev[a] hem curr[b] sabit harf/logo pikseline düştüyse ikisi de arka planı taşımıyor demektir;
-    // harf kopyasını boşluğa basmak yerine bu noktadaki gerçek arka plana (nearest) dön.
-    if (md0 > 0.04 && daStat < 0.05 && dbStat < 0.05 && min(maxDiff(p, nearest), maxDiff(c, nearest)) > 0.08) {
-        trust = 0.0;
-    }
-
-    // Sabit logo / gömülü altyazı: yerinde duran keskin kenarlar kaydırılmaz.
-    // Tek pikselin tesadüfen aynı kalması yetmez (tekrarlı desenler); komşular da sabit olmalı.
-    float strokeTorn = min(maxDiff(p0, p), maxDiff(c0, c));
-    if (md0 < 0.04) {
-        vec2 px = 3.0 / uFullSize;
-        vec2 dx = vec2(px.x, 0.0), dy = vec2(0.0, px.y);
-        vec3 r = textureLod(uPrevFull, vUv + dx, 0.0).rgb;
-        vec3 l = textureLod(uPrevFull, vUv - dx, 0.0).rgb;
-        vec3 u = textureLod(uPrevFull, vUv + dy, 0.0).rgb;
-        vec3 d = textureLod(uPrevFull, vUv - dy, 0.0).rgb;
-        float edge = max(max(maxDiff(p0, r), maxDiff(p0, l)), max(maxDiff(p0, u), maxDiff(p0, d)));
-        if (edge > 0.08 || strokeTorn > 0.08) { // düz yüzeyde ek okuma yapılmaz (GPU tasarrufu)
-            float same = step(maxDiff(r, textureLod(uCurrFull, vUv + dx, 0.0).rgb), 0.05)
-                + step(maxDiff(l, textureLod(uCurrFull, vUv - dx, 0.0).rgb), 0.05)
-                + step(maxDiff(u, textureLod(uCurrFull, vUv + dy, 0.0).rgb), 0.05)
-                + step(maxDiff(d, textureLod(uCurrFull, vUv - dy, 0.0).rgb), 0.05);
-            float fixedPix = max(
-                step(3.5, same),
-                max(
-                    step(1.5, same) * smoothstep(0.10, 0.26, diffPc),
-                    step(1.5, same) * smoothstep(0.08, 0.22, strokeTorn)
-                )
-            );
-            float subProt = fixedPix * smoothstep(0.08, 0.20, max(edge, strokeTorn));
-            if (md0 < 0.03 && same >= 3.5) subProt = 1.0;
-            // İnce (1-2px) gömülü beyaz altyazı/logo konturlarını yırtılmadan kilitle
-            if (md0 < 0.03 && edge > 0.14 && strokeTorn > 0.14) subProt = 1.0;
-            trust *= 1.0 - subProt;
-        }
-    }
-
-    fragColor = vec4(applyColorFilters(mix(nearest, moved, trust)), 1.0);
+    if (textA && textB) moved = usePrev ? texture(uPrevFull, vUv).rgb : texture(uCurrFull, vUv).rgb;
+    fragColor = vec4(applyColorFilters(moved), 1.0);
 }
 """
 }
