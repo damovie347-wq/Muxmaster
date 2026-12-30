@@ -101,15 +101,15 @@ uniform sampler2D uTex;
 uniform vec2 uDstTexel;
 uniform int uTaps;
 void main() {
-    float sum = 0.0;
+    vec3 sum = vec3(0.0);
     float n = float(uTaps);
     for (int j = 0; j < uTaps; j++) {
         for (int i = 0; i < uTaps; i++) {
             vec2 o = (vec2(float(i), float(j)) + 0.5) / n - 0.5;
-            sum += dot(texture(uTex, vUv + o * uDstTexel).rgb, vec3(0.2126, 0.7152, 0.0722));
+            sum += texture(uTex, vUv + o * uDstTexel).rgb;
         }
     }
-    fragColor = vec4(vec3(sum / (n * n)), 1.0);
+    fragColor = vec4(sum / (n * n), 1.0);
 }
 """
 
@@ -118,8 +118,11 @@ void main() {
 uniform sampler2D uPrev;
 uniform sampler2D uCurr;
 uniform vec2 uTexel;          // bu kademedeki luma texel boyu
+float rgbDiff(vec3 a, vec3 b) {
+    return dot(abs(a - b), vec3(0.33333334));
+}
 float diffAt(vec2 v, vec2 o) {
-    return min(abs(texture(uPrev, vUv + v * 0.5 + o).r - texture(uCurr, vUv - v * 0.5 + o).r), 0.25);
+    return min(rgbDiff(texture(uPrev, vUv + v * 0.5 + o).rgb, texture(uCurr, vUv - v * 0.5 + o).rgb), 0.30);
 }
 float sad3(vec2 v) {
     float s = 0.0;
@@ -148,11 +151,11 @@ void main() {
     for (int y = 0; y < 18; y++) {
         for (int x = 0; x < 32; x++) {
             vec2 q = (vec2(float(x), float(y)) + 0.5) / vec2(32.0, 18.0);
-            s += min(abs(texture(uPrev, q + v * 0.5).r - texture(uCurr, q - v * 0.5).r), 0.2);
+            s += dot(abs(texture(uPrev, q + v * 0.5).rgb - texture(uCurr, q - v * 0.5).rgb), vec3(0.33333334));
         }
     }
     s = s / 576.0 + 0.0004 * length(d);
-    float e = clamp(s * 4.0, 0.0, 1.0) * 255.0;
+    float e = clamp(s, 0.0, 1.0) * 255.0;
     fragColor = vec4(floor(e) / 255.0, fract(e), 0.0, 1.0);
 }
 """
@@ -182,6 +185,11 @@ void main() {
     }
     float l = cost(bc - ivec2(1, 0)), r = cost(bc + ivec2(1, 0));
     float d = cost(bc - ivec2(0, 1)), u = cost(bc + ivec2(0, 1));
+    float zeroCost = cost(ivec2(16, 16));
+    if (best > 0.12 || (zeroCost > 0.001 && best > zeroCost * 0.75)) {
+        fragColor = mvEncode(vec2(0.0));
+        return;
+    }
     vec2 v = vec2(bc - 16);
     float dx = l + r - 2.0 * best, dy = d + u - 2.0 * best;
     if (dx > 0.0001) v.x += clamp(0.5 * (l - r) / dx, -0.5, 0.5);
@@ -221,11 +229,14 @@ float bestC;
 vec2 predV;
 vec2 globalV;
 
+float hasGlobal = 1.0;
 float penalty(vec2 v) {
-    float smoothW = uStage == 0 ? 0.012 : 0.03;
+    float smoothW = uStage == 0 ? 0.012 : 0.028;
+    float globW = 0.024 * hasGlobal;
+    float lenW = (uStage == 0 && hasGlobal < 0.5) ? 0.040 : 0.0005;
     return smoothW * min(length((v - predV) / uTexel), 4.0) / 4.0
-        + 0.02 * min(length((v - globalV) / uTexel), 2.0) / 2.0
-        + 0.0001 * min(length(v / uTexel), 8.0);
+        + globW * min(length((v - globalV) / uTexel), 2.0) / 2.0
+        + lenW * min(length(v / uTexel), 12.0);
 }
 
 void consider(vec2 v) {
@@ -239,7 +250,7 @@ void consider(vec2 v) {
 
 // Uzak aday (çok hızlı hareket): yalnızca belirgin biçimde daha iyiyse kabul edilir
 void considerFar(vec2 v) {
-    float c = sad(v) + penalty(v) + 0.035;
+    float c = sad(v) + penalty(v) + 0.008;
     if (c < bestC) {
         bestC = c;
         bestV = v;
@@ -254,12 +265,13 @@ void main() {
     float zero = sad(vec2(0.0));
 
     // Durağan bölge: arama yapma (GPU tasarrufu + titreşim yok)
-    if (zero < 0.004) {
+    if (zero < 0.003) {
         fragColor = mvEncode(vec2(0.0));
         return;
     }
 
     globalV = mvDecode(texture(uGlobal, vec2(0.5)));
+    hasGlobal = step(0.05, length(globalV / uTexel));
     vec2 temporal = uHasTemporal == 1 ? mvDecode(texture(uTemporal, vUv)) : globalV;
     vec2 p0 = vec2(0.0), pl = vec2(0.0), pr = vec2(0.0), pd = vec2(0.0), pu = vec2(0.0);
     if (uStage == 0) {
@@ -316,8 +328,8 @@ void main() {
         vec2 ey = vec2(0.0, uTexel.y);
         float l = sad(base - ex), r = sad(base + ex);
         float d = sad(base - ey), u = sad(base + ey);
-        float dx = max(l, r) - c0;
-        float dy = max(d, u) - c0;
+        float dx = l + r - 2.0 * c0;
+        float dy = d + u - 2.0 * c0;
         if (dx > 0.0001) bestV.x += clamp(0.5 * (l - r) / dx, -0.5, 0.5) * uTexel.x;
         if (dy > 0.0001) bestV.y += clamp(0.5 * (d - u) / dy, -0.5, 0.5) * uTexel.y;
     }
@@ -359,7 +371,7 @@ void main() {
         for (int j = 0; j < 9; j++) {
             if (j != i) s += min(length((n[i] - n[j]) / uTexel), 4.0);
         }
-        float c = sad3(n[i]) + 0.06 * s / 32.0;
+        float c = sad3(n[i]) + 0.10 * s / 32.0;
         if (c < bestC) {
             bestC = c;
             best = n[i];
@@ -383,14 +395,17 @@ uniform sampler2D uMv;
 uniform vec2 uTexel;
 uniform vec2 uMvSize;
 """ + MV_CODEC + """
+float rgbDiff(vec3 a, vec3 b) {
+    return dot(abs(a - b), vec3(0.33333334));
+}
 float cost(vec2 v) {
     vec2 a = vUv + v * 0.5, b = vUv - v * 0.5;
     vec2 x = vec2(uTexel.x, 0.0), y = vec2(0.0, uTexel.y);
-    float s = 2.0 * abs(texture(uPrev, a).r - texture(uCurr, b).r);
-    s += abs(texture(uPrev, a + x).r - texture(uCurr, b + x).r);
-    s += abs(texture(uPrev, a - x).r - texture(uCurr, b - x).r);
-    s += abs(texture(uPrev, a + y).r - texture(uCurr, b + y).r);
-    s += abs(texture(uPrev, a - y).r - texture(uCurr, b - y).r);
+    float s = 2.0 * rgbDiff(texture(uPrev, a).rgb, texture(uCurr, b).rgb);
+    s += rgbDiff(texture(uPrev, a + x).rgb, texture(uCurr, b + x).rgb);
+    s += rgbDiff(texture(uPrev, a - x).rgb, texture(uCurr, b - x).rgb);
+    s += rgbDiff(texture(uPrev, a + y).rgb, texture(uCurr, b + y).rgb);
+    s += rgbDiff(texture(uPrev, a - y).rgb, texture(uCurr, b - y).rgb);
     return s / 6.0;
 }
 void main() {
@@ -408,14 +423,20 @@ void main() {
         fragColor = mvEncode(smoothV);
         return;
     }
-    vec2 cand[5] = vec2[5](n0, n1, n2, n3, vec2(0.0));
+    vec2 cand[4] = vec2[4](n0, n1, n2, n3);
     vec2 best = smoothV;
     float bestC = cost(smoothV);
-    for (int i = 0; i < 5; i++) {
-        float k = cost(cand[i]) + 0.004;
+    for (int i = 0; i < 4; i++) {
+        float k = cost(cand[i]);
         if (k < bestC) {
             bestC = k;
             best = cand[i];
+        }
+    }
+    if (rgbDiff(texture(uPrev, vUv).rgb, texture(uCurr, vUv).rgb) < 0.035) {
+        float kz = cost(vec2(0.0)) + 0.005;
+        if (kz < bestC) {
+            best = vec2(0.0);
         }
     }
     fragColor = mvEncode(best);
@@ -469,10 +490,10 @@ void main() {
     vec2 v = mvDecode(texture(uMv, vUv));
     vec2 a = vUv + v * 0.5, b = vUv - v * 0.5;
     float act = max(
-        abs(texture(uCurr, b + vec2(uTexel.x, 0.0)).r - texture(uCurr, b - vec2(uTexel.x, 0.0)).r),
-        abs(texture(uCurr, b + vec2(0.0, uTexel.y)).r - texture(uCurr, b - vec2(0.0, uTexel.y)).r)
+        dot(abs(texture(uCurr, b + vec2(uTexel.x, 0.0)).rgb - texture(uCurr, b - vec2(uTexel.x, 0.0)).rgb), vec3(0.33333334)),
+        dot(abs(texture(uCurr, b + vec2(0.0, uTexel.y)).rgb - texture(uCurr, b - vec2(0.0, uTexel.y)).rgb), vec3(0.33333334))
     );
-    float res = abs(texture(uPrev, a).r - texture(uCurr, b).r);
+    float res = dot(abs(texture(uPrev, a).rgb - texture(uCurr, b).rgb), vec3(0.33333334));
     fragColor = vec4(step(0.07 + 0.25 * act, res), 0.0, 0.0, 1.0);
 }
 """
@@ -499,10 +520,11 @@ void main() {
     for (int y = -1; y <= 1; y++) {
         for (int x = -1; x <= 1; x++) {
             vec2 o = vec2(float(x), float(y)) * uTexel;
-            float p = texture(uPrev, a + o).r, c = texture(uCurr, b + o).r;
-            res += abs(p - c);
-            lo = min(lo, c);
-            hi = max(hi, c);
+            vec3 pRgb = texture(uPrev, a + o).rgb, cRgb = texture(uCurr, b + o).rgb;
+            float cL = dot(cRgb, vec3(0.33333334));
+            res += dot(abs(pRgb - cRgb), vec3(0.33333334));
+            lo = min(lo, cL);
+            hi = max(hi, cL);
         }
     }
     res = max(res / 9.0 - 0.0625 * (hi - lo), 0.0);
@@ -592,10 +614,25 @@ void main() {
 
     // Uyuşan alanda zamana göre harman; uyuşmayan alanda yalnızca görünür taraf
     vec2 mask = texture(uMask, vUv).rg;
-    float bad = max(mask.g, smoothstep(0.10, 0.30, maxDiff(p, c)));
+    float diffPc = maxDiff(p, c);
+    float md0 = maxDiff(p0, c0);
+    float bad = max(mask.g, smoothstep(0.10, 0.30, diffPc));
     float sure = abs(mask.r - 0.5) * 2.0;
     float single = mix(smoothstep(0.35, 0.65, uT), mask.r, sure);
     float w = mix(uT, single, bad);
+    // Sabit altyazı/logo komşuluğunda arka plan kayarken hayalet önleme
+    float daStat = 1.0;
+    float dbStat = 1.0;
+    if (md0 > 0.04) {
+        daStat = maxDiff(p, textureLod(uCurrFull, a, 0.0).rgb);
+        dbStat = maxDiff(c, textureLod(uPrevFull, b, 0.0).rgb);
+        if (diffPc > 0.04) {
+            bool aStatic = daStat < 0.035;
+            bool bStatic = dbStat < 0.035;
+            if (aStatic && !bStatic) w = 1.0;
+            else if (bStatic && !aStatic) w = 0.0;
+        }
+    }
     if (!inside(a)) w = 1.0;
     if (!inside(b)) w = 0.0;
     vec3 moved = mix(p, c, w);
@@ -603,9 +640,17 @@ void main() {
     float trust = (inside(a) || inside(b)) ? 1.0 : 0.0;
     trust *= 1.0 - smoothstep(0.35, 0.65, textureLod(uStat, vUv, 2.0).r);
 
+    // Çift-taraflı statik örtülme (burned-in altyazı harf araları):
+    // Hem prev[a] hem curr[b] sabit harf/logo pikseline düştüyse ikisi de arka planı taşımıyor demektir;
+    // harf kopyasını boşluğa basmak yerine bu noktadaki gerçek arka plana (nearest) dön.
+    if (md0 > 0.04 && daStat < 0.05 && dbStat < 0.05 && min(maxDiff(p, nearest), maxDiff(c, nearest)) > 0.08) {
+        trust = 0.0;
+    }
+
     // Sabit logo / gömülü altyazı: yerinde duran keskin kenarlar kaydırılmaz.
     // Tek pikselin tesadüfen aynı kalması yetmez (tekrarlı desenler); komşular da sabit olmalı.
-    if (maxDiff(p0, c0) < 0.04) {
+    float strokeTorn = min(maxDiff(p0, p), maxDiff(c0, c));
+    if (md0 < 0.04) {
         vec2 px = 3.0 / uFullSize;
         vec2 dx = vec2(px.x, 0.0), dy = vec2(0.0, px.y);
         vec3 r = textureLod(uPrevFull, vUv + dx, 0.0).rgb;
@@ -613,13 +658,23 @@ void main() {
         vec3 u = textureLod(uPrevFull, vUv + dy, 0.0).rgb;
         vec3 d = textureLod(uPrevFull, vUv - dy, 0.0).rgb;
         float edge = max(max(maxDiff(p0, r), maxDiff(p0, l)), max(maxDiff(p0, u), maxDiff(p0, d)));
-        if (edge > 0.10) { // düz yüzeyde ek okuma yapılmaz (GPU tasarrufu)
+        if (edge > 0.08 || strokeTorn > 0.08) { // düz yüzeyde ek okuma yapılmaz (GPU tasarrufu)
             float same = step(maxDiff(r, textureLod(uCurrFull, vUv + dx, 0.0).rgb), 0.05)
                 + step(maxDiff(l, textureLod(uCurrFull, vUv - dx, 0.0).rgb), 0.05)
                 + step(maxDiff(u, textureLod(uCurrFull, vUv + dy, 0.0).rgb), 0.05)
                 + step(maxDiff(d, textureLod(uCurrFull, vUv - dy, 0.0).rgb), 0.05);
-            float fixedPix = max(step(3.5, same), step(1.5, same) * smoothstep(0.12, 0.30, maxDiff(p, c)));
-            trust *= 1.0 - fixedPix * smoothstep(0.10, 0.22, edge);
+            float fixedPix = max(
+                step(3.5, same),
+                max(
+                    step(1.5, same) * smoothstep(0.10, 0.26, diffPc),
+                    step(1.5, same) * smoothstep(0.08, 0.22, strokeTorn)
+                )
+            );
+            float subProt = fixedPix * smoothstep(0.08, 0.20, max(edge, strokeTorn));
+            if (md0 < 0.03 && same >= 3.5) subProt = 1.0;
+            // İnce (1-2px) gömülü beyaz altyazı/logo konturlarını yırtılmadan kilitle
+            if (md0 < 0.03 && edge > 0.14 && strokeTorn > 0.14) subProt = 1.0;
+            trust *= 1.0 - subProt;
         }
     }
 
