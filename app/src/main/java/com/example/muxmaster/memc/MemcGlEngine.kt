@@ -27,14 +27,13 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Zero-Copy OpenGL ES 3.0 GPU kare enterpolasyonu (MEMC) motoru — v5.
+ * Zero-Copy OpenGL ES 3.0 GPU kare enterpolasyonu (MEMC) motoru — v4.
  *
  *  - Her çözülen kare, ekran çıkışıyla aynı çözünürlükte küçük bir halkaya alınır.
  *  - Hareket analizi kare başına BİR kez, küçük luma piramidinde (kaba -> ince) yapılır:
- *    yama araması (gradyan inişi) + foto ağırlıklı yoğunlaştırma ile ileri ve geri iki alan,
- *    tutarlılık (occlusion) denetimi, renk kılavuzlu doldurma.
- *  - Her çıkış karesinde iki alan ağ olarak ara ana sıçratılır, sonra tam çözünürlükte
- *    yalnızca görünür taraftan örneklenir.
+ *    ileri ve geri iki ayrı alan, tutarlılık (occlusion) denetimi, renk kılavuzlu doldurma.
+ *  - Her çıkış karesinde vektörler küçük çözünürlükte ara ana yansıtılır, sonra tam
+ *    çözünürlükte yalnızca görünür taraftan örneklenir.
  *  - Her VSync'te, düzenli zaman çizelgesine göre iki gerçek kare arasındaki doğru an üretilir.
  *  - Kaynak zaten hedef FPS'te ise analiz yapılmaz; kare doğrudan gösterilir.
  */
@@ -90,7 +89,6 @@ internal class MemcGlEngine(
         var fc: Tex? = null          // bu kare -> önceki kare alanı
         var fp: Tex? = null          // önceki kare -> bu kare alanı
         var overlay: Tex? = null     // sabit yazı/logo sayacı
-        var rel: Tex? = null         // çiftin tutarlılık (R, G) ve fotometrik hata (B, A) haritası
         var maskedPrev: Tex? = null  // çiftin analiz görüntüleri (A = 0: sabit yazı)
         var maskedCurr: Tex? = null
         var maskedFbo = 0            // maskedPrev + maskedCurr (iki hedefli)
@@ -106,17 +104,13 @@ internal class MemcGlEngine(
 
     private val slots = ArrayList<Slot>()
     private var frameSeq = 0L
-    // Hareket analizi geçici dokuları. Seviye dizileri [0] = tam analiz boyu, [1] = 1/2, [2] = 1/4
-    private var gradPrev: Array<Tex>? = null
-    private var gradCurr: Array<Tex>? = null
-    private var patchSeed: Array<Tex>? = null            // yama vektörleri, 1. geçiş
-    private var patchFlow: Array<Tex>? = null            // yama vektörleri, yayılım sonrası
-    private var denseCoarse: Array<Tex>? = null          // 1/2 ve 1/4 seviyenin yoğun alanı
-    private var rawFlow: Array<Tex>? = null              // [0] Fc, [1] Fp (doldurma öncesi)
+    // Her dizide [0]: Fc yönü, [1]: Fp yönü
+    private var coarseMv: Array<Tex>? = null
+    private var midMv: Array<Tex>? = null
+    private var fineMv: Array<Tex>? = null
+    private var propMv: Array<Tex>? = null
+    private var reliability: Tex? = null
     private var fillTargets: Array<DualTarget>? = null   // doldurma için gidip gelen iki hedef
-    // Çıkış geçişleri
-    private var splats: Array<DualTarget>? = null        // [0] sonraki kareden, [1] önceki kareden
-    private var splatDepth = 0
     private var projected: DualTarget? = null            // ara ana yansıtılmış alan
     private var smoothed: DualTarget? = null             // medyanla temizlenmiş alan
     private var maskedPrevLevels: Array<Tex>? = null     // 1. ve 2. piramit seviyesi
@@ -151,15 +145,12 @@ internal class MemcGlEngine(
     private var progCopyOes = 0
     private var progBlit = 0
     private var progLuma = 0
-    private var progGradient = 0
-    private var progSearch = 0
-    private var progDensify = 0
-    private var progRegularize = 0
+    private var progMatch = 0
     private var progCheck = 0
     private var progFill = 0
+    private var progUpsample = 0
     private var progOverlay = 0
     private var progOverlayApply = 0
-    private var progSplat = 0
     private var progProject = 0
     private var progSmooth = 0
     private var progStat = 0
@@ -407,13 +398,10 @@ internal class MemcGlEngine(
 
             progBlit = buildProgram(MemcShaders.VERTEX, MemcShaders.BLIT)
             progLuma = buildProgram(MemcShaders.VERTEX, MemcShaders.LUMA_DOWN)
-            progGradient = buildProgram(MemcShaders.VERTEX, MemcShaders.GRADIENT)
-            progSearch = buildProgram(MemcShaders.VERTEX, MemcShaders.SEARCH)
-            progDensify = buildProgram(MemcShaders.VERTEX, MemcShaders.DENSIFY)
-            progRegularize = buildProgram(MemcShaders.VERTEX, MemcShaders.REGULARIZE)
+            progMatch = buildProgram(MemcShaders.VERTEX, MemcShaders.MATCH)
             progCheck = buildProgram(MemcShaders.VERTEX, MemcShaders.CHECK)
             progFill = buildProgram(MemcShaders.VERTEX, MemcShaders.FILL)
-            progSplat = buildProgram(MemcShaders.SPLAT_VERTEX, MemcShaders.SPLAT)
+            progUpsample = buildProgram(MemcShaders.VERTEX, MemcShaders.UPSAMPLE)
             progOverlay = buildProgram(MemcShaders.VERTEX, MemcShaders.OVERLAY)
             progOverlayApply = buildProgram(MemcShaders.VERTEX, MemcShaders.OVERLAY_APPLY)
             progProject = buildProgram(MemcShaders.VERTEX, MemcShaders.PROJECT)
@@ -434,18 +422,12 @@ internal class MemcGlEngine(
                 bindSamplers(progGlobalPick, "uCost")
                 bindSamplers(progOverlay, "uPrev", "uCurr", "uState", "uGlobal")
                 bindSamplers(progOverlayApply, "uPrev", "uCurr", "uState")
-                bindSamplers(progGradient, "uTex")
-                bindSamplers(progSearch, "uA", "uGrad", "uR", "uInit", "uTemporal", "uGlobal")
-                bindSamplers(progDensify, "uPatch", "uA", "uR")
-                bindSamplers(progRegularize, "uMv", "uGuide")
+                bindSamplers(progMatch, "uA", "uR", "uPred", "uTemporal", "uGlobal", "uOther")
                 bindSamplers(progCheck, "uPrev", "uCurr", "uFc", "uFp")
                 bindSamplers(progFill, "uMv", "uRel", "uGuide", "uGlobal")
-                bindSamplers(progSplat, "uFlow", "uRel")
+                bindSamplers(progUpsample, "uMv", "uRel", "uGuide", "uRef")
                 bindSamplers(progStat, "uPrev", "uCurr", "uMv", "uMask")
-                bindSamplers(
-                    progProject, "uPrev", "uCurr", "uFc", "uFp", "uGlobal", "uStat",
-                    "uSplatC", "uSplatCq", "uSplatP", "uSplatPq"
-                )
+                bindSamplers(progProject, "uPrev", "uCurr", "uFc", "uFp", "uGlobal", "uStat")
                 bindSamplers(progSmooth, "uMv", "uWeight")
                 bindSamplers(progInterpolate, "uPrevFull", "uCurrFull", "uMv", "uWeight", "uOverlay")
             }
@@ -573,9 +555,11 @@ internal class MemcGlEngine(
     private fun estimateMotion(prev: Slot, curr: Slot) {
         val a = prev.luma ?: return
         val b = curr.luma ?: return
-        val gPrev = gradPrev ?: return
-        val gCurr = gradCurr ?: return
-        val raw = rawFlow ?: return
+        val coarse = coarseMv ?: return
+        val mid = midMv ?: return
+        val fine = fineMv ?: return
+        val prop = propMv ?: return
+        val rel = reliability ?: return
         val fill = fillTargets ?: return
         val pmLevels = maskedPrevLevels ?: return
         val cmLevels = maskedCurrLevels ?: return
@@ -586,7 +570,6 @@ internal class MemcGlEngine(
         val maskedCurr = curr.maskedCurr ?: return
         val outFc = curr.fc ?: return
         val outFp = curr.fp ?: return
-        val rel = curr.rel ?: return
         val stat = curr.stat ?: return
         val hasPrevMotion = prev.motionFromSeq >= 0L
         val prevOverlay = if (hasPrevMotion) prev.overlay else null
@@ -632,19 +615,38 @@ internal class MemcGlEngine(
             downsample(levels[0], levels[1], fromRgb = false, taps = 1)
             downsample(levels[1], levels[2], fromRgb = false, taps = 1)
         }
-        for (l in 0 until LEVELS) {
-            gradient(pm[l], gPrev[l])
-            gradient(cm[l], gCurr[l])
-        }
 
-        // 3) İki yönlü yoğun alan, kabadan inceye (d = 0: Fc, d = 1: Fp)
+        // 3) İki yönlü kademeli blok eşleştirme (d = 0: Fc, d = 1: Fp)
         for (d in 0..1) {
             val anchor = if (d == 0) cm else pm
             val reference = if (d == 0) pm else cm
-            val grad = if (d == 0) gCurr else gPrev
             val temporal = if (!hasPrevMotion) null else if (d == 0) prev.fc else prev.fp
-            estimateFlow(anchor, grad, reference, temporal, global, if (d == 0) 1f else -1f, fill[0].first)
-            regularize(fill[0].first, raw[d], anchor[0], 1f)
+
+            fun pass(target: Tex, level: Int, stage: Int, pred: Tex?) {
+                // İkinci yönün ince kademesi düz bölgelerde ilk yönün sonucundan başlar
+                val useOther = d == 1 && stage == 2
+                bindTarget(target)
+                GLES30.glUseProgram(progMatch)
+                setTexel(progMatch, b[level])
+                setHalfFloat(progMatch)
+                GLES30.glUniform2f(loc(progMatch, "uPredTexel"), 1f / (pred?.w ?: 1), 1f / (pred?.h ?: 1))
+                GLES30.glUniform1f(loc(progMatch, "uGlobalSign"), if (d == 0) 1f else -1f)
+                GLES30.glUniform1i(loc(progMatch, "uStage"), stage)
+                GLES30.glUniform1i(loc(progMatch, "uHasTemporal"), if (temporal != null) 1 else 0)
+                GLES30.glUniform1i(loc(progMatch, "uHasOther"), if (useOther) 1 else 0)
+                bindTex2D(0, anchor[level].id)
+                bindTex2D(1, reference[level].id)
+                bindTex2D(2, pred?.id ?: 0)
+                bindTex2D(3, temporal?.id ?: 0)
+                bindTex2D(4, global.id)
+                bindTex2D(5, if (useOther) mid[0].id else 0)
+                drawQuad()
+            }
+
+            pass(coarse[d], level = 2, stage = 0, pred = null)
+            pass(mid[d], level = 1, stage = 1, pred = coarse[d])
+            pass(fine[d], level = 0, stage = 2, pred = mid[d])
+            pass(prop[d], level = 0, stage = 3, pred = fine[d])
         }
 
         // 4) İleri-geri tutarlılık: kapanan/açılan alanlar
@@ -654,31 +656,48 @@ internal class MemcGlEngine(
         setHalfFloat(progCheck)
         bindTex2D(0, maskedPrev.id)
         bindTex2D(1, maskedCurr.id)
-        bindTex2D(2, raw[0].id)
-        bindTex2D(3, raw[1].id)
+        bindTex2D(2, prop[0].id)
+        bindTex2D(3, prop[1].id)
         drawQuad()
 
-        // 5) Güvenilmez vektörleri aynı renkteki komşulardan doldur (geniş adımdan dara)
+        // 5) Güvenilmez vektörleri aynı renkteki komşulardan doldur, sonra 2x yoğunlaştır
         for (d in 0..1) {
             val guide = if (d == 0) maskedCurr else maskedPrev
+            val other = if (d == 0) maskedPrev else maskedCurr
             val channelX = if (d == 0) 1f else 0f
-            val sign = if (d == 0) 1f else -1f
-            var mv = raw[d]
+            val channelY = 1f - channelX
+            var mv = prop[d]
             var conf = rel
             for ((i, step) in FILL_STEPS.withIndex()) {
-                if (i == FILL_STEPS.lastIndex) {
-                    bindTarget(if (d == 0) outFc else outFp)
-                } else {
-                    val target = fill[i % 2]
-                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.fbo)
-                    GLES30.glViewport(0, 0, target.first.w, target.first.h)
-                }
-                fillPass(mv, conf, guide, global, step, channelX, sign, b[0])
-                if (i < FILL_STEPS.lastIndex) {
-                    mv = fill[i % 2].first
-                    conf = fill[i % 2].second
-                }
+                val target = fill[i % 2]
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.fbo)
+                GLES30.glViewport(0, 0, target.first.w, target.first.h)
+                GLES30.glUseProgram(progFill)
+                setTexel(progFill, b[0])
+                setHalfFloat(progFill)
+                GLES30.glUniform2f(loc(progFill, "uMvTexel"), 1f / mv.w, 1f / mv.h)
+                GLES30.glUniform1f(loc(progFill, "uStep"), step)
+                GLES30.glUniform4f(loc(progFill, "uChannel"), channelX, channelY, 0f, 0f)
+                GLES30.glUniform1f(loc(progFill, "uGlobalSign"), if (d == 0) 1f else -1f)
+                bindTex2D(0, mv.id)
+                bindTex2D(1, conf.id)
+                bindTex2D(2, guide.id)
+                bindTex2D(3, global.id)
+                drawQuad()
+                mv = target.first
+                conf = target.second
             }
+            bindTarget(if (d == 0) outFc else outFp)
+            GLES30.glUseProgram(progUpsample)
+            setTexel(progUpsample, b[0])
+            setHalfFloat(progUpsample)
+            GLES30.glUniform2f(loc(progUpsample, "uMvSize"), mv.w.toFloat(), mv.h.toFloat())
+            GLES30.glUniform4f(loc(progUpsample, "uChannel"), channelX, channelY, 0f, 0f)
+            bindTex2D(0, mv.id)
+            bindTex2D(1, conf.id)
+            bindTex2D(2, guide.id)
+            bindTex2D(3, other.id)
+            drawQuad()
         }
 
         // 6) Sahne kesmesi ve sabit yazı istatistiği
@@ -697,134 +716,16 @@ internal class MemcGlEngine(
         curr.motionFromSeq = prev.seq
     }
 
-    private fun gradient(src: Tex, dst: Tex) {
-        bindTarget(dst)
-        GLES30.glUseProgram(progGradient)
-        setTexel(progGradient, src)
-        bindTex2D(0, src.id)
-        drawQuad()
-    }
-
-    /** Tek yönlü yoğun hareket alanı: her seviyede yama araması, yayılım ve yoğunlaştırma. */
-    private fun estimateFlow(
-        anchor: Array<Tex>,
-        grad: Array<Tex>,
-        reference: Array<Tex>,
-        temporal: Tex?,
-        global: Tex,
-        globalSign: Float,
-        out: Tex
-    ) {
-        val seed = patchSeed ?: return
-        val flow = patchFlow ?: return
-        val dense = denseCoarse ?: return
-
-        fun search(target: Tex, level: Int, stage: Int, init: Tex?) {
-            bindTarget(target)
-            GLES30.glUseProgram(progSearch)
-            setTexel(progSearch, anchor[level])
-            setHalfFloat(progSearch)
-            GLES30.glUniform2f(loc(progSearch, "uPatchTexel"), 1f / target.w, 1f / target.h)
-            GLES30.glUniform1f(loc(progSearch, "uGlobalSign"), globalSign)
-            GLES30.glUniform1i(loc(progSearch, "uStage"), stage)
-            // Kurtarma araması yalnız en küçük analiz boyunda: orada hızlı küçük nesne kaba seviyede kaybolur
-            val rescue = stage == 1 && level == 1 && maxOf(meW, meH) <= RESCUE_MAX_SIZE
-            GLES30.glUniform1i(loc(progSearch, "uRescue"), if (rescue) 1 else 0)
-            GLES30.glUniform1i(loc(progSearch, "uHasTemporal"), if (temporal != null) 1 else 0)
-            GLES30.glUniform1i(loc(progSearch, "uIters"), if (stage == 2) SEARCH_ITERS_REFINE else SEARCH_ITERS)
-            bindTex2D(0, anchor[level].id)
-            bindTex2D(1, grad[level].id)
-            bindTex2D(2, reference[level].id)
-            bindTex2D(3, init?.id ?: 0)
-            bindTex2D(4, temporal?.id ?: 0)
-            bindTex2D(5, global.id)
-            drawQuad()
-        }
-
-        for (level in LEVELS - 1 downTo 0) {
-            val coarser = if (level == LEVELS - 1) null else dense[level]
-            search(seed[level], level, if (coarser == null) 0 else 1, coarser)
-            search(flow[level], level, 2, seed[level])
-            bindTarget(if (level == 0) out else dense[level - 1])
-            GLES30.glUseProgram(progDensify)
-            setTexel(progDensify, anchor[level])
-            setHalfFloat(progDensify)
-            bindTex2D(0, flow[level].id)
-            bindTex2D(1, anchor[level].id)
-            bindTex2D(2, reference[level].id)
-            drawQuad()
-        }
-    }
-
-    private fun regularize(src: Tex, dst: Tex, guide: Tex, step: Float) {
-        bindTarget(dst)
-        GLES30.glUseProgram(progRegularize)
-        setTexel(progRegularize, guide)
-        setHalfFloat(progRegularize)
-        GLES30.glUniform1f(loc(progRegularize, "uStep"), step)
-        bindTex2D(0, src.id)
-        bindTex2D(1, guide.id)
-        drawQuad()
-    }
-
-    private fun fillPass(
-        mv: Tex, conf: Tex, guide: Tex, global: Tex, step: Float, channelX: Float, globalSign: Float, texelLevel: Tex
-    ) {
-        GLES30.glUseProgram(progFill)
-        setTexel(progFill, texelLevel)
-        setHalfFloat(progFill)
-        GLES30.glUniform1f(loc(progFill, "uStep"), step)
-        GLES30.glUniform4f(loc(progFill, "uChannel"), channelX, 1f - channelX, 0f, 0f)
-        GLES30.glUniform1f(loc(progFill, "uGlobalSign"), globalSign)
-        bindTex2D(0, mv.id)
-        bindTex2D(1, conf.id)
-        bindTex2D(2, guide.id)
-        bindTex2D(3, global.id)
-        drawQuad()
-    }
-
-    /**
-     * Bir alanı t anına sıçratır: yarı sıklıkta ızgara, satır başına bir üçgen şeridi olarak
-     * (köşe tamponu olmadan, gl_VertexID ile) derinlik testli çizilir.
-     */
-    private fun splat(target: DualTarget, flow: Tex, rel: Tex, fromCurr: Boolean, t: Float) {
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target.fbo)
-        GLES30.glViewport(0, 0, target.first.w, target.first.h)
-        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
-        GLES30.glDepthFunc(GLES30.GL_LESS)
-        GLES30.glClear(GLES30.GL_DEPTH_BUFFER_BIT)
-        GLES30.glUseProgram(progSplat)
-        setHalfFloat(progSplat)
-        val gridW = flow.w / 2
-        val gridH = flow.h / 2
-        GLES30.glUniform2i(loc(progSplat, "uGrid"), gridW, gridH)
-        GLES30.glUniform1f(loc(progSplat, "uScale"), if (fromCurr) 1f - t else t)
-        GLES30.glUniform1f(loc(progSplat, "uSign"), if (fromCurr) 1f else -1f)
-        GLES30.glUniform4f(loc(progSplat, "uChannel"), if (fromCurr) 1f else 0f, if (fromCurr) 0f else 1f, 0f, 0f)
-        GLES30.glUniform4f(loc(progSplat, "uErrChannel"), 0f, 0f, if (fromCurr) 1f else 0f, if (fromCurr) 0f else 1f)
-        bindTex2D(0, flow.id)
-        bindTex2D(1, rel.id)
-        GLES30.glDisableVertexAttribArray(0)
-        GLES30.glDisableVertexAttribArray(1)
-        GLES30.glDrawArraysInstanced(GLES30.GL_TRIANGLE_STRIP, 0, gridW * 2, gridH - 1)
-        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
-    }
-
     /** Hareket alanlarını t anına yansıtır ve temizler (küçük çözünürlük, her çıkış karesi). */
     private fun projectMotion(b: Slot, t: Float): DualTarget? {
         val first = projected ?: return null
         val second = smoothed ?: return null
-        val targets = splats ?: return null
         val maskedPrev = b.maskedPrev ?: return null
         val maskedCurr = b.maskedCurr ?: return null
         val fc = b.fc ?: return null
         val fp = b.fp ?: return null
-        val rel = b.rel ?: return null
         val global = b.globalMv ?: return null
         val stat = b.stat ?: return null
-
-        splat(targets[0], fc, rel, fromCurr = true, t = t)
-        splat(targets[1], fp, rel, fromCurr = false, t = t)
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, first.fbo)
         GLES30.glViewport(0, 0, first.first.w, first.first.h)
@@ -838,10 +739,6 @@ internal class MemcGlEngine(
         bindTex2D(3, fp.id)
         bindTex2D(4, global.id)
         bindTex2D(5, stat.id)
-        bindTex2D(6, targets[0].first.id)
-        bindTex2D(7, targets[0].second.id)
-        bindTex2D(8, targets[1].first.id)
-        bindTex2D(9, targets[1].second.id)
         drawQuad()
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, second.fbo)
@@ -1161,26 +1058,6 @@ internal class MemcGlEngine(
         return fbo
     }
 
-    /** Sıçratma hedeflerinin paylaştığı derinlik arabelleği. */
-    private fun createDepth(w: Int, h: Int, targets: Array<DualTarget>): Int {
-        val arr = IntArray(1)
-        GLES30.glGenRenderbuffers(1, arr, 0)
-        val id = arr[0]
-        GLES30.glBindRenderbuffer(GLES30.GL_RENDERBUFFER, id)
-        GLES30.glRenderbufferStorage(GLES30.GL_RENDERBUFFER, GLES30.GL_DEPTH_COMPONENT16, w, h)
-        for (t in targets) {
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, t.fbo)
-            GLES30.glFramebufferRenderbuffer(
-                GLES30.GL_FRAMEBUFFER, GLES30.GL_DEPTH_ATTACHMENT, GLES30.GL_RENDERBUFFER, id
-            )
-            if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
-                GLES30.glDeleteRenderbuffers(1, intArrayOf(id), 0)
-                throw IllegalStateException("Derinlikli FBO tamamlanamadı")
-            }
-        }
-        return id
-    }
-
     private fun createDualTarget(w: Int, h: Int): DualTarget {
         val first = createMvTex(w, h)
         val second = createTex(w, h)
@@ -1207,16 +1084,13 @@ internal class MemcGlEngine(
             activeMvDivisor = (max(w, h).toFloat() / max(mw, mh)).roundToInt().coerceAtLeast(1)
 
             // İlk MV dokusu yarım-float desteğini de sınar; bu yüzden en başta oluşturulur
-            if (rawFlow == null) rawFlow = arrayOf(createMvTex(meW, meH), createMvTex(meW, meH))
-            if (patchSeed == null) patchSeed = Array(LEVELS) { createMvTex(patchCount(meW, it), patchCount(meH, it)) }
-            if (patchFlow == null) patchFlow = Array(LEVELS) { createMvTex(patchCount(meW, it), patchCount(meH, it)) }
-            if (denseCoarse == null) denseCoarse = arrayOf(createMvTex(meW / 2, meH / 2), createMvTex(meW / 4, meH / 4))
-            if (gradPrev == null) gradPrev = Array(LEVELS) { createTex(meW shr it, meH shr it) }
-            if (gradCurr == null) gradCurr = Array(LEVELS) { createTex(meW shr it, meH shr it) }
-            if (fillTargets == null) fillTargets = arrayOf(createDualTarget(meW, meH), createDualTarget(meW, meH))
-            if (splats == null) {
-                splats = arrayOf(createDualTarget(meW, meH), createDualTarget(meW, meH))
-                splatDepth = createDepth(meW, meH, splats!!)
+            if (coarseMv == null) coarseMv = arrayOf(createMvTex(meW / 8, meH / 8), createMvTex(meW / 8, meH / 8))
+            if (midMv == null) midMv = arrayOf(createMvTex(meW / 4, meH / 4), createMvTex(meW / 4, meH / 4))
+            if (fineMv == null) fineMv = arrayOf(createMvTex(meW / 2, meH / 2), createMvTex(meW / 2, meH / 2))
+            if (propMv == null) propMv = arrayOf(createMvTex(meW / 2, meH / 2), createMvTex(meW / 2, meH / 2))
+            if (reliability == null) reliability = createTex(meW / 2, meH / 2)
+            if (fillTargets == null) {
+                fillTargets = arrayOf(createDualTarget(meW / 2, meH / 2), createDualTarget(meW / 2, meH / 2))
             }
             if (projected == null) projected = createDualTarget(meW, meH)
             if (smoothed == null) smoothed = createDualTarget(meW, meH)
@@ -1233,7 +1107,6 @@ internal class MemcGlEngine(
                     s.fp = createMvTex(meW, meH)
                     s.luma = arrayOf(createTex(meW, meH), createTex(meW / 2, meH / 2), createTex(meW / 4, meH / 4))
                     s.overlay = createTex(meW, meH)
-                    s.rel = createTex(meW, meH)
                     val maskedPrev = createTex(meW, meH)
                     val maskedCurr = createTex(meW, meH)
                     s.maskedPrev = maskedPrev
@@ -1271,16 +1144,12 @@ internal class MemcGlEngine(
     }
 
     private fun deleteMotionResources() {
-        rawFlow?.forEach { deleteTex(it) }; rawFlow = null
-        patchSeed?.forEach { deleteTex(it) }; patchSeed = null
-        patchFlow?.forEach { deleteTex(it) }; patchFlow = null
-        denseCoarse?.forEach { deleteTex(it) }; denseCoarse = null
-        gradPrev?.forEach { deleteTex(it) }; gradPrev = null
-        gradCurr?.forEach { deleteTex(it) }; gradCurr = null
+        coarseMv?.forEach { deleteTex(it) }; coarseMv = null
+        midMv?.forEach { deleteTex(it) }; midMv = null
+        fineMv?.forEach { deleteTex(it) }; fineMv = null
+        propMv?.forEach { deleteTex(it) }; propMv = null
+        deleteTex(reliability); reliability = null
         fillTargets?.forEach { deleteDualTarget(it) }; fillTargets = null
-        splats?.forEach { deleteDualTarget(it) }; splats = null
-        if (splatDepth != 0) GLES30.glDeleteRenderbuffers(1, intArrayOf(splatDepth), 0)
-        splatDepth = 0
         deleteDualTarget(projected); projected = null
         deleteDualTarget(smoothed); smoothed = null
         maskedPrevLevels?.forEach { deleteTex(it) }; maskedPrevLevels = null
@@ -1290,7 +1159,6 @@ internal class MemcGlEngine(
             deleteTex(s.fc); s.fc = null
             deleteTex(s.fp); s.fp = null
             deleteTex(s.overlay); s.overlay = null
-            deleteTex(s.rel); s.rel = null
             if (s.maskedFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(s.maskedFbo), 0)
             s.maskedFbo = 0
             deleteTex(s.maskedPrev); s.maskedPrev = null
@@ -1363,8 +1231,8 @@ internal class MemcGlEngine(
 
     /** Enterpolasyon için gereken tüm programlar (biri derlenmezse pass-through). */
     private fun motionPrograms(): List<Int> = listOf(
-        progLuma, progGradient, progSearch, progDensify, progRegularize, progCheck, progFill, progOverlay, progOverlayApply,
-        progSplat, progProject, progSmooth, progStat, progInterpolate, progGlobalCost, progGlobalPick
+        progLuma, progMatch, progCheck, progFill, progUpsample, progOverlay, progOverlayApply,
+        progProject, progSmooth, progStat, progInterpolate, progGlobalCost, progGlobalPick
     )
 
     private fun buildProgram(vsSource: String, fsSource: String): Int {
@@ -1408,13 +1276,6 @@ internal class MemcGlEngine(
     private companion object {
         const val IDLE_STOP_NS = 500_000_000L
         const val GLOBAL_GRID = 33 // MemcShaders.GLOBAL_COST / GLOBAL_PICK ile aynı olmalı
-        const val LEVELS = 3         // hareket analizi piramidi
-        const val RESCUE_MAX_SIZE = 336
-        const val SEARCH_ITERS = 4   // yama başına gradyan inişi adımı
-        const val SEARCH_ITERS_REFINE = 3
-        val FILL_STEPS = floatArrayOf(14f, 6f, 2f)
-
-        /** Bir seviyedeki yama sayısı: 4 pikselde bir, 8x8'lik yama. */
-        fun patchCount(size: Int, level: Int): Int = ((size shr level) + 3) / 4
+        val FILL_STEPS = floatArrayOf(4f, 2f, 1f)
     }
 }

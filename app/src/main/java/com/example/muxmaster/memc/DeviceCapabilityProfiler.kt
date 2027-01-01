@@ -176,7 +176,12 @@ internal class DeviceCapabilityProfiler(private val context: Context) {
 
         return when (raw.coerceIn(0, 3)) {
             0 -> MemcTierProfile(640, 4, sharpSampling = true, bypassInterpolation = bypass)
-            1 -> MemcTierProfile(480, 4, sharpSampling = true, bypassInterpolation = bypass)
+            // Otomatik modda amiral gemisi de 384 kullanır: 480'e göre daha az ısınır ve testlerde
+            // gerçek çekimde hale daha azdır. Orta-üst sınıfın "Yüksek Kalite" modu 480'de kalır.
+            1 -> MemcTierProfile(
+                if (quality == MemcQuality.AUTO) 384 else 480,
+                4, sharpSampling = true, bypassInterpolation = bypass
+            )
             2 -> MemcTierProfile(384, 4, sharpSampling = true, bypassInterpolation = bypass)
             else -> MemcTierProfile(320, 3, sharpSampling = false, bypassInterpolation = bypass)
         }
