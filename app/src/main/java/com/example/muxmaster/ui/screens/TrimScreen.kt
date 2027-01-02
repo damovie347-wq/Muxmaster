@@ -10287,8 +10287,9 @@ private fun MultiGridVideoCell(
                 }
         )
 
+        val multiCellCtx = LocalContext.current
         val multiSubText = if (holder.autoTranslateCues.isNotEmpty()) {
-            val subDelayMs = PlayerSyncRegistry.get(holder.player, context).subtitleDelayMs
+            val subDelayMs = PlayerSyncRegistry.get(holder.player, multiCellCtx).subtitleDelayMs
             lookupAutoTranslateCue(holder.autoTranslateCues, holder.positionMs + subDelayMs)
         } else {
             holder.cueText

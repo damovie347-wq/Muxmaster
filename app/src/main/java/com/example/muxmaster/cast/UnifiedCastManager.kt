@@ -854,7 +854,7 @@ class UnifiedCastManager(context: Context) {
         remoteSeekJob?.cancel()
         remoteSeekJob = scope.launch {
             delay(180L)
-            val savedFallback = if (allowFallback && useMatroska) {
+            val savedFallback: (() -> Boolean)? = if (allowFallback && useMatroska) {
                 {
                     startAudioTrackRemuxStream(
                         device = device,
