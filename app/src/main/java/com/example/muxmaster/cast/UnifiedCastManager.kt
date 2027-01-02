@@ -739,6 +739,10 @@ class UnifiedCastManager(context: Context) {
         }
 
         val req = lastRequest ?: return
+        val bestDur = maxOf(preservedTotalDurationMs, state.durationMs, req.durationMs)
+        if (bestDur > preservedTotalDurationMs) {
+            preservedTotalDurationMs = bestDur
+        }
         val resumePosMs = state.positionMs.coerceAtLeast(0L)
         startAudioTrackRemuxStream(device, req, audioIndex, resumePosMs)
     }
@@ -1016,10 +1020,14 @@ class UnifiedCastManager(context: Context) {
         val remoteSubUrl = track?.url?.takeIf { it.startsWith("http", ignoreCase = true) }
         if (remoteSubUrl != null) {
             scope.launch {
+                val subOffsetMs = if (activeAudioRemuxIndex != null || isRemoteRemuxActive) remuxBasePositionMs else 0L
                 val newSubUrl = withContext(Dispatchers.IO) {
                     server.start()
-                    server.updateSubtitleFromUrl(remoteSubUrl)
-                } ?: return@launch
+                    server.updateSubtitleFromUrl(remoteSubUrl, offsetMs = subOffsetMs)
+                } ?: run {
+                    _playbackState.update { it.copy(errorMessage = "Altyazı yüklenemedi") }
+                    return@launch
+                }
                 val finalLabel = track.name.ifBlank { "Altyazı" }
                 val lang = track.language ?: req.subtitleLanguage
                 val streamUrl = _playbackState.value.streamUrl ?: return@launch
@@ -1073,7 +1081,12 @@ class UnifiedCastManager(context: Context) {
         scope.launch {
             val vttFile = withContext(Dispatchers.IO) {
                 server.extractSubtitleToVttFile(req.mediaUri, subIndex, req.headers)
-            } ?: return@launch
+            } ?: run {
+                _playbackState.update {
+                    it.copy(errorMessage = "Seçilen altyazı çıkarılamadı (görüntü tabanlı PGS/VobSub olabilir)")
+                }
+                return@launch
+            }
             updateSubtitle(Uri.fromFile(vttFile), track?.name ?: "Altyazı #$trackId")
         }
     }
@@ -1090,10 +1103,14 @@ class UnifiedCastManager(context: Context) {
         }
 
         scope.launch {
+            val subOffsetMs = if (activeAudioRemuxIndex != null || isRemoteRemuxActive) remuxBasePositionMs else 0L
             val newSubUrl = withContext(Dispatchers.IO) {
                 server.start()
-                server.updateSubtitle(subtitleUri)
-            } ?: return@launch
+                server.updateSubtitle(subtitleUri, offsetMs = subOffsetMs)
+            } ?: run {
+                _playbackState.update { it.copy(errorMessage = "Altyazı TV'ye gönderilemedi") }
+                return@launch
+            }
 
             val latest = _playbackState.value
             val finalLabel = label ?: lastRequest?.subtitleLabel ?: "Altyazı"
@@ -1313,15 +1330,27 @@ class UnifiedCastManager(context: Context) {
                     CastProtocol.DLNA -> {
                         val posDur = dlnaController.getPositionInfo(device)
                         if (posDur != null) {
-                            val nextDur = if (posDur.second > 0L) posDur.second else current.durationMs
+                            val isRemux = activeAudioRemuxIndex != null || isRemoteRemuxActive
+                            val effPos = if (isRemux) {
+                                remuxBasePositionMs + posDur.first.coerceAtLeast(0L)
+                            } else {
+                                posDur.first
+                            }
+                            val nextDur = if (isRemux && preservedTotalDurationMs > 0L) {
+                                maxOf(preservedTotalDurationMs, posDur.second)
+                            } else if (posDur.second > 0L) {
+                                posDur.second
+                            } else {
+                                current.durationMs
+                            }
                             _playbackState.update { s ->
                                 s.copy(
-                                    positionMs = posDur.first,
+                                    positionMs = effPos,
                                     durationMs = nextDur,
                                     transferRateBytesPerSec = rateBytes
                                 )
                             }
-                            checkLoopRestart(posDur.first, nextDur)
+                            checkLoopRestart(effPos, nextDur)
                         } else if (!current.isDirectUrl) {
                             _playbackState.update { it.copy(transferRateBytesPerSec = rateBytes) }
                         }
@@ -1330,15 +1359,27 @@ class UnifiedCastManager(context: Context) {
                     CastProtocol.AIRPLAY -> {
                         val posDur = airPlayDiscovery.getPlaybackInfo(device)
                         if (posDur != null) {
-                            val nextDur = if (posDur.second > 0L) posDur.second else current.durationMs
+                            val isRemux = activeAudioRemuxIndex != null || isRemoteRemuxActive
+                            val effPos = if (isRemux) {
+                                remuxBasePositionMs + posDur.first.coerceAtLeast(0L)
+                            } else {
+                                posDur.first
+                            }
+                            val nextDur = if (isRemux && preservedTotalDurationMs > 0L) {
+                                maxOf(preservedTotalDurationMs, posDur.second)
+                            } else if (posDur.second > 0L) {
+                                posDur.second
+                            } else {
+                                current.durationMs
+                            }
                             _playbackState.update { s ->
                                 s.copy(
-                                    positionMs = posDur.first,
+                                    positionMs = effPos,
                                     durationMs = nextDur,
                                     transferRateBytesPerSec = rateBytes
                                 )
                             }
-                            checkLoopRestart(posDur.first, nextDur)
+                            checkLoopRestart(effPos, nextDur)
                         } else if (!current.isDirectUrl) {
                             _playbackState.update { it.copy(transferRateBytesPerSec = rateBytes) }
                         }

@@ -462,8 +462,16 @@ class ZeroCopyCastServer(private val context: Context) {
 
         val session = FFmpegKit.executeWithArguments(args)
         return if (ReturnCode.isSuccess(session.returnCode) && outFile.exists() && outFile.length() > 0L) {
-            outFile
+            val hasCue = runCatching { outFile.readText(Charsets.UTF_8).contains("-->") }.getOrDefault(false)
+            if (hasCue) {
+                outFile
+            } else {
+                CastDiagLogger.log("SUB", "extractSubtitle empty idx=$subtitleStreamIndex")
+                runCatching { outFile.delete() }
+                null
+            }
         } else {
+            CastDiagLogger.log("SUB", "extractSubtitle FAIL idx=$subtitleStreamIndex rc=${session.returnCode}")
             runCatching { outFile.delete() }
             null
         }
@@ -478,13 +486,14 @@ class ZeroCopyCastServer(private val context: Context) {
         }
     }
 
-    fun updateSubtitle(subtitleUri: Uri?): String? {
+    fun updateSubtitle(subtitleUri: Uri?, offsetMs: Long = 0L): String? {
         if (subtitleUri == null) {
             clearSubtitle()
             return null
         }
-        val vtt = runCatching { SrtToVttConverter.convertFromUri(context, subtitleUri) }.getOrNull()
+        val rawVtt = runCatching { SrtToVttConverter.convertFromUri(context, subtitleUri) }.getOrNull()
             ?: return null
+        val vtt = if (offsetMs > 0L) shiftVttTimestamps(rawVtt, offsetMs) else rawVtt
         currentSubtitleVtt = vtt
         val ver = subtitleVersionCounter.incrementAndGet()
         val port = if (running.get() && boundPort > 0) boundPort else start()
@@ -492,12 +501,13 @@ class ZeroCopyCastServer(private val context: Context) {
         return "http://$ip:$port$SUBTITLE_PATH?v=$ver"
     }
 
-    fun updateSubtitleFromUrl(subtitleUrl: String?): String? {
+    fun updateSubtitleFromUrl(subtitleUrl: String?, offsetMs: Long = 0L): String? {
         if (subtitleUrl.isNullOrBlank()) {
             clearSubtitle()
             return null
         }
-        val vtt = fetchRemoteSubtitleVtt(subtitleUrl) ?: return null
+        val rawVtt = fetchRemoteSubtitleVtt(subtitleUrl) ?: return null
+        val vtt = if (offsetMs > 0L) shiftVttTimestamps(rawVtt, offsetMs) else rawVtt
         currentSubtitleVtt = vtt
         val ver = subtitleVersionCounter.incrementAndGet()
         val port = if (running.get() && boundPort > 0) boundPort else start()
@@ -558,6 +568,49 @@ class ZeroCopyCastServer(private val context: Context) {
             is MediaSource.Dash -> "application/dash+xml"
             null -> null
         }
+    }
+
+    /**
+     * Remux akışı filmin [offsetMs] noktasından 00:00 olarak başladığında WebVTT zaman damgalarını
+     * geriye kaydırır; böylece altyazı TV'de hemen ve doğru zamanda görünür.
+     */
+    private fun shiftVttTimestamps(vttBytes: ByteArray, offsetMs: Long): ByteArray {
+        if (offsetMs <= 0L) return vttBytes
+        val text = vttBytes.toString(StandardCharsets.UTF_8)
+            .removePrefix("\uFEFF")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+        val timeRe = Regex("""(\d{1,2}):(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[.,](\d{3})(.*)""")
+        fun toMs(h: String, m: String, s: String, ms: String): Long =
+            ((h.toLong() * 60L + m.toLong()) * 60L + s.toLong()) * 1000L + ms.toLong()
+        fun fmt(ms: Long): String {
+            val t = ms.coerceAtLeast(0L)
+            val h = t / 3_600_000L
+            val m = (t / 60_000L) % 60L
+            val s = (t / 1000L) % 60L
+            val milli = t % 1000L
+            return String.format(Locale.US, "%02d:%02d:%02d.%03d", h, m, s, milli)
+        }
+        val sb = StringBuilder(text.length + 32)
+        sb.append("WEBVTT\n\n")
+        val blocks = text.split(Regex("\n{2,}"))
+        for (block in blocks) {
+            val lines = block.lines().filter { it.isNotBlank() }
+            if (lines.isEmpty()) continue
+            val tIdx = lines.indexOfFirst { it.contains("-->") }
+            if (tIdx < 0) continue
+            val m = timeRe.matchEntire(lines[tIdx].trim()) ?: continue
+            val start = toMs(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4]) - offsetMs
+            val end = toMs(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8]) - offsetMs
+            if (end <= 0L) continue
+            val tail = m.groupValues[9]
+            sb.append(fmt(start)).append(" --> ").append(fmt(end)).append(tail).append('\n')
+            for (i in (tIdx + 1) until lines.size) {
+                sb.append(lines[i]).append('\n')
+            }
+            sb.append('\n')
+        }
+        return sb.toString().toByteArray(StandardCharsets.UTF_8)
     }
 
     fun clearSubtitle() {
@@ -1018,7 +1071,7 @@ class ZeroCopyCastServer(private val context: Context) {
             add("-loglevel"); add("warning")
             add("-nostdin")
             add("-threads"); add("2")
-            add("-fflags"); add("+fastseek+genpts")
+            add("-fflags"); add("+genpts")
             if (isRemoteInput) {
                 add("-analyzeduration"); add("1500000")
                 add("-probesize"); add("1500000")
@@ -1027,6 +1080,7 @@ class ZeroCopyCastServer(private val context: Context) {
                 add("-probesize"); add("800000")
             }
             if (media.startPositionMs > 500L) {
+                add("-noaccurate_seek")
                 add("-ss"); add(String.format(Locale.US, "%.3f", media.startPositionMs / 1000.0))
             }
             if (isRemoteInput) {
@@ -1044,7 +1098,8 @@ class ZeroCopyCastServer(private val context: Context) {
                 add("-b:a"); add("192k")
                 add("-ac"); add("2")
                 add("-ar"); add("48000")
-                add("-af"); add("aresample=async=1:first_pts=0")
+                add("-af"); add("aresample=async=1")
+                add("-avoid_negative_ts"); add("make_zero")
                 if (asMkv) {
                     add("-f"); add("matroska")
                 } else {
@@ -1053,6 +1108,7 @@ class ZeroCopyCastServer(private val context: Context) {
                 }
             } else {
                 add("-c:a"); add("copy")
+                add("-avoid_negative_ts"); add("make_zero")
                 add("-f"); add("matroska")
             }
             add("-flush_packets"); add("1")
