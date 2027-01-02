@@ -832,33 +832,76 @@ class UnifiedCastManager(context: Context) {
         device: CastDevice,
         req: CastMediaRequest,
         audioIndex: Int,
-        resumePosMs: Long
+        resumePosMs: Long,
+        forceAac: Boolean = (device.protocol == CastProtocol.GOOGLE_CAST),
+        allowFallback: Boolean = true
     ) {
         val state = _playbackState.value
-        if (preservedTotalDurationMs <= 0L && state.durationMs > 0L) {
-            preservedTotalDurationMs = state.durationMs
+        val bestDur = maxOf(preservedTotalDurationMs, state.durationMs, req.durationMs)
+        if (bestDur > preservedTotalDurationMs) {
+            preservedTotalDurationMs = bestDur
         }
+        val prevAudioRemuxIdx = activeAudioRemuxIndex
+        val clampedPosMs = resumePosMs.coerceAtLeast(0L)
         activeAudioRemuxIndex = audioIndex
-        remuxBasePositionMs = resumePosMs.coerceAtLeast(0L)
-        val useMatroska = device.protocol == CastProtocol.GOOGLE_CAST || device.protocol == CastProtocol.DLNA
+        remuxBasePositionMs = clampedPosMs
+
+        // Google Cast Default Media Receiver reliably supports fragmented MP4 + AAC
+        // (MKV with -c:a copy drops connections on DTS/TrueHD/AC3/EAC3/Atmos).
+        val useMatroska = !forceAac && device.protocol == CastProtocol.DLNA
         val remuxMime = if (useMatroska) "video/x-matroska" else "video/mp4"
 
         remoteSeekJob?.cancel()
         remoteSeekJob = scope.launch {
             delay(180L)
+            val savedFallback = if (allowFallback && useMatroska) {
+                {
+                    startAudioTrackRemuxStream(
+                        device = device,
+                        req = req,
+                        audioIndex = audioIndex,
+                        resumePosMs = clampedPosMs,
+                        forceAac = true,
+                        allowFallback = false
+                    )
+                    true
+                }
+            } else {
+                null
+            }
+            activeFallbackHandler = savedFallback
+
             _playbackState.update {
                 it.copy(
+                    connectionState = CastConnectionState.CONNECTED,
                     isBuffering = true,
-                    positionMs = remuxBasePositionMs,
+                    errorMessage = null,
+                    positionMs = clampedPosMs,
                     durationMs = if (preservedTotalDurationMs > 0L) preservedTotalDurationMs else it.durationMs
                 )
             }
             val (remuxUrl, subUrl) = withContext(Dispatchers.IO) {
                 server.start()
-                server.registerAudioTrackRemux(req, audioIndex, remuxBasePositionMs, useMatroska = useMatroska)
+                server.registerAudioTrackRemux(
+                    request = req,
+                    audioStreamIndex = audioIndex,
+                    startPositionMs = clampedPosMs,
+                    useMatroska = useMatroska,
+                    forceAacTranscode = forceAac
+                )
             }
             lastMimeType = remuxMime
             CastForegroundService.start(appContext, device.name, state.mediaTitle)
+            CastDiagLogger.log(
+                "AUDIO",
+                "switchAudioTrack idx=$audioIndex posMs=$clampedPosMs mime=$remuxMime aac=$forceAac"
+            )
+
+            val remainingDur = if (preservedTotalDurationMs > clampedPosMs) {
+                preservedTotalDurationMs - clampedPosMs
+            } else {
+                preservedTotalDurationMs
+            }
 
             val result: Result<Unit> = when (device.protocol) {
                 CastProtocol.GOOGLE_CAST -> {
@@ -871,11 +914,7 @@ class UnifiedCastManager(context: Context) {
                         subtitleLanguage = req.subtitleLanguage,
                         subtitleLabel = state.subtitleLabel ?: req.subtitleLabel,
                         startPositionMs = 0L,
-                        durationMs = if (preservedTotalDurationMs > remuxBasePositionMs) {
-                            preservedTotalDurationMs - remuxBasePositionMs
-                        } else {
-                            preservedTotalDurationMs
-                        }
+                        durationMs = remainingDur
                     )
                 }
                 CastProtocol.DLNA -> {
@@ -900,16 +939,26 @@ class UnifiedCastManager(context: Context) {
 
             result.fold(
                 onSuccess = {
+                    activeFallbackHandler = null
                     _playbackState.update {
                         it.copy(
+                            connectionState = CastConnectionState.CONNECTED,
                             isBuffering = false,
                             isPlaying = true,
                             isDirectUrl = false,
+                            errorMessage = null,
                             streamUrl = remuxUrl
                         )
                     }
                 },
                 onFailure = { err ->
+                    val fb = activeFallbackHandler
+                    activeFallbackHandler = null
+                    if (fb?.invoke() == true) {
+                        return@fold
+                    }
+                    // Restore previous index only on terminal failure without killing connected session
+                    activeAudioRemuxIndex = prevAudioRemuxIdx
                     _playbackState.update {
                         it.copy(
                             isBuffering = false,
@@ -981,6 +1030,11 @@ class UnifiedCastManager(context: Context) {
                         subtitleLabel = finalLabel
                     )
                 }
+                val reloadPosMs = if (activeAudioRemuxIndex != null || isRemoteRemuxActive) {
+                    (_playbackState.value.positionMs - remuxBasePositionMs).coerceAtLeast(0L)
+                } else {
+                    _playbackState.value.positionMs.coerceAtLeast(0L)
+                }
                 when (device.protocol) {
                     CastProtocol.GOOGLE_CAST -> {
                         googleCastBridge.reloadMediaWithSubtitle(
@@ -990,7 +1044,8 @@ class UnifiedCastManager(context: Context) {
                             subtitleUrl = newSubUrl,
                             subtitleLanguage = lang,
                             subtitleLabel = finalLabel,
-                            currentPosMs = _playbackState.value.positionMs
+                            currentPosMs = reloadPosMs,
+                            durationMs = _playbackState.value.durationMs
                         )
                     }
                     CastProtocol.DLNA -> {
@@ -1036,12 +1091,19 @@ class UnifiedCastManager(context: Context) {
 
         scope.launch {
             val newSubUrl = withContext(Dispatchers.IO) {
+                server.start()
                 server.updateSubtitle(subtitleUri)
             } ?: return@launch
 
+            val latest = _playbackState.value
             val finalLabel = label ?: lastRequest?.subtitleLabel ?: "Altyazı"
             val lang = lastRequest?.subtitleLanguage ?: "tr"
-            val streamUrl = state.streamUrl ?: return@launch
+            val streamUrl = latest.streamUrl ?: return@launch
+            val reloadPosMs = if (activeAudioRemuxIndex != null || isRemoteRemuxActive) {
+                (latest.positionMs - remuxBasePositionMs).coerceAtLeast(0L)
+            } else {
+                latest.positionMs.coerceAtLeast(0L)
+            }
 
             _playbackState.update {
                 it.copy(
@@ -1055,12 +1117,13 @@ class UnifiedCastManager(context: Context) {
                 CastProtocol.GOOGLE_CAST -> {
                     googleCastBridge.reloadMediaWithSubtitle(
                         streamUrl = streamUrl,
-                        title = state.mediaTitle,
+                        title = latest.mediaTitle,
                         mimeType = lastMimeType,
                         subtitleUrl = newSubUrl,
                         subtitleLanguage = lang,
                         subtitleLabel = finalLabel,
-                        currentPosMs = state.positionMs
+                        currentPosMs = reloadPosMs,
+                        durationMs = latest.durationMs
                     )
                 }
                 CastProtocol.DLNA -> {

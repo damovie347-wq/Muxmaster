@@ -32,7 +32,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -118,6 +120,7 @@ fun MousePanel(mouse: HidMouse) {
         status.startsWith("Fare kapandı") ||
         status.startsWith("Fare kaydedilemedi") ||
         status.startsWith("Bağlanılamadı") ||
+        status.startsWith("Bağlı cihaz yok") ||
         status.startsWith("Bluetooth bağlantısı")
 
     val chipLabel = when {
@@ -388,20 +391,49 @@ fun MousePanel(mouse: HidMouse) {
 
 @Composable
 private fun MouseKey(mouse: HidMouse, button: Int, label: String, modifier: Modifier) {
+    val haptic = LocalHapticFeedback.current
+    var pressed by remember { mutableStateOf(false) }
+    val bgColor = if (pressed) Color(0xFF3E424D) else KeyColor
     Box(
         modifier
             .fillMaxHeight()
             .clip(RoundedCornerShape(18.dp))
-            .background(KeyColor)
-            .pointerInput(mouse) {
+            .background(bgColor)
+            .pointerInput(mouse, button) {
                 detectTapGestures(onPress = {
-                    mouse.button(button, true)
-                    tryAwaitRelease()
-                    mouse.button(button, false)
+                    pressed = true
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (!mouse.isConnected()) {
+                        mouse.notifyDisconnected()
+                        try {
+                            tryAwaitRelease()
+                        } finally {
+                            pressed = false
+                        }
+                        return@detectTapGestures
+                    }
+                    if (button == 2) {
+                        // Geri butonu: sağ tık raporunu güvenilir süreyle gönder
+                        mouse.button(2, true)
+                        try {
+                            tryAwaitRelease()
+                        } finally {
+                            pressed = false
+                            mouse.button(2, false)
+                        }
+                    } else {
+                        mouse.button(button, true)
+                        try {
+                            tryAwaitRelease()
+                        } finally {
+                            pressed = false
+                            mouse.button(button, false)
+                        }
+                    }
                 })
             },
         contentAlignment = Alignment.Center
-    ) { Text(label, color = Color.White) }
+    ) { Text(label, color = if (pressed) Color(0xFFA8C7FA) else Color.White) }
 }
 
 /**

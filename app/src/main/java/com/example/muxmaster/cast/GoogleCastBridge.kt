@@ -380,7 +380,8 @@ class GoogleCastBridge(private val context: Context) {
         subtitleUrl: String?,
         subtitleLanguage: String,
         subtitleLabel: String,
-        currentPosMs: Long
+        currentPosMs: Long,
+        durationMs: Long = 0L
     ) {
         mainHandler.post {
             val client = currentRemoteMediaClient() ?: return@post
@@ -391,9 +392,28 @@ class GoogleCastBridge(private val context: Context) {
                 subtitleUrl = subtitleUrl,
                 subtitleLanguage = subtitleLanguage,
                 subtitleLabel = subtitleLabel,
-                startPositionMs = currentPosMs
+                startPositionMs = currentPosMs,
+                durationMs = durationMs
             )
-            client.load(loadRequest)
+            val myLoadGen = loadGeneration.incrementAndGet()
+            loadingContentId = streamUrl
+            idleErrorDuringLoad = false
+            ignoreIdleErrorUntilLoad = true
+            CastDiagLogger.log(
+                "SUB",
+                "reloadWithSubtitle startMs=$currentPosMs sub=${CastDiagLogger.maskUrl(subtitleUrl)} label=$subtitleLabel"
+            )
+            client.load(loadRequest).setResultCallback { result ->
+                if (loadGeneration.get() == myLoadGen) {
+                    ignoreIdleErrorUntilLoad = false
+                }
+                if (!result.status.isSuccess) {
+                    CastDiagLogger.log(
+                        "SUB",
+                        "reloadWithSubtitle FAILED code=${result.status.statusCode} msg=${result.status.statusMessage}"
+                    )
+                }
+            }
         }
     }
 

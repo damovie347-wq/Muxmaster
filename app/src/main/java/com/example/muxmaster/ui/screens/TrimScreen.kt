@@ -2987,8 +2987,14 @@ internal fun TrackMenuButtons(
     val select: (Tracks.Group, Int) -> Unit = { group, idx ->
         if (group.type == C.TRACK_TYPE_TEXT) onSelectAutoTranslate?.invoke(null)
         val b = player.trackSelectionParameters.buildUpon()
-        if (group.type == C.TRACK_TYPE_TEXT) b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-        if (group.type == C.TRACK_TYPE_AUDIO) b.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+        b.clearOverridesOfType(group.type)
+        if (group.type == C.TRACK_TYPE_TEXT) {
+            b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            b.setSelectUndeterminedTextLanguage(true)
+        }
+        if (group.type == C.TRACK_TYPE_AUDIO) {
+            b.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+        }
         b.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, idx))
         player.trackSelectionParameters = b.build()
     }
@@ -3526,7 +3532,17 @@ internal fun TrackMenuButtons(
                         modifier = Modifier
                             .fillMaxWidth()
                             .combinedClickable(
-                                onClick = { select(g, i); textMenu = false },
+                                onClick = {
+                                    if (fmt.id == "yt_sub_tr_auto_translate" && onSelectAutoTranslate != null) {
+                                        val trLang = youtubeTranslationLanguages.firstOrNull {
+                                            it.code.equals("tr", ignoreCase = true)
+                                        } ?: YouTubeTranslationLang(code = "tr", name = "Türkçe")
+                                        onSelectAutoTranslate.invoke(trLang)
+                                    } else {
+                                        select(g, i)
+                                    }
+                                    textMenu = false
+                                },
                                 onLongClick = { if (effectiveUri != null) triggerDownload() }
                             )
                             .padding(horizontal = 12.dp, vertical = 10.dp)
@@ -5465,7 +5481,7 @@ internal fun buildFastPlayer(context: Context, isMultiView: Boolean = false, fas
             }
         }
     }
-        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
         .setMediaCodecSelector(hwFirstSelector)
         // Donanım dekoderi gerçekten çalışmazsa yazılım dekoderine düşmeyi korur.
         .setEnableDecoderFallback(true)
@@ -6769,6 +6785,7 @@ internal class SlotPlayerHolder(
     var autoTranslateLoading: Boolean by mutableStateOf(false)
     private var autoTranslateJob: Job? = null
 
+
     fun selectYouTubeAutoTranslate(lang: YouTubeTranslationLang?) {
         autoTranslateJob?.cancel()
         if (lang == null) {
@@ -7879,6 +7896,8 @@ internal class SlotPlayerHolder(
 
     fun release() {
         released = true
+        autoTranslateJob?.cancel()
+        autoTranslateJob = null
         loadJob?.cancel()
         loadJob = null
         cloudStatus = null
@@ -8041,12 +8060,14 @@ fun StreamPlayerScreen(
     val anyPlaying = holders.values.any { it.isPlaying }
     val allMuted = holders.values.isNotEmpty() && holders.values.all { it.muted }
 
-    LaunchedEffect(controlsVisible, anyPlaying, isCastingSilent, slots.size) {
-        if (!controlsVisible || isCastingSilent) return@LaunchedEffect
+    val anyAutoTranslateActive = holders.values.any { it.autoTranslateCues.isNotEmpty() }
+    LaunchedEffect(controlsVisible, anyPlaying, isCastingSilent, slots.size, anyAutoTranslateActive) {
+        if ((!controlsVisible && !anyAutoTranslateActive) || isCastingSilent) return@LaunchedEffect
         holders.values.forEach { it.syncPositionFromPlayer() }
         if (!anyPlaying) return@LaunchedEffect
+        val pollIntervalMs = if (anyAutoTranslateActive) 200L else 350L
         while (true) {
-            delay(350L)
+            delay(pollIntervalMs)
             holders.values.forEach { it.syncPositionFromPlayer() }
         }
     }
@@ -10266,8 +10287,14 @@ private fun MultiGridVideoCell(
                 }
         )
 
+        val multiSubText = if (holder.autoTranslateCues.isNotEmpty()) {
+            val subDelayMs = PlayerSyncRegistry.get(holder.player, context).subtitleDelayMs
+            lookupAutoTranslateCue(holder.autoTranslateCues, holder.positionMs + subDelayMs)
+        } else {
+            holder.cueText
+        }
         SubtitleOverlay(
-            text = holder.cueText,
+            text = multiSubText,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = if (controlsVisible) 72.dp + bottomBarInset else 8.dp),

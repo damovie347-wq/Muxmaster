@@ -47,7 +47,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import android.graphics.drawable.ColorDrawable
@@ -409,6 +411,7 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
         )
     }
 
+    val configuration = LocalConfiguration.current
     Dialog(
         onDismissRequest = { if (typing && ready) closeKeyboard() else onDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
@@ -416,10 +419,15 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
         val dialogView = LocalView.current
         SideEffect {
             val window = (dialogView.parent as? DialogWindowProvider)?.window ?: return@SideEffect
-            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             window.setBackgroundDrawable(ColorDrawable(0xFF121317.toInt()))
             window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+            window.clearFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            window.attributes = window.attributes.apply {
+                width = ViewGroup.LayoutParams.MATCH_PARENT
+                height = ViewGroup.LayoutParams.MATCH_PARENT
+                gravity = android.view.Gravity.FILL
+            }
             WindowCompat.setDecorFitsSystemWindows(window, false)
             @Suppress("DEPRECATION")
             window.statusBarColor = android.graphics.Color.TRANSPARENT
@@ -429,6 +437,17 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
                 window.isNavigationBarContrastEnforced = false
                 window.isStatusBarContrastEnforced = false
             }
+            window.decorView.requestLayout()
+        }
+        LaunchedEffect(configuration.orientation, configuration.screenWidthDp, configuration.screenHeightDp) {
+            val window = (dialogView.parent as? DialogWindowProvider)?.window ?: return@LaunchedEffect
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            window.attributes = window.attributes.apply {
+                width = ViewGroup.LayoutParams.MATCH_PARENT
+                height = ViewGroup.LayoutParams.MATCH_PARENT
+                gravity = android.view.Gravity.FILL
+            }
+            window.decorView.requestLayout()
         }
         Surface(Modifier.fillMaxSize(), color = Color(0xFF121317), contentColor = Color.White) {
             Column(
@@ -444,7 +463,8 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
                         devices[host] ?: "TV Kumandası",
                         Modifier.weight(1f).padding(start = 12.dp),
                         style = MaterialTheme.typography.titleMedium,
-                        maxLines = 2
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     RoundKey(
                         if (mouseMode) Icons.Filled.Gamepad else Icons.Filled.Mouse,
@@ -515,38 +535,42 @@ private fun TvRemoteDialog(onDismiss: () -> Unit) {
                         }
                     )
                 } else {
-                    BoxWithConstraints(Modifier.fillMaxSize()) {
-                        // Row/Column içinden dış kapsama erişilemediği için ölçüler burada alınır
-                        val areaW = maxWidth
-                        val areaH = maxHeight
-                        val wide = areaW > areaH
-                        if (wide) {
-                            val pad = minOf(areaH * 0.84f, areaW * 0.42f, 520.dp)
-                            val panel = minOf(areaW * 0.46f, 480.dp)
-                            Row(
-                                Modifier.fillMaxSize(),
-                                horizontalArrangement = Arrangement.SpaceEvenly,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                DPad(pad) { code, dir -> press(code, dir) }
-                                Keys(panel, minOf(panel / 6, areaH / 5, 80.dp)) { press(it) }
-                            }
-                        } else {
-                            val phone = areaW < 600.dp
-                            val pad = if (phone) {
-                                minOf(areaW * 0.98f, areaH * 0.62f)
+                    key(configuration.orientation, configuration.screenWidthDp, configuration.screenHeightDp) {
+                        BoxWithConstraints(Modifier.fillMaxSize().padding(vertical = 8.dp)) {
+                            // Row/Column içinden dış kapsama erişilemediği için ölçüler burada alınır
+                            val areaW = maxWidth
+                            val areaH = maxHeight
+                            val wide = areaW > areaH
+                            if (wide) {
+                                val pad = minOf(areaH * 0.78f, areaW * 0.38f, 440.dp).coerceAtLeast(120.dp)
+                                val panel = minOf(areaW * 0.44f, 440.dp).coerceAtLeast(180.dp)
+                                val keySize = minOf(panel / 5.5f, areaH / 4.8f, 76.dp).coerceAtLeast(40.dp)
+                                Row(
+                                    Modifier.fillMaxSize().padding(horizontal = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    DPad(pad) { code, dir -> press(code, dir) }
+                                    Keys(panel, keySize) { press(it) }
+                                }
                             } else {
-                                minOf(areaW * 0.78f, areaH * 0.52f, 540.dp)
-                            }
-                            val panel = minOf(areaW * if (phone) 0.98f else 0.92f, 600.dp)
-                            val key = if (phone) areaW * 0.18f else (areaW * 0.13f).coerceIn(52.dp, 80.dp)
-                            Column(
-                                Modifier.fillMaxSize(),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.SpaceEvenly
-                            ) {
-                                DPad(pad) { code, dir -> press(code, dir) }
-                                Keys(panel, minOf(key, areaH / 8)) { press(it) }
+                                val phone = areaW < 600.dp
+                                val pad = if (phone) {
+                                    minOf(areaW * 0.86f, areaH * 0.54f, 420.dp)
+                                } else {
+                                    minOf(areaW * 0.72f, areaH * 0.50f, 500.dp)
+                                }.coerceAtLeast(140.dp)
+                                val panel = minOf(areaW * if (phone) 0.94f else 0.88f, 560.dp)
+                                val key = if (phone) areaW * 0.16f else (areaW * 0.12f).coerceIn(50.dp, 76.dp)
+                                val keySize = minOf(key, areaH / 8.5f).coerceAtLeast(40.dp)
+                                Column(
+                                    Modifier.fillMaxSize().padding(horizontal = 4.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.SpaceEvenly
+                                ) {
+                                    DPad(pad) { code, dir -> press(code, dir) }
+                                    Keys(panel, keySize) { press(it) }
+                                }
                             }
                         }
                     }

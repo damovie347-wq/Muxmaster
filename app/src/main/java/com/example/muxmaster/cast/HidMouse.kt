@@ -72,6 +72,20 @@ class HidMouse(context: Context) {
     @Volatile
     private var buttons = 0
 
+    @Volatile
+    private var lastButtonDownMs = 0L
+
+    fun isConnected(): Boolean = host != null && hid != null
+
+    fun notifyDisconnected() {
+        val now = System.currentTimeMillis()
+        if (now - lastFailNotifyMs > 800L) {
+            lastFailNotifyMs = now
+            lastErrorText = "Bağlı cihaz yok. Üstten TV'nizi seçin."
+            report(lastErrorText!!)
+        }
+    }
+
     private fun isLikelyTvOrHost(device: BluetoothDevice): Boolean {
         val name = runCatching { device.name.orEmpty().lowercase() }.getOrDefault("")
         val keywords = listOf("tv", "box", "stick", "chromecast", "shield", "fire", "mi ", "android", "sony", "samsung", "lg", "philips", "tcl", "vestel", "beko", "arcelik", "arçelik", "grundig", "next")
@@ -383,8 +397,12 @@ class HidMouse(context: Context) {
     }
 
     private fun sendRaw(x: Int, y: Int, wheel: Int, silentOnFail: Boolean) {
-        val target = host ?: return
-        val proxy = hid ?: return
+        val target = host
+        val proxy = hid
+        if (target == null || proxy == null) {
+            if (!silentOnFail) notifyDisconnected()
+            return
+        }
 
         // Referans "Bluetooth Klavye & Fare 6.26.5" uygulaması ile birebir aynı format:
         // Report ID = 2, 5 bayt: [buttons(5 bit + 3 pad), x, y, wheel, hWheel(AC Pan)]
@@ -418,8 +436,22 @@ class HidMouse(context: Context) {
     fun button(button: Int, down: Boolean) {
         if (sendExecutor.isShutdown) return
         sendExecutor.execute {
-            buttons = if (down) buttons or button else buttons and button.inv()
-            sendRaw(0, 0, 0, silentOnFail = false)
+            if (down) {
+                buttons = buttons or button
+                lastButtonDownMs = System.currentTimeMillis()
+                sendRaw(0, 0, 0, silentOnFail = false)
+            } else {
+                val elapsed = System.currentTimeMillis() - lastButtonDownMs
+                if (elapsed in 0L..39L) {
+                    try {
+                        Thread.sleep(40L - elapsed)
+                    } catch (_: InterruptedException) {
+                        // ignore
+                    }
+                }
+                buttons = buttons and button.inv()
+                sendRaw(0, 0, 0, silentOnFail = false)
+            }
         }
     }
 
@@ -427,14 +459,46 @@ class HidMouse(context: Context) {
         if (sendExecutor.isShutdown) return
         sendExecutor.execute {
             buttons = buttons or button
+            lastButtonDownMs = System.currentTimeMillis()
             sendRaw(0, 0, 0, silentOnFail = false)
             try {
-                Thread.sleep(25)
+                Thread.sleep(40L)
             } catch (_: InterruptedException) {
                 // ignore
             }
             buttons = buttons and button.inv()
             sendRaw(0, 0, 0, silentOnFail = false)
+        }
+    }
+
+    /** Android TV uyumlu HID klavye tuşu (ör. Escape=0x29). */
+    fun sendKeyboardKey(usage: Byte) {
+        if (sendExecutor.isShutdown) return
+        sendExecutor.execute {
+            val target = host
+            val proxy = hid
+            if (target == null || proxy == null) {
+                notifyDisconnected()
+                return@execute
+            }
+            if (protocol == BluetoothHidDevice.PROTOCOL_BOOT_MODE) {
+                click(2)
+                return@execute
+            }
+            val down = byteArrayOf(0, 0, usage, 0, 0, 0, 0)
+            val up = ByteArray(7)
+            val ok = runCatching { proxy.sendReport(target, KEYBOARD_REPORT_ID, down) }.getOrDefault(false)
+            if (!ok) {
+                // Klavye raporu reddedilirse klasik sağ tık geri dönüşü
+                click(2)
+                return@execute
+            }
+            try {
+                Thread.sleep(40L)
+            } catch (_: InterruptedException) {
+                // ignore
+            }
+            runCatching { proxy.sendReport(target, KEYBOARD_REPORT_ID, up) }
         }
     }
 

@@ -32,6 +32,7 @@ object YouTubeSubtitleConverter {
 
         val cues: List<Cue> = when {
             text.startsWith("WEBVTT") -> parseVtt(text)
+            text.startsWith("{") -> parseJson3(text)
             else -> {
                 val ttml = parseParagraphs(text)
                 if (ttml.isNotEmpty()) ttml else parseTextElements(text)
@@ -91,7 +92,7 @@ object YouTubeSubtitleConverter {
                 val t = attr(attrs, "t")?.trim()?.toLongOrNull()
                 val d = attr(attrs, "d")?.trim()?.toLongOrNull()
                 start = t
-                end = if (t != null && d != null) t + d else null
+                end = if (t != null) t + (d?.takeIf { it > 0L } ?: 2500L) else null
             }
             if (start == null || end == null) continue
             val cleaned = cleanText(inner)
@@ -113,6 +114,29 @@ object YouTubeSubtitleConverter {
             val end = ((startSec + durSec) * 1000.0).toLong()
             val cleaned = cleanText(inner)
             if (cleaned.isNotEmpty()) out.add(Cue(start, end, cleaned))
+        }
+        return out
+    }
+
+    /** YouTube json3 biçimi: {"events":[{"tStartMs":..,"dDurationMs":..,"segs":[{"utf8":".."}]}]}. */
+    private fun parseJson3(text: String): List<Cue> {
+        val out = ArrayList<Cue>()
+        val root = runCatching { org.json.JSONObject(text) }.getOrNull() ?: return emptyList()
+        val events = root.optJSONArray("events") ?: return emptyList()
+        for (i in 0 until events.length()) {
+            val ev = events.optJSONObject(i) ?: continue
+            if (!ev.has("tStartMs")) continue
+            val start = ev.optLong("tStartMs", -1L)
+            if (start < 0L) continue
+            val dur = ev.optLong("dDurationMs", 2500L).takeIf { it > 0L } ?: 2500L
+            val segs = ev.optJSONArray("segs") ?: continue
+            val sb = StringBuilder()
+            for (j in 0 until segs.length()) {
+                val seg = segs.optJSONObject(j) ?: continue
+                sb.append(seg.optString("utf8", ""))
+            }
+            val cleaned = cleanText(sb.toString())
+            if (cleaned.isNotEmpty()) out.add(Cue(start, start + dur, cleaned))
         }
         return out
     }
@@ -188,21 +212,37 @@ object YouTubeSubtitleConverter {
         if (cp in 0..0x10FFFF && cp !in 0xD800..0xDFFF) String(Character.toChars(cp)) else null
 
     private fun normalize(input: List<Cue>, trimOverlap: Boolean): List<Cue> {
-        val cues = input.filter { it.text.isNotBlank() && it.startMs >= 0L }.sortedBy { it.startMs }
-        if (cues.isEmpty()) return emptyList()
+        val sorted = input.filter { it.text.isNotBlank() && it.startMs >= 0L }.sortedBy { it.startMs }
+        if (sorted.isEmpty()) return emptyList()
+        val merged = ArrayList<Cue>(sorted.size)
+        for (c in sorted) {
+            val prev = merged.lastOrNull()
+            if (prev != null && c.startMs == prev.startMs) {
+                // Keep the longer/richer cue when YouTube emits duplicate start timestamps
+                if (c.text.length >= prev.text.length) {
+                    merged[merged.lastIndex] = Cue(c.startMs, maxOf(prev.endMs, c.endMs), c.text)
+                } else {
+                    prev.endMs = maxOf(prev.endMs, c.endMs)
+                }
+            } else if (prev != null && c.text == prev.text && c.startMs <= prev.endMs + 250L) {
+                prev.endMs = maxOf(prev.endMs, c.endMs)
+            } else {
+                merged.add(Cue(c.startMs, c.endMs, c.text))
+            }
+        }
         if (trimOverlap) {
-            for (i in 0 until cues.size - 1) {
-                val cur = cues[i]
-                val next = cues[i + 1]
+            for (i in 0 until merged.size - 1) {
+                val cur = merged[i]
+                val next = merged[i + 1]
                 if (next.startMs > cur.startMs && next.startMs < cur.endMs) {
                     cur.endMs = next.startMs
                 }
             }
         }
-        for (c in cues) {
+        for (c in merged) {
             if (c.endMs <= c.startMs) c.endMs = c.startMs + 1000L
         }
-        return cues
+        return merged
     }
 
     private fun formatTime(ms: Long): String {

@@ -1156,6 +1156,7 @@ object YouTubeResolver {
 
     fun fetchAutoTranslatedVtt(baseUrl: String, targetLang: String): String? {
         val candidates = listOf(
+            buildTimedTextUrl(baseUrl, fmt = "json3", tlang = targetLang),
             buildTimedTextUrl(baseUrl, fmt = "srv3", tlang = targetLang),
             buildTimedTextUrl(baseUrl, fmt = "vtt", tlang = targetLang),
             buildTimedTextUrl(baseUrl, fmt = null, tlang = targetLang)

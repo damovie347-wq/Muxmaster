@@ -76,6 +76,7 @@ dependencies {
     implementation("androidx.media3:media3-database:1.2.1")
     implementation("androidx.media3:media3-extractor:1.2.1")
     implementation("androidx.media3:media3-exoplayer:1.2.1")
+    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.2.1+1")
     implementation("androidx.media3:media3-exoplayer-hls:1.2.1")
     implementation("androidx.media3:media3-cast:1.2.1")
     implementation("com.google.android.gms:play-services-cast-framework:21.4.0")

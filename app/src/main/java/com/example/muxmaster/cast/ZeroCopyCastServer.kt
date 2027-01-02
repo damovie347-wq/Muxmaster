@@ -142,11 +142,12 @@ class ZeroCopyCastServer(private val context: Context) {
         ) : MediaSource()
         data class SingleSourceAudioRemux(
             val path: String,
-            val inputSpec: String,
+            val sourceUri: Uri,
             val headers: Map<String, String>,
             val audioStreamIndex: Int,
             val startPositionMs: Long,
-            val mimeType: String
+            val mimeType: String,
+            val forceAacTranscode: Boolean = false
         ) : MediaSource()
     }
 
@@ -157,6 +158,7 @@ class ZeroCopyCastServer(private val context: Context) {
     private val activeClients = Collections.newSetFromMap(ConcurrentHashMap<SocketChannel, Boolean>())
     private val activeRemuxSessions = ConcurrentHashMap<Long, FFmpegSession>()
     private val remuxIdCounter = AtomicLong(0L)
+    private val subtitleVersionCounter = AtomicLong(0L)
     private val lastRemuxFailed = AtomicBoolean(false)
     @Volatile
     var lastHlsIsFmp4: Boolean = false
@@ -390,28 +392,31 @@ class ZeroCopyCastServer(private val context: Context) {
         request: CastMediaRequest,
         audioStreamIndex: Int,
         startPositionMs: Long = 0L,
-        useMatroska: Boolean = true
+        useMatroska: Boolean = false,
+        forceAacTranscode: Boolean = true
     ): Pair<String, String?> {
         val port = if (running.get() && boundPort > 0) boundPort else start()
         val ip = getLocalIpv4Address() ?: "127.0.0.1"
         cancelAllRemuxSessions()
         lastRemuxFailed.set(false)
 
-        val inputSpec = resolveFfmpegInputSpec(request.mediaUri)
         val remuxId = remuxIdCounter.incrementAndGet()
         val ext = if (useMatroska) "mkv" else "mp4"
         val mime = if (useMatroska) "video/x-matroska" else "video/mp4"
         val mediaPath = "$REMUX_PATH_PREFIX$remuxId.$ext"
         currentMedia = MediaSource.SingleSourceAudioRemux(
             path = mediaPath,
-            inputSpec = inputSpec,
+            sourceUri = request.mediaUri,
             headers = request.headers,
             audioStreamIndex = audioStreamIndex.coerceAtLeast(0),
             startPositionMs = startPositionMs.coerceAtLeast(0L),
-            mimeType = mime
+            mimeType = mime,
+            forceAacTranscode = forceAacTranscode || !useMatroska
         )
         val mediaUrl = "http://$ip:$port$mediaPath"
-        val subtitleUrl = if (currentSubtitleVtt != null) "http://$ip:$port$SUBTITLE_PATH" else null
+        val subtitleUrl = if (currentSubtitleVtt != null) {
+            "http://$ip:$port$SUBTITLE_PATH?v=${subtitleVersionCounter.get()}"
+        } else null
         return mediaUrl to subtitleUrl
     }
 
@@ -424,7 +429,9 @@ class ZeroCopyCastServer(private val context: Context) {
         val key = mediaUri.toString().hashCode().toUInt().toString(16)
         val outFile = File(cacheDir, "sub_${key}_$subtitleStreamIndex.vtt")
         if (outFile.exists() && outFile.length() > 10L) {
-            return outFile
+            val hasCue = runCatching { outFile.readText(Charsets.UTF_8).contains("-->") }.getOrDefault(false)
+            if (hasCue) return outFile
+            runCatching { outFile.delete() }
         }
         val inputSpec = resolveFfmpegInputSpec(mediaUri)
         val args = buildList {
@@ -479,9 +486,10 @@ class ZeroCopyCastServer(private val context: Context) {
         val vtt = runCatching { SrtToVttConverter.convertFromUri(context, subtitleUri) }.getOrNull()
             ?: return null
         currentSubtitleVtt = vtt
+        val ver = subtitleVersionCounter.incrementAndGet()
         val port = if (running.get() && boundPort > 0) boundPort else start()
         val ip = getLocalIpv4Address() ?: "127.0.0.1"
-        return "http://$ip:$port$SUBTITLE_PATH"
+        return "http://$ip:$port$SUBTITLE_PATH?v=$ver"
     }
 
     fun updateSubtitleFromUrl(subtitleUrl: String?): String? {
@@ -491,9 +499,10 @@ class ZeroCopyCastServer(private val context: Context) {
         }
         val vtt = fetchRemoteSubtitleVtt(subtitleUrl) ?: return null
         currentSubtitleVtt = vtt
+        val ver = subtitleVersionCounter.incrementAndGet()
         val port = if (running.get() && boundPort > 0) boundPort else start()
         val ip = getLocalIpv4Address() ?: "127.0.0.1"
-        return "http://$ip:$port$SUBTITLE_PATH"
+        return "http://$ip:$port$SUBTITLE_PATH?v=$ver"
     }
 
     private fun fetchRemoteSubtitleVtt(subtitleUrl: String): ByteArray? = runCatching {
@@ -761,6 +770,8 @@ class ZeroCopyCastServer(private val context: Context) {
             append(if (isPartial) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
             append("Content-Type: ${SrtToVttConverter.VTT_CONTENT_TYPE}\r\n")
             appendCorsHeaders()
+            append("Cache-Control: no-store, no-cache, must-revalidate\r\n")
+            append("Pragma: no-cache\r\n")
             append("Accept-Ranges: bytes\r\n")
             append("Content-Length: $contentLength\r\n")
             if (isPartial) {
@@ -994,29 +1005,26 @@ class ZeroCopyCastServer(private val context: Context) {
             return false
         }
 
-        val pipePath = FFmpegKitConfig.registerNewFFmpegPipe(context)
-        val pipeOpened = AtomicBoolean(false)
-
-        val isRemoteInput = media.inputSpec.startsWith("http", ignoreCase = true)
+        val freshInputSpec = resolveFfmpegInputSpec(media.sourceUri)
+        val isRemoteInput = freshInputSpec.startsWith("http", ignoreCase = true)
         val effectiveInputSpec = if (isRemoteInput) {
-            "http://127.0.0.1:$boundPort$REMUX_INPUT_PATH?u=${URLEncoder.encode(media.inputSpec, StandardCharsets.UTF_8.name())}"
+            "http://127.0.0.1:$boundPort$REMUX_INPUT_PATH?u=${URLEncoder.encode(freshInputSpec, StandardCharsets.UTF_8.name())}"
         } else {
-            media.inputSpec
+            freshInputSpec
         }
-        val args = buildList {
+
+        fun buildArgs(targetPipe: String, transcodeAac: Boolean, asMkv: Boolean): Array<String> = buildList {
             add("-hide_banner")
             add("-loglevel"); add("warning")
             add("-nostdin")
-            if (media.mimeType == "video/x-matroska") {
-                add("-threads"); add("2")
-            }
+            add("-threads"); add("2")
             add("-fflags"); add("+fastseek+genpts")
             if (isRemoteInput) {
-                add("-analyzeduration"); add("1000000")
-                add("-probesize"); add("1000000")
+                add("-analyzeduration"); add("1500000")
+                add("-probesize"); add("1500000")
             } else {
-                add("-analyzeduration"); add("400000")
-                add("-probesize"); add("400000")
+                add("-analyzeduration"); add("800000")
+                add("-probesize"); add("800000")
             }
             if (media.startPositionMs > 500L) {
                 add("-ss"); add(String.format(Locale.US, "%.3f", media.startPositionMs / 1000.0))
@@ -1029,28 +1037,39 @@ class ZeroCopyCastServer(private val context: Context) {
             }
             add("-i"); add(effectiveInputSpec)
             add("-map"); add("0:v:0")
-            add("-map"); add("0:a:${media.audioStreamIndex}")
+            add("-map"); add("0:a:${media.audioStreamIndex}?")
             add("-c:v"); add("copy")
-            if (media.mimeType == "video/x-matroska") {
-                add("-c:a"); add("copy")
-                add("-f"); add("matroska")
-            } else {
+            if (transcodeAac || !asMkv) {
                 add("-c:a"); add("aac")
                 add("-b:a"); add("192k")
                 add("-ac"); add("2")
-                add("-f"); add("mp4")
-                add("-movflags"); add("frag_keyframe+empty_moov+default_base_moof")
+                add("-ar"); add("48000")
+                add("-af"); add("aresample=async=1:first_pts=0")
+                if (asMkv) {
+                    add("-f"); add("matroska")
+                } else {
+                    add("-f"); add("mp4")
+                    add("-movflags"); add("frag_keyframe+empty_moov+default_base_moof")
+                }
+            } else {
+                add("-c:a"); add("copy")
+                add("-f"); add("matroska")
             }
             add("-flush_packets"); add("1")
             add("-y")
-            add(pipePath)
+            add(targetPipe)
         }.toTypedArray()
+
+        var pipePath = FFmpegKitConfig.registerNewFFmpegPipe(context)
+        val pipeOpened = AtomicBoolean(false)
+        val asMkv = media.mimeType == "video/x-matroska"
+        val args = buildArgs(pipePath, media.forceAacTranscode, asMkv)
 
         var sessionId = -1L
         var pipeIn: FileInputStream? = null
 
         try {
-            val session = FFmpegKit.executeWithArgumentsAsync(args) {
+            var session = FFmpegKit.executeWithArgumentsAsync(args) {
                 if (!pipeOpened.get()) {
                     runCatching { FileOutputStream(pipePath).close() }
                 }
@@ -1059,8 +1078,33 @@ class ZeroCopyCastServer(private val context: Context) {
             activeRemuxSessions[sessionId] = session
 
             val firstBuf = ByteArray(16 * 1024)
-            val firstRead = readFirstRemuxBytesWithTimeout(pipePath, pipeOpened, firstBuf) { openedStream ->
+            var firstRead = readFirstRemuxBytesWithTimeout(pipePath, pipeOpened, firstBuf) { openedStream ->
                 pipeIn = openedStream
+            }
+            // If direct copy failed on an incompatible audio codec (DTS/TrueHD/EAC3/etc.), retry with AAC transcode
+            if (firstRead <= 0 && !media.forceAacTranscode && running.get() && client.isOpen) {
+                activeRemuxSessions.remove(sessionId)
+                runCatching { FFmpegKit.cancel(sessionId) }
+                runCatching { pipeIn?.close() }
+                pipeIn = null
+                runCatching { FFmpegKitConfig.closeFFmpegPipe(pipePath) }
+
+                pipePath = FFmpegKitConfig.registerNewFFmpegPipe(context)
+                val retryOpened = AtomicBoolean(false)
+                val retrySpec = resolveFfmpegInputSpec(media.sourceUri)
+                val retryArgs = buildArgs(pipePath, transcodeAac = true, asMkv = asMkv).map {
+                    if (!isRemoteInput && it == effectiveInputSpec) retrySpec else it
+                }.toTypedArray()
+                session = FFmpegKit.executeWithArgumentsAsync(retryArgs) {
+                    if (!retryOpened.get()) {
+                        runCatching { FileOutputStream(pipePath).close() }
+                    }
+                }
+                sessionId = session.sessionId
+                activeRemuxSessions[sessionId] = session
+                firstRead = readFirstRemuxBytesWithTimeout(pipePath, retryOpened, firstBuf) { openedStream ->
+                    pipeIn = openedStream
+                }
             }
             if (firstRead <= 0) {
                 Log.w(
