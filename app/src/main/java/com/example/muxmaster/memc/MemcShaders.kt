@@ -160,12 +160,18 @@ void main() {
 }
 """
 
-    /** Genel hareket, 2. adım: en düşük hatalı aday + parabol ile alt-piksel (1x1 çıktı). */
+    /**
+     * Genel hareket, 2. adım: en düşük hatalı aday + parabol ile alt-piksel (1x1 çıktı).
+     * Tekrarlı desende (dama, parmaklık, pencere dizisi) uzak birkaç kayma neredeyse aynı puanı alır;
+     * puanı en iyiye çok yakın olanlardan önceki kare çiftinin kamera hareketine en yakını seçilir.
+     */
     const val GLOBAL_PICK = HEADER + """
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 uniform sampler2D uCost;
 uniform vec2 uTexel;
+uniform sampler2D uPrevGlobal;
+uniform int uHasPrev;
 """ + MV_CODEC + GLOBAL_OFFSET + """
 float cost(ivec2 p) {
     vec4 c = texelFetch(uCost, clamp(p, ivec2(0), ivec2(32)), 0);
@@ -186,6 +192,28 @@ void main() {
     if (cost(ivec2(16)) < best * 1.35 + 0.002) {
         fragColor = mvEncode(vec2(0.0));
         return;
+    }
+    if (uHasPrev == 1) {
+        vec2 was = mvDecode(texelFetch(uPrevGlobal, ivec2(0), 0)) / uTexel;
+        float limit = best * 1.1 + 0.0015;
+        float nearest = length(globalOffset(vec2(bc - 16)) - was);
+        ivec2 sc = bc;
+        for (int y = 0; y < 33; y++) {
+            for (int x = 0; x < 33; x++) {
+                float s = cost(ivec2(x, y));
+                if (s > limit) continue;
+                float dist = length(globalOffset(vec2(ivec2(x, y) - 16)) - was);
+                if (dist > nearest - 1.0) continue;
+                // Yalnızca ayrı bir vadi dibi (komşularından düşük) aday olabilir
+                if (s <= cost(ivec2(x - 1, y)) && s <= cost(ivec2(x + 1, y))
+                    && s <= cost(ivec2(x, y - 1)) && s <= cost(ivec2(x, y + 1))) {
+                    nearest = dist;
+                    sc = ivec2(x, y);
+                }
+            }
+        }
+        bc = sc;
+        best = cost(bc);
     }
     float l = cost(bc - ivec2(1, 0)), r = cost(bc + ivec2(1, 0));
     float d = cost(bc - ivec2(0, 1)), u = cost(bc + ivec2(0, 1));
@@ -286,6 +314,7 @@ uniform int uStage;
 uniform int uHasTemporal;
 """ + MV_CODEC + """
 float aY[16];
+vec2 aC[16];
 float aW[16];
 int nSamples;
 float spacing;
@@ -302,7 +331,10 @@ float sad(vec2 v) {
         vec2 o = (vec2(float(i % side), float(i / side)) - mid) * spacing * uTexel;
         vec4 r = texture(uR, vUv + o + v);
         float w = aW[i] * r.a;
-        s += w * min(abs(aY[i] - r.r), 0.2);
+        // Renk de karşılaştırılır: aynı parlaklıktaki farklı renkli yüzeyler birbirine eşlenmez
+        // (GB aynı doku okumasında gelir, ek okuma yok)
+        vec2 dc = abs(aC[i] - r.gb);
+        s += w * min(abs(aY[i] - r.r) + 2.0 * (dc.x + dc.y), 0.35);
         n += w;
     }
     return n > 2.5 ? s / n : 0.08;
@@ -334,7 +366,10 @@ void consider(vec2 v) {
 
 void main() {
     nSamples = uStage >= 2 ? 9 : 16;
-    spacing = uStage >= 2 ? 1.4 : 1.0;
+    // Blok ayak izi: kaba/orta geniş (belirsizlik az), ince dar (kenarda hale az),
+    // yayılım geniş (komşudan gelen yanlış vektör küçük pencerede tutunamaz)
+    spacing = uStage >= 2 ? 1.0 : 1.5;
+    if (uStage == 3) spacing = 2.0;
     int side = uStage >= 2 ? 3 : 4;
     float mid = float(side - 1) * 0.5;
     float total = 0.0, lo = 1.0, hi = 0.0;
@@ -342,6 +377,7 @@ void main() {
         vec2 o = (vec2(float(i % side), float(i / side)) - mid) * spacing * uTexel;
         vec4 a = texture(uA, vUv + o);
         aY[i] = a.r;
+        aC[i] = a.gb;
         aW[i] = a.a;
         total += a.a;
         lo = min(lo, a.r);
@@ -380,7 +416,7 @@ void main() {
 
     if (uStage == 3) {
         // Yayılım: komşuların bulduğu iyi vektörleri dene (3DRS ilkesi)
-        if (bestC > 0.008 || length((p0 - predV) / uTexel) > 0.5) {
+        if (bestC > 0.018 || length((p0 - predV) / uTexel) > 0.75) {
             consider(pl);
             consider(pr);
             consider(pd);
@@ -395,7 +431,7 @@ void main() {
         }
     } else {
         // Durağan blok: arama yapma (GPU tasarrufu + titreşim yok)
-        if (sad(vec2(0.0)) < 0.003) {
+        if (sad(vec2(0.0)) < 0.0045) {
             fragColor = mvEncode(vec2(0.0));
             return;
         }
@@ -434,42 +470,11 @@ void main() {
         }
     }
 
-    // Eşitlik bozma: kamera hareketi bloğu (neredeyse) aynı ölçüde açıklıyorsa o seçilir.
-    // Tekrarlı desenlerde "katlanmış" kayma böyle elenir; gerçekten farklı hareket eden
-    // nesnede kamera vektörünün hatası büyüktür, etkilenmez.
-    if (uStage >= 2 && lambda > 1.0 && length((bestV - globalV) / uTexel) > 3.0) {
-        float gS = 1e9;
-        vec2 gV = globalV;
-        for (int i = 0; i < 5; i++) {
-            vec2 o = i == 0 ? vec2(0.0) : (i < 3 ? vec2(float(i * 2 - 3) * 0.5, 0.0) : vec2(0.0, float(i * 2 - 7) * 0.5));
-            vec2 cv = globalV + o * uTexel;
-            float e = sad(cv);
-            if (e < gS) {
-                gS = e;
-                gV = cv;
-            }
-        }
-        float bS = sad(bestV);
-        if (gS < bS + 0.05) {
-            // Katlanma sınaması: hedef blok KENDİSİNİN (bestV - gV) kadar kaydırılmışına benziyorsa
-            // iki vektör ayırt edilemez demektir -> kamera hareketi seçilir.
-            vec2 shift = bestV - gV;
-            float self = 0.0;
-            int side2 = uStage >= 2 ? 3 : 4;
-            float mid2 = float(side2 - 1) * 0.5;
-            for (int i = 0; i < nSamples; i++) {
-                vec2 o = (vec2(float(i % side2), float(i / side2)) - mid2) * spacing * uTexel;
-                self += abs(aY[i] - texture(uA, vUv + o + shift).r);
-            }
-            if (self / float(nSamples) < 0.18 * contrast && gS < bS + 0.03) bestV = gV;
-        }
-    }
-
     if (uStage >= 2) {
         // Alt-piksel hassasiyet (yavaş kaydırmalarda titremeyi önler)
         vec2 base = bestV;
         float m = sad(base);
-        if (m > 0.002) {
+        if (m > 0.004) {
             vec2 ex = vec2(uTexel.x * 0.5, 0.0);
             vec2 ey = vec2(0.0, uTexel.y * 0.5);
             float l = sad(base - ex), r = sad(base + ex);
@@ -847,7 +852,8 @@ void main() {
 
     /**
      * Yansıtılan alanın temizliği: tek tek sapan texel'ler (ekranda keskin kenarlı küçük
-     * bloklar olarak görünür) 3x3 vektör medyanıyla giderilir. Vektör ve ağırlığı birlikte taşınır.
+     * bloklar olarak görünür) 5 noktalı (artı biçiminde) vektör medyanıyla giderilir.
+     * Vektör ve ağırlığı birlikte taşınır. Ağırlığın B kanalı: hareket sınırı bayrağı.
      */
     const val SMOOTH = HEADER + """
 in vec2 vUv;
@@ -858,32 +864,31 @@ uniform sampler2D uWeight;
 uniform vec2 uTexel;
 """ + MV_CODEC + """
 void main() {
-    vec2 v[9];
+    vec2 v[5];
     vec2 lo = vec2(1e9), hi = vec2(-1e9);
-    int k = 0;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            v[k] = mvDecode(texture(uMv, vUv + vec2(float(x), float(y)) * uTexel));
-            lo = min(lo, v[k]);
-            hi = max(hi, v[k]);
-            k++;
-        }
+    for (int k = 0; k < 5; k++) {
+        vec2 o = k == 0 ? vec2(0.0, -1.0) : (k == 1 ? vec2(-1.0, 0.0) : (k == 2 ? vec2(0.0) : (k == 3 ? vec2(1.0, 0.0) : vec2(0.0, 1.0))));
+        v[k] = mvDecode(texture(uMv, vUv + o * uTexel));
+        lo = min(lo, v[k]);
+        hi = max(hi, v[k]);
     }
-    int pick = 4;
+    int pick = 2;
     if (length((hi - lo) / uTexel) > 0.6) {
         float best = 1e9;
-        for (int i = 0; i < 9; i++) {
-            float s = i == 4 ? -1.5 : 0.0;    // merkez hafif öncelikli (ince yapılar silinmesin)
-            for (int j = 0; j < 9; j++) s += min(length((v[i] - v[j]) / uTexel), 3.0);
+        for (int i = 0; i < 5; i++) {
+            float s = i == 2 ? -0.8 : 0.0;    // merkez hafif öncelikli (ince yapılar silinmesin)
+            for (int j = 0; j < 5; j++) s += min(length((v[i] - v[j]) / uTexel), 3.0);
             if (s < best) {
                 best = s;
                 pick = i;
             }
         }
     }
-    vec2 q = vUv + vec2(float(pick % 3 - 1), float(pick / 3 - 1)) * uTexel;
+    vec2 q = vUv + (pick == 0 ? vec2(0.0, -1.0) : (pick == 1 ? vec2(-1.0, 0.0) : (pick == 2 ? vec2(0.0) : (pick == 3 ? vec2(1.0, 0.0) : vec2(0.0, 1.0))))) * uTexel;
     outMv = mvEncode(v[pick]);
-    outWeight = texture(uWeight, q);
+    // B: bu texel bir hareket sınırında mı (çıkış geçişi buna göre vektör okur)
+    vec4 wq = texture(uWeight, q);
+    outWeight = vec4(wq.r, wq.g, length((hi - lo) / uTexel) > 1.5 ? 1.0 : 0.0, wq.a);
 }
 """
 
@@ -945,11 +950,12 @@ vec3 quickSample(sampler2D s, vec2 uv) {
 void main() {
     // t = 0.5'te küçük zamanlama oynamaları kare seçimini değiştirmesin
     bool usePrev = uT <= 0.52;
-    // Vektör ve görünürlük ağırlığı AYNI texel'den okunur (iki hareket/iki taraf karışmaz)
+    // Hareket sınırında vektör ve ağırlık AYNI texel'den okunur (iki hareket/iki taraf karışmaz)
     vec2 size = vec2(textureSize(uMv, 0));
     vec2 at = (floor(vUv * size) + 0.5) / size;
-    vec2 v = mvDecode(texture(uMv, at));
-    vec2 wt = texture(uWeight, at).rg;   // r: sonraki karenin ağırlığı, g: yakında sabit yazı
+    vec3 wt = texture(uWeight, at).rgb;   // r: sonraki karenin ağırlığı, g: yakında sabit yazı, b: sınır
+    // Sınır dışında vektör çift doğrusal okunur (döndürme/yakınlaşmada basamak oluşmaz), sınırda en yakın
+    vec2 v = mvDecode(texture(uMv, wt.b > 0.5 ? at : vUv));
     float w = wt.x;
 
     vec2 a = vUv + v * uT;

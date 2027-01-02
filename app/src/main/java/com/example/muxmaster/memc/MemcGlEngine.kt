@@ -419,7 +419,7 @@ internal class MemcGlEngine(
                 bindSamplers(progBlit, "uTex")
                 bindSamplers(progLuma, "uTex")
                 bindSamplers(progGlobalCost, "uPrev", "uCurr")
-                bindSamplers(progGlobalPick, "uCost")
+                bindSamplers(progGlobalPick, "uCost", "uPrevGlobal")
                 bindSamplers(progOverlay, "uPrev", "uCurr", "uState", "uGlobal")
                 bindSamplers(progOverlayApply, "uPrev", "uCurr", "uState")
                 bindSamplers(progMatch, "uA", "uR", "uPred", "uTemporal", "uGlobal", "uOther")
@@ -585,7 +585,11 @@ internal class MemcGlEngine(
         GLES30.glUseProgram(progGlobalPick)
         setTexel(progGlobalPick, b[1])
         setHalfFloat(progGlobalPick)
+        // Önceki kare çiftinin kamera hareketi: tekrarlı desende eşit puanlı kaymalar arasında seçim için
+        val prevGlobal = if (hasPrevMotion) prev.globalMv else null
+        GLES30.glUniform1i(loc(progGlobalPick, "uHasPrev"), if (prevGlobal != null) 1 else 0)
         bindTex2D(0, gCost.id)
+        bindTex2D(1, prevGlobal?.id ?: 0)
         drawQuad()
 
         // 2) Sabit yazı/logo katmanı ve ondan arındırılmış analiz görüntüleri
