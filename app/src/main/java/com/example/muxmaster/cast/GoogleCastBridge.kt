@@ -548,12 +548,14 @@ class GoogleCastBridge(private val context: Context) {
         }
 
         val tracks = if (!subtitleUrl.isNullOrBlank()) {
+            val safeLang = subtitleLanguage.trim().ifBlank { "und" }
+            val safeLabel = subtitleLabel.trim().ifBlank { "Altyazı" }
             val vttTrack = MediaTrack.Builder(1L, MediaTrack.TYPE_TEXT)
                 .setSubtype(MediaTrack.SUBTYPE_SUBTITLES)
                 .setContentId(subtitleUrl)
                 .setContentType("text/vtt")
-                .setLanguage(subtitleLanguage)
-                .setName(subtitleLabel)
+                .setLanguage(safeLang)
+                .setName(safeLabel)
                 .build()
             listOf(vttTrack)
         } else {

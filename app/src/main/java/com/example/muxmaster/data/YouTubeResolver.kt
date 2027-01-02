@@ -23,6 +23,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -1155,39 +1156,155 @@ object YouTubeResolver {
     }
 
     fun fetchAutoTranslatedVtt(baseUrl: String, targetLang: String): String? {
-        val candidates = listOf(
-            buildTimedTextUrl(baseUrl, fmt = "json3", tlang = targetLang),
-            buildTimedTextUrl(baseUrl, fmt = "srv3", tlang = targetLang),
-            buildTimedTextUrl(baseUrl, fmt = "vtt", tlang = targetLang),
-            buildTimedTextUrl(baseUrl, fmt = null, tlang = targetLang)
+        val normalizedTarget = targetLang.trim().ifBlank { "tr" }
+        val translatedCandidates = listOf(
+            buildTimedTextUrl(baseUrl, fmt = "json3", tlang = normalizedTarget),
+            buildTimedTextUrl(baseUrl, fmt = "srv3", tlang = normalizedTarget),
+            buildTimedTextUrl(baseUrl, fmt = "vtt", tlang = normalizedTarget),
+            buildTimedTextUrl(baseUrl, fmt = null, tlang = normalizedTarget)
         ).distinct()
-        for (url in candidates) {
-            val vtt = runCatching {
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    instanceFollowRedirects = true
-                    connectTimeout = 4_000
-                    readTimeout = 8_000
-                    useCaches = false
-                    for ((k, v) in buildStreamHeaders(url)) {
-                        setRequestProperty(k, v)
-                    }
-                    setRequestProperty("Accept-Encoding", "identity")
-                }
-                try {
-                    val code = conn.responseCode
-                    if (code !in 200..299) return@runCatching null
-                    val raw = conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
-                    if (raw.isBlank()) return@runCatching null
-                    YouTubeSubtitleConverter.toVtt(raw, trimOverlap = true)
-                } finally {
-                    runCatching { conn.disconnect() }
-                }
-            }.getOrNull()
-            if (!vtt.isNullOrBlank()) return vtt
+
+        // 1) Önce YouTube'un kendi tlang çevirisini (hem stream hem web başlıklarıyla) dene.
+        for (url in translatedCandidates) {
+            for (useWebHeaders in listOf(false, true)) {
+                val raw = fetchTimedTextBody(url, useWebHeaders) ?: continue
+                val vtt = YouTubeSubtitleConverter.toVtt(raw, trimOverlap = true)
+                if (!vtt.isNullOrBlank() && vtt.contains("-->")) return vtt
+            }
         }
-        return null
+
+        // 2) YouTube tlang boş/403/429 döndürürse orijinal altyazıyı indirip zaman damgalarını koruyarak çevir.
+        val sourceCandidates = listOf(
+            buildTimedTextUrl(baseUrl, fmt = "json3", tlang = null),
+            buildTimedTextUrl(baseUrl, fmt = "srv3", tlang = null),
+            buildTimedTextUrl(baseUrl, fmt = "vtt", tlang = null),
+            buildTimedTextUrl(baseUrl, fmt = null, tlang = null)
+        ).distinct()
+
+        var sourceVtt: String? = null
+        for (url in sourceCandidates) {
+            for (useWebHeaders in listOf(false, true)) {
+                val raw = fetchTimedTextBody(url, useWebHeaders) ?: continue
+                val vtt = YouTubeSubtitleConverter.toVtt(raw, trimOverlap = true)
+                if (!vtt.isNullOrBlank() && vtt.contains("-->")) {
+                    sourceVtt = vtt
+                    break
+                }
+            }
+            if (sourceVtt != null) break
+        }
+        val baseVtt = sourceVtt ?: return null
+        return translateVttViaGoogle(baseVtt, normalizedTarget)
     }
+
+    private fun fetchTimedTextBody(url: String, useWebHeaders: Boolean): String? = runCatching {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = true
+            connectTimeout = 4_500
+            readTimeout = 8_000
+            useCaches = false
+            if (useWebHeaders) {
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Referer", "https://www.youtube.com/")
+                setRequestProperty("Origin", "https://www.youtube.com")
+                setRequestProperty("Accept-Language", "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7")
+            } else {
+                for ((k, v) in buildStreamHeaders(url)) {
+                    setRequestProperty(k, v)
+                }
+            }
+            setRequestProperty("Accept-Encoding", "identity")
+        }
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching null
+            val raw = conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+            raw.takeIf { it.isNotBlank() }
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }.getOrNull()
+
+    private fun translateVttViaGoogle(vtt: String, targetLang: String): String? {
+        val cues = ArrayList<Pair<String, String>>() // (timestampLine, cueText)
+        val blocks = vtt.replace("\r\n", "\n").replace('\r', '\n').split(Regex("\n{2,}"))
+        for (block in blocks) {
+            val lines = block.lines().filter { it.isNotBlank() }
+            if (lines.isEmpty()) continue
+            val tIdx = lines.indexOfFirst { it.contains("-->") }
+            if (tIdx < 0) continue
+            val timeLine = lines[tIdx].trim()
+            val body = lines.drop(tIdx + 1).joinToString(" ").trim()
+            if (body.isNotEmpty()) cues.add(timeLine to body)
+        }
+        if (cues.isEmpty()) return null
+
+        val marker = " ||| "
+        val translatedTexts = ArrayList<String>(cues.size)
+        var idx = 0
+        while (idx < cues.size) {
+            val batch = ArrayList<String>()
+            var totalChars = 0
+            while (idx < cues.size && (batch.isEmpty() || totalChars + cues[idx].second.length < 1800) && batch.size < 25) {
+                val t = cues[idx].second
+                batch.add(t)
+                totalChars += t.length + marker.length
+                idx++
+            }
+            val joined = batch.joinToString(marker)
+            val translatedJoined = requestGoogleTranslate(joined, targetLang)
+            if (translatedJoined != null) {
+                val parts = translatedJoined.split(Regex("\s*\|\|\|\s*"))
+                if (parts.size == batch.size) {
+                    translatedTexts.addAll(parts.map { it.trim() })
+                } else {
+                    for (single in batch) {
+                        translatedTexts.add(requestGoogleTranslate(single, targetLang)?.trim() ?: single)
+                    }
+                }
+            } else {
+                // İlk batch bile tamamen başarısızsa tüm işlemi iptal et (orijinali çevrilmiş gibi gösterme)
+                if (translatedTexts.isEmpty()) return null
+                translatedTexts.addAll(batch)
+            }
+        }
+
+        val sb = StringBuilder(vtt.length + 64)
+        sb.append("WEBVTT\n\n")
+        for (i in cues.indices) {
+            val textLine = translatedTexts.getOrNull(i)?.takeIf { it.isNotBlank() } ?: cues[i].second
+            sb.append(cues[i].first).append('\n').append(textLine).append("\n\n")
+        }
+        return sb.toString()
+    }
+
+    private fun requestGoogleTranslate(text: String, targetLang: String): String? = runCatching {
+        val encoded = URLEncoder.encode(text, "UTF-8")
+        val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=$targetLang&dt=t&q=$encoded"
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = true
+            connectTimeout = 4_500
+            readTimeout = 8_000
+            useCaches = false
+            setRequestProperty("User-Agent", USER_AGENT)
+        }
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching null
+            val body = conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+            val arr = org.json.JSONArray(body)
+            val sentences = arr.optJSONArray(0) ?: return@runCatching null
+            val sb = StringBuilder()
+            for (i in 0 until sentences.length()) {
+                val seg = sentences.optJSONArray(i) ?: continue
+                val piece = seg.optString(0, "")
+                if (piece.isNotEmpty()) sb.append(piece)
+            }
+            sb.toString().takeIf { it.isNotBlank() }
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }.getOrNull()
 
     private fun parseInnertubeSubtitles(json: JSONObject): ParsedCaptions {
         val renderer = json.optJSONObject("captions")

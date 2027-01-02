@@ -104,14 +104,18 @@ class UnifiedCastManager(context: Context) {
                             for (t in subtitleTracks) byId[t.id] = t
                             byId.values.toList()
                         }
-                        val effectivePos = if (activeAudioRemuxIndex != null || isRemoteRemuxActive) {
-                            remuxBasePositionMs + positionMs.coerceAtLeast(0L)
+                        val isRemuxNow = activeAudioRemuxIndex != null || isRemoteRemuxActive
+                        if (!isRemuxNow && durationMs > preservedTotalDurationMs) {
+                            preservedTotalDurationMs = durationMs
+                        }
+                        val effectivePos = if (isRemuxNow) {
+                            val rawPos = remuxBasePositionMs + positionMs.coerceAtLeast(0L)
+                            if (preservedTotalDurationMs > 0L) rawPos.coerceAtMost(preservedTotalDurationMs) else rawPos
                         } else {
                             positionMs
                         }
                         val effectiveDur = when {
-                            (activeAudioRemuxIndex != null || isRemoteRemuxActive) && preservedTotalDurationMs > 0L ->
-                                maxOf(preservedTotalDurationMs, durationMs)
+                            isRemuxNow && preservedTotalDurationMs > 0L -> preservedTotalDurationMs
                             durationMs > 0L -> durationMs
                             else -> state.durationMs
                         }
@@ -1132,16 +1136,59 @@ class UnifiedCastManager(context: Context) {
 
             when (device.protocol) {
                 CastProtocol.GOOGLE_CAST -> {
-                    googleCastBridge.reloadMediaWithSubtitle(
-                        streamUrl = streamUrl,
-                        title = latest.mediaTitle,
-                        mimeType = lastMimeType,
-                        subtitleUrl = newSubUrl,
-                        subtitleLanguage = lang,
-                        subtitleLabel = finalLabel,
-                        currentPosMs = reloadPosMs,
-                        durationMs = latest.durationMs
-                    )
+                    val activeRemuxIdx = activeAudioRemuxIndex
+                    val reqNow = lastRequest
+                    if (activeRemuxIdx != null && reqNow != null) {
+                        val resumeAt = latest.positionMs.coerceAtLeast(0L)
+                        remuxBasePositionMs = resumeAt
+                        val shiftedSubUrl = withContext(Dispatchers.IO) {
+                            server.updateSubtitle(subtitleUri, offsetMs = resumeAt)
+                        } ?: newSubUrl
+                        val (freshUrl, _) = withContext(Dispatchers.IO) {
+                            server.start()
+                            server.registerAudioTrackRemux(
+                                request = reqNow,
+                                audioStreamIndex = activeRemuxIdx,
+                                startPositionMs = resumeAt,
+                                useMatroska = false,
+                                forceAacTranscode = true
+                            )
+                        }
+                        val remDur = if (preservedTotalDurationMs > resumeAt) {
+                            preservedTotalDurationMs - resumeAt
+                        } else {
+                            preservedTotalDurationMs
+                        }
+                        _playbackState.update {
+                            it.copy(
+                                streamUrl = freshUrl,
+                                subtitleUrl = shiftedSubUrl,
+                                positionMs = resumeAt,
+                                durationMs = if (preservedTotalDurationMs > 0L) preservedTotalDurationMs else it.durationMs
+                            )
+                        }
+                        googleCastBridge.reloadMediaWithSubtitle(
+                            streamUrl = freshUrl,
+                            title = latest.mediaTitle,
+                            mimeType = lastMimeType,
+                            subtitleUrl = shiftedSubUrl,
+                            subtitleLanguage = lang,
+                            subtitleLabel = finalLabel,
+                            currentPosMs = 0L,
+                            durationMs = remDur
+                        )
+                    } else {
+                        googleCastBridge.reloadMediaWithSubtitle(
+                            streamUrl = streamUrl,
+                            title = latest.mediaTitle,
+                            mimeType = lastMimeType,
+                            subtitleUrl = newSubUrl,
+                            subtitleLanguage = lang,
+                            subtitleLabel = finalLabel,
+                            currentPosMs = reloadPosMs,
+                            durationMs = latest.durationMs
+                        )
+                    }
                 }
                 CastProtocol.DLNA -> {
                     val setOk = dlnaController.setAVTransportURI(
@@ -1295,13 +1342,18 @@ class UnifiedCastManager(context: Context) {
                             if (posDur != null) {
                                 val nextDur = if (posDur.second > 0L) posDur.second else current.durationMs
                                 _playbackState.update { s ->
-                                    val effPos = if (activeAudioRemuxIndex != null || isRemoteRemuxActive) {
-                                        remuxBasePositionMs + posDur.first.coerceAtLeast(0L)
+                                    val isRemuxNow = activeAudioRemuxIndex != null || isRemoteRemuxActive
+                                    if (!isRemuxNow && nextDur > preservedTotalDurationMs) {
+                                        preservedTotalDurationMs = nextDur
+                                    }
+                                    val effPos = if (isRemuxNow) {
+                                        val rawPos = remuxBasePositionMs + posDur.first.coerceAtLeast(0L)
+                                        if (preservedTotalDurationMs > 0L) rawPos.coerceAtMost(preservedTotalDurationMs) else rawPos
                                     } else {
                                         posDur.first
                                     }
-                                    val effDur = if ((activeAudioRemuxIndex != null || isRemoteRemuxActive) && preservedTotalDurationMs > 0L) {
-                                        maxOf(preservedTotalDurationMs, nextDur)
+                                    val effDur = if (isRemuxNow && preservedTotalDurationMs > 0L) {
+                                        preservedTotalDurationMs
                                     } else {
                                         nextDur
                                     }
